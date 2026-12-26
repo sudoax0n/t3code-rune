@@ -14,6 +14,8 @@ git sparse-checkout set apps packages scripts patches oxlint-plugin-t3code infra
 git fetch --depth=1 --filter=blob:none origin "$pin"
 git checkout --quiet --detach FETCH_HEAD
 [[ $(git rev-parse HEAD) == "$pin" ]]
+# Changes the pinned commit does not have yet. Remove each once the pin includes it.
+git apply "$root"/scripts/server-patches/*.patch
 # Neither a local desktop session nor its relay configuration belongs in the bundle.
 while read -r key; do unset "$key"; done < <(compgen -e | grep -E '^(T3CODE_|T3_|VITE_|EXPO_PUBLIC_)' || true)
 if [[ ${TARGET_PLATFORM:-} == win32 && $(node -p process.platform) != win32 ]]; then
