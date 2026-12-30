@@ -543,9 +543,15 @@ pub fn install(app: &mut App, tx: &mut Tx) {
     let work = move || {
         let intact = download.is_intact();
         let result = intact.then(|| install::install(&download, kind));
+        // A failed swap can use up the app that a patch made.
+        let used_up = matches!(result, Some(Err(_))) && !download.is_intact();
         handle.update(move |app: &mut App, tx: &mut Tx| match result {
             Some(Ok(Next::Relaunch)) => tx.request_relaunch_with_reason(QuitReason::Update),
             Some(Ok(Next::Quit)) => tx.request_quit_with_reason(QuitReason::Update),
+            Some(Err(error)) if used_up => {
+                app.get_mut::<Updates>().download = None;
+                downloaded(app, tx, Err(error));
+            }
             Some(Err(error)) => {
                 app.get_mut::<Updates>().message = Some(error);
                 change(app, tx, UpdateStatus::Ready);
