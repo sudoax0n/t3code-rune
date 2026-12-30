@@ -1,7 +1,9 @@
 //! The short sounds behind notifications and snapshots.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use rune_media_av::{AudioClip, AudioClipPlayer};
 use t3_core::App;
@@ -44,11 +46,9 @@ pub fn play(app: &App, sound: Sound) {
     }
     start(app, sound, move || {
         let Ok(clip) = AudioClip::decode(sound.bytes().to_vec()) else { return };
-        let length = clip.duration();
         // No sound device is an ordinary machine without speakers.
         if let Ok(player) = AudioClipPlayer::open(clip) {
-            player.play();
-            thread::sleep(length);
+            play_to_end(&player);
         }
     });
 }
@@ -65,10 +65,33 @@ fn start(app: &App, sound: Sound, run: impl FnOnce() + Send + 'static) {
     }
 }
 
+fn play_to_end(player: &AudioClipPlayer) {
+    // Dropping the player cuts off any audio still buffered by the device. Allow a slow
+    // device time to drain, but never suppress the next notification indefinitely.
+    let worker = thread::current();
+    player.set_waker(Arc::new(move || worker.unpark()));
+    let deadline = Instant::now() + player.clip().duration() + Duration::from_secs(3);
+    player.play();
+    while player.is_playing() {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+        thread::park_timeout(left);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use rune_media_av::AudioOutputState;
+
+    #[test]
+    fn waits_for_the_device_to_finish_the_clip() {
+        let clip = AudioClip::from_pcm_f32(48_000, 1, vec![0.0; 1200]).unwrap();
+        let player = AudioClipPlayer::open_silent(clip).unwrap();
+        // Make the device take longer than the decoded duration.
+        player.set_rate(0.25);
+        play_to_end(&player);
+        assert_eq!(player.state(), AudioOutputState::Ended);
+    }
 
     #[test]
     fn a_worker_panic_does_not_mute_later_sounds() {
