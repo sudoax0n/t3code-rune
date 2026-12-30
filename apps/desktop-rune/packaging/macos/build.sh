@@ -42,6 +42,9 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$SET" -o "$APP/Contents/Resources/icon.icns"
 
+# The official Node carries the names of its internal functions. Addons only need the exported ones.
+strip -x "$APP/Contents/Resources/node"
+
 # A program for the other processor would only fail once someone opens the app.
 lipo "$APP/Contents/MacOS/t3code" -verify_arch "$MAC_ARCH"
 IDENTITY=${SIGN_IDENTITY:--}

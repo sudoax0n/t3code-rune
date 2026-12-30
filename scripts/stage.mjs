@@ -67,7 +67,7 @@ if (process.argv[3] === "prepare") {
     "node_modules/.pnpm", "node_modules/.modules.yaml", "node_modules/.pnpm-workspace-state-v1.json",
     "node_modules/node-pty/src", "node_modules/node-pty/scripts", "node_modules/node-pty/third_party",
     "node_modules/zod/src",
-    ...fs.globSync(["node_modules/**/.bin", "node_modules/**/*.d.{ts,mts,cts}", "node_modules/**/*.map"],
+    ...fs.globSync(["node_modules/**/.bin", "node_modules/**/*.d.{ts,mts,cts}", "node_modules/**/*.{map,pdb}"],
       { cwd: stage })]) {
     fs.rmSync(dest(entry), { recursive: true, force: true });
   }
