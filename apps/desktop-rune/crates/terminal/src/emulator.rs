@@ -9,6 +9,7 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use serde_json::Value;
@@ -112,6 +113,11 @@ impl Engine {
 
     pub fn room(&self) -> Size {
         self.room
+    }
+
+    /// About what the lines take in memory. Each one is as wide as the grid, however short its text.
+    pub fn bytes(&self) -> usize {
+        self.term.total_lines() * self.term.columns() * size_of::<Cell>()
     }
 
     pub fn fit(&mut self, room: Size) {
