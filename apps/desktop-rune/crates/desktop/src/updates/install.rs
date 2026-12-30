@@ -108,7 +108,7 @@ pub(super) fn download(
     mut progress: impl FnMut(u64, u64),
 ) -> Result<Download, String> {
     if let Some(file) = release.patch(kind, current) {
-        match patched(release, file, kind, &mut progress) {
+        match patched(release, &file, kind, &mut progress) {
             Ok(download) => return Ok(download),
             Err(error) => eprintln!("downloading the whole update, as its patch failed: {error}"),
         }
@@ -241,8 +241,10 @@ mod tests {
     const SHA512: &str =
         "78xSwAGBIa/ZythBv0r4OLewd103ZRv8CoMljuNMXTsbbiw6tqdrq59XCv013ehTIvJRt1O7Ju6edxTjcgfyow==";
 
-    /// Serves a manifest and `file` on this computer, and returns the address.
-    fn serve(file: &'static str) -> String {
+    const ARCH: &str = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
+
+    /// Answers each path on this computer, and returns the address.
+    fn serve(answer: impl Fn(&str) -> String + Send + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -250,15 +252,7 @@ mod tests {
                 let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
                 let first = lines.next().unwrap().unwrap();
                 let _ = lines.map_while(Result::ok).find(String::is_empty);
-                let body = if first.contains(".yml") {
-                    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
-                    format!(
-                        "version: 9.0.0\nfiles:\n  - url: app-{arch}.deb\n    sha512: {SHA512}\n    size: {}\n",
-                        FILE.len()
-                    )
-                } else {
-                    file.to_owned()
-                };
+                let body = answer(first.split(' ').nth(1).unwrap());
                 let head = format!(
                     "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
@@ -269,11 +263,43 @@ mod tests {
         url
     }
 
+    fn manifest(version: &str, files: &[String]) -> String {
+        let size = FILE.len();
+        let entry = |url| format!("  - url: {url}\n    sha512: {SHA512}\n    size: {size}\n");
+        let files: String = files.iter().map(entry).collect();
+        format!("version: {version}\nfiles:\n{files}")
+    }
+
+    fn newest(url: &str) -> Release {
+        Source::parse(&format!("provider: generic\nurl: {url}")).unwrap().newest().unwrap()
+    }
+
+    #[test]
+    fn a_patch_is_for_one_installed_version_of_the_same_release() {
+        let release = |listed: &'static str| {
+            newest(&serve(move |path| {
+                let patch = |from| format!("app-{ARCH}.from-{from}.patch");
+                match path.ends_with("-patches.yml") {
+                    true => manifest(listed, &[patch("8.0.0"), patch("8.0.1")]),
+                    false => manifest("9.0.0", &[format!("app-{ARCH}.deb")]),
+                }
+            }))
+        };
+        let patch = |listed, kind, current| Some(release(listed).patch(kind, current)?.url);
+        let found = patch("9.0.0", Kind::Deb, "8.0.1");
+        assert_eq!(found, Some(format!("app-{ARCH}.from-8.0.1.patch")));
+        assert_eq!(patch("9.0.0", Kind::Deb, "7.0.0"), None);
+        assert_eq!(patch("9.0.0", Kind::Mac, "8.0.1"), None);
+        assert_eq!(patch("9.0.1", Kind::Deb, "8.0.1"), None);
+    }
+
     #[test]
     fn only_the_file_the_manifest_names_is_kept() {
-        let get = |file| {
-            let source = Source::parse(&format!("provider: generic\nurl: {}", serve(file)));
-            let release = source.unwrap().newest().unwrap();
+        let get = |file: &'static str| {
+            let release = newest(&serve(move |path| match path.ends_with(".yml") {
+                true => manifest("9.0.0", &[format!("app-{ARCH}.deb")]),
+                false => str::to_owned(file),
+            }));
             assert_eq!(release.manifest.version, "9.0.0");
             download(&release, Kind::Deb, "8.0.0", |_, _| {})
         };

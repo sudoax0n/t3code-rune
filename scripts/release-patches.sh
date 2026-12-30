@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Adds small updates to a release: release-patches.sh PATCH-TOOL OUT TAG...
-# For each package in OUT that can take one, makes a file with what changed since each released TAG
-# and lists it in the package's manifest. An app that finds none for its version downloads the whole
-# package. Older apps pick their package by its ending and never look at these.
+# Makes small updates for a release: release-patches.sh PATCH-TOOL OUT TAG...
+# For each package in OUT that can take one, writes a file with what changed since each released TAG
+# to OUT, and lists it in `<the package's manifest>-patches.yml`. An app that finds none for its
+# version downloads the whole package.
 set -euo pipefail
 tool=$1 out=$(cd "$2" && pwd)
 shift 2
@@ -21,6 +21,8 @@ for new in "$out"/*.deb "$out"/*.zip; do
   [[ -f $new ]] || continue
   name=$(basename "$new")
   manifest=$(grep -lF "url: $name" "$out"/*.yml)
+  list=${manifest%.yml}-patches.yml
+  printf '%s\nfiles:\n' "$(grep '^version:' "$manifest")" > "$list"
   unpack "$new" "$work/new"
   for tag in "$@"; do
     version=${tag#v}
@@ -32,13 +34,9 @@ for new in "$out"/*.deb "$out"/*.zip; do
     rm -rf "$work/old/DEBIAN"
     "$tool" "$work/old" "$work/new" "$patch"
     rm -rf "$work/old" "$work/old.zip" "$work/${old:?}"
-    {
-      grep -v '^releaseDate:' "$manifest"
-      printf '  - url: %s\n    sha512: %s\n    size: %s\n' "$(basename "$patch")" \
-        "$(openssl dgst -sha512 -binary "$patch" | openssl base64 -A)" "$(wc -c < "$patch" | tr -d ' ')"
-      grep '^releaseDate:' "$manifest"
-    } > "$work/manifest"
-    cp "$work/manifest" "$manifest"
+    printf '  - url: %s\n    sha512: %s\n    size: %s\n' "$(basename "$patch")" \
+      "$(openssl dgst -sha512 -binary "$patch" | openssl base64 -A)" \
+      "$(wc -c < "$patch" | tr -d ' ')" >> "$list"
   done
   rm -rf "$work/new" "$work/new.zip"
 done

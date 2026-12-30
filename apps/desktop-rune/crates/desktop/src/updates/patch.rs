@@ -1,6 +1,6 @@
 //! Updating with the small file a release has for the versions just before it. It holds what changed,
-//! and the rest comes from the installed app. `scripts/release-patches.sh` makes it, and the
-//! release's manifest lists it with its checksum, like the packages.
+//! and the rest comes from the installed app. `scripts/release-patches.sh` makes it and lists it
+//! with its checksum.
 
 use std::fs;
 use std::path::{Path, PathBuf};
