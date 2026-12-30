@@ -63,11 +63,29 @@ fn own_shell() -> Option<String> {
 }
 
 fn profiles(user: &Path) -> Vec<(PathBuf, u64, i64)> {
+    let folder = |name| std::env::var_os(name).filter(|it| !it.is_empty()).map(PathBuf::from);
+    let config = folder("XDG_CONFIG_HOME").unwrap_or_else(|| user.join(".config"));
+    profiles_in(user, &folder("ZDOTDIR").unwrap_or_else(|| user.to_owned()), &config)
+}
+
+fn profiles_in(user: &Path, zsh: &Path, config: &Path) -> Vec<(PathBuf, u64, i64)> {
+    let mut paths = Vec::new();
+    for name in PROFILES {
+        let path = match name.strip_prefix(".config/") {
+            Some(name) => config.join(name),
+            None if name.starts_with(".z") => zsh.join(name),
+            None => user.join(name),
+        };
+        // Editing a file in a folder of profiles does not change the folder itself.
+        paths.extend(std::fs::read_dir(&path).into_iter().flatten().flatten().map(|it| it.path()));
+        paths.push(path);
+    }
+    paths.sort();
     let stamp = |path: PathBuf| {
         let about = std::fs::metadata(&path).ok()?;
         Some((path, about.size(), about.mtime() * 1_000_000_000 + about.mtime_nsec()))
     };
-    PROFILES.iter().filter_map(|name| stamp(user.join(name))).collect()
+    paths.into_iter().filter_map(stamp).collect()
 }
 
 /// What the last start read, unless it may have changed since.
@@ -335,6 +353,21 @@ mod tests {
         let before = profiles(&user);
         std::fs::write(user.join(".zshrc"), "export PATH=/a/b:$PATH").unwrap();
         assert_ne!(before, profiles(&user));
+        std::fs::remove_dir_all(user).unwrap();
+    }
+
+    #[test]
+    fn profiles_are_found_where_the_shell_reads_them() {
+        let user = std::env::temp_dir().join(format!("moved-{}", crate::random::hex::<8>()));
+        let (zsh, config) = (user.join("zsh"), user.join("settings"));
+        std::fs::create_dir_all(&zsh).unwrap();
+        std::fs::create_dir_all(config.join("fish/conf.d")).unwrap();
+        for file in [zsh.join(".zshrc"), config.join("fish/conf.d/tools.fish")] {
+            std::fs::write(&file, "one").unwrap();
+            let before = profiles_in(&user, &zsh, &config);
+            std::fs::write(&file, "three").unwrap();
+            assert_ne!(before, profiles_in(&user, &zsh, &config), "{}", file.display());
+        }
         std::fs::remove_dir_all(user).unwrap();
     }
 }
