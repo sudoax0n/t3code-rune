@@ -26,6 +26,7 @@ mod rows;
 mod rules;
 mod started_by;
 mod strip;
+pub mod tab;
 
 use std::collections::BTreeSet;
 
@@ -33,7 +34,8 @@ use rune::{El, Tx};
 use t3_core::{App, EnvironmentId, Route, Slot, ThreadRef, intent};
 
 pub use guests::{Note, NotesChanged, here, note_row, notes};
-pub use list::section as sidebar_section;
+pub use list::{section as sidebar_section, unread_badge};
+pub use pets::hold_still;
 pub use started_by::{started_by_mark, started_by_tag};
 pub use t3_pets::{portrait, sheet_bytes as sheet};
 pub use t3_settings_connections::bots::enabled;
@@ -50,7 +52,10 @@ pub fn register(app: &mut App) {
             notices::opened(app, tx, thread);
         }
     });
-    app.on::<t3_store::ShellChanged>(|app, tx, _| notices::review(app, tx));
+    app.on::<t3_store::ShellChanged>(|app, tx, _| {
+        tab::stir(app, tx);
+        notices::review(app, tx);
+    });
     app.on::<t3_store::MessageSending>(|app, tx, sending| composer::follow(app, tx, &sending.0));
     app.on::<intent::OpenPanel>(|app, tx, open| events::panel_opened(app, tx, &open.thread));
     app.fill(Slot::Page("bots"), page::view);
