@@ -7,7 +7,7 @@ use rune::{
     ChromeInsets, Cursor, Cx, Drag, El, Key, KeyEvent, MagnifyEvent, Phase, Player, PlayerState,
     SurfaceFit, Transition, Tx, WheelEvent, col, el, row, text,
 };
-use t3_core::intent::{AttachFiles, OpenPicture, PictureSource};
+use t3_core::intent::{AttachFiles, OpenPicture, OpenVideo, PictureSource};
 use t3_core::{App, ChatPane, ThreadRef, motion};
 use t3_prefs::t;
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, font, icon};
@@ -101,14 +101,36 @@ pub fn open_media(
 
 /// A picture inside a message, which has no thumbnail of its own to fly out of.
 pub(crate) fn open_picture(app: &mut App, tx: &mut Tx, asked: &OpenPicture) {
-    let (source, path) = match (&asked.from, &asked.thread) {
-        (PictureSource::Direct(url), _) => (Source::url(url.as_str()), None),
-        (PictureSource::Host { path, relative }, Some(thread)) => {
-            (Source::written(thread, path, *relative), Some(path.clone()))
-        }
-        (PictureSource::Host { .. }, None) => return,
-    };
+    let Some((source, path)) = from(&asked.from, asked.thread.as_ref()) else { return };
     show_picture(app, tx, asked, source, path);
+}
+
+fn from(from: &PictureSource, thread: Option<&ThreadRef>) -> Option<(Source, Option<String>)> {
+    Some(match from {
+        PictureSource::Direct(url) => (Source::url(url.as_str()), None),
+        PictureSource::Host { path, relative } => {
+            (Source::written(thread?, path, *relative), Some(path.clone()))
+        }
+    })
+}
+
+/// A video behind a link.
+pub(crate) fn open_video(app: &mut App, tx: &mut Tx, asked: &OpenVideo) {
+    let Some((source, path)) = from(&asked.from, asked.thread.as_ref()) else { return };
+    show_video(app, tx, asked.from.file_name(), source, path, asked.thread.clone());
+}
+
+/// Plays a video that has no thumbnail to fly out of.
+pub(crate) fn show_video(
+    app: &mut App,
+    tx: &mut Tx,
+    name: String,
+    source: Source,
+    path: Option<String>,
+    thread: Option<ThreadRef>,
+) {
+    let item = Media { path, has_thumbnail: false, ..Media::video("message-video", source, name) };
+    open_media(app, tx, vec![item], 0, thread);
 }
 
 pub(crate) fn open_upload(app: &mut App, tx: &mut Tx, asked: &t3_markdown::OpenUpload) {
@@ -130,7 +152,7 @@ fn show_picture(
     open_media(app, tx, vec![item], 0, asked.thread.clone());
 }
 
-fn close(app: &mut App, tx: &mut Tx) {
+pub(crate) fn close(app: &mut App, tx: &mut Tx) {
     if let Some(open) = app.get_mut::<Viewer>().open.take() {
         media::release_original(app, &open.items[open.index].source);
         if let Some(player) = open.player.into_inner() {
@@ -302,6 +324,8 @@ pub(crate) fn overlay(app: &App, cx: &mut Cx<App>) -> El {
         .modal_tx(false, close)
         .focus_return(item.element())
         .on_key(move |app: &mut App, event: &KeyEvent, tx: &mut Tx| key(app, event, stage, tx))
+        // Inside the dialog, which leaves everything around it out of reach.
+        .child(scrim)
         .child(shown)
         .children(chrome);
     let window = if item.video {
@@ -330,7 +354,7 @@ pub(crate) fn overlay(app: &App, cx: &mut Cx<App>) -> El {
                 true
             })
     };
-    layer.child(scrim).child(window)
+    layer.child(window)
 }
 
 /// The viewer can outlive the conversation that opened it while a file downloads.
@@ -545,6 +569,8 @@ fn video(app: &App, open: &Open, stage: [f32; 2]) -> El {
     if slot.is_none()
         && let Some(player) = media::player(app, &item.source, false)
     {
+        // Rune starts videos muted.
+        player.set_muted(false);
         playback::toggle(app, &player);
         *slot = Some(player);
     }
@@ -563,7 +589,7 @@ fn video(app: &App, open: &Open, stage: [f32; 2]) -> El {
     let Some(player) = player else { return frame };
     let pressed = player.clone();
     let screen =
-        el().key("video").absolute(0.0, 0.0).size(w, h).video(&player, SurfaceFit::Fit).on_press(
+        el().key("video").absolute(0.0, 0.0).size(w, h).video(&player, SurfaceFit::Fill).on_press(
             move |app: &mut App, _: &mut Tx| {
                 playback::toggle(app, &pressed);
                 media::changed(app);
@@ -574,7 +600,7 @@ fn video(app: &App, open: &Open, stage: [f32; 2]) -> El {
 }
 
 /// Play, the position and the sound, on one line over a video.
-pub(crate) fn controls(app: &App, player: &Player) -> El {
+fn controls(app: &App, player: &Player) -> El {
     let toggled = player.clone();
     row()
         .key("controls")
@@ -614,7 +640,23 @@ fn mute(app: &App, player: &Player) -> El {
 fn failure(app: &App, item: &Media, line: String, stage: [f32; 2]) -> El {
     let c = &app.colors;
     let size = [stage[0].min(400.0) - 32.0, 140.0];
-    let retry = item.clone();
+    let source = item.source.clone();
+    let retry =
+        Button::new(t!(app, "Retry")).key("retry").size(ButtonSize::Sm).on_press(move |app, _| {
+            if let Some(open) = &app.get::<Viewer>().open {
+                open.player.take();
+            }
+            media::retry(app, &source);
+        });
+    // The browser may play what this cannot, and shows a page that only looked like a video.
+    let original = match &item.source {
+        Source::Url(url) if item.video => {
+            let url = url.clone();
+            let button = Button::new(t!(app, "Open original")).key("open").size(ButtonSize::Sm);
+            Some(button.on_press(move |app, tx| t3_ui::open_link(app, tx, &url)).build(app))
+        }
+        _ => None,
+    };
     place(item, size, [0.0, 0.0], stage).fill(c.surface).child(
         col()
             .size(size[0], size[1])
@@ -624,18 +666,7 @@ fn failure(app: &App, item: &Media, line: String, stage: [f32; 2]) -> El {
             .child(
                 text(line).font(font::BODY).color(c.text_muted).align(rune::Align::Center).wrap(),
             )
-            .child(
-                Button::new(t!(app, "Retry"))
-                    .key("retry")
-                    .size(ButtonSize::Sm)
-                    .on_press(move |app, _| {
-                        if let Some(open) = &app.get::<Viewer>().open {
-                            open.player.take();
-                        }
-                        media::retry(app, &retry.source);
-                    })
-                    .build(app),
-            ),
+            .child(row().gap(8.0).child(retry.build(app)).children(original)),
     )
 }
 

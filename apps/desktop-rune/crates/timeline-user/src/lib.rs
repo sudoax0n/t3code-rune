@@ -35,7 +35,7 @@ mod zoom;
 mod tests;
 
 use rune::{Cx, El};
-use t3_core::intent::{Connected, Navigate, OpenPicture, PictureSent};
+use t3_core::intent::{Connected, Navigate, OpenPicture, OpenVideo, PictureSent};
 use t3_core::{App, Slot, ThreadRef};
 use t3_store::{DetailChanged, EnvironmentForgotten};
 
@@ -55,13 +55,13 @@ pub fn register(app: &mut App) {
     app.insert(actions::Edits::default());
     app.insert(Folds::default());
     app.insert(t3_markdown::VideoPlayer(inline::video));
-    app.insert(inline::Playing::default());
     app.fill(Slot::Overlay("media-viewer"), viewer::overlay);
     app.fill(Slot::Overlay("edit-from-here"), actions::overlay);
     app.on::<Connected>(|app, _, Connected(environment)| media::reconnected(app, environment));
     app.on::<PictureSent>(|app, _, picture| media::sent(app, picture));
     app.on::<EnvironmentForgotten>(|app, _, _| media::forget(app));
     app.on::<OpenPicture>(viewer::open_picture);
+    app.on::<OpenVideo>(viewer::open_video);
     app.on::<t3_markdown::OpenUpload>(viewer::open_upload);
     app.on::<Navigate>(|app, _, Navigate(route)| {
         if !route.is_modal() {

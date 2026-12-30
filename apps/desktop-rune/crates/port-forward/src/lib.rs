@@ -240,8 +240,7 @@ pub fn stop_all(app: &mut App) {
 /// Opens a link from an environment in the person's own browser. One to another machine's
 /// localhost is forwarded first, because that browser would find this computer's instead.
 pub fn open_link(app: &mut App, tx: &mut Tx, environment: &EnvironmentId, url: &str) {
-    let here = machine(app, environment).is_some_and(|it| it.place == Place::Here);
-    let Some(port) = web_port(url).filter(|_| !here && is_tunnelled(app, environment)) else {
+    let Some(port) = forwarded_port(app, environment, url) else {
         return t3_ui::open_link(app, tx, url);
     };
     let is_denied = machine(app, environment).is_none_or(|it| it.place == Place::Denied);
@@ -264,6 +263,16 @@ pub fn open_link(app: &mut App, tx: &mut Tx, environment: &EnvironmentId, url: &
             toast(app, tx, Toast::error(title).description(why));
         }
     });
+}
+
+/// Whether an address is on the localhost of another machine, out of this computer's reach.
+pub fn needs_forward(app: &App, environment: &str, url: &str) -> bool {
+    forwarded_port(app, environment, url).is_some()
+}
+
+fn forwarded_port(app: &App, environment: &str, url: &str) -> Option<u16> {
+    let here = machine(app, environment).is_some_and(|it| it.place == Place::Here);
+    web_port(url).filter(|_| !here && is_tunnelled(app, environment))
 }
 
 fn machine<'a>(app: &'a App, environment: &str) -> Option<&'a Machine> {
