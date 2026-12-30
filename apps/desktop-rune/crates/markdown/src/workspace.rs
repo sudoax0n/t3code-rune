@@ -23,7 +23,7 @@ pub fn with_workspace_file(
     path: &str,
     action: impl FnOnce(&mut App, &mut Tx) + 'static,
 ) {
-    let Some(cwd) = root(app, Some(thread)).map(str::to_owned) else {
+    let Some(cwd) = root(app, Some(thread)) else {
         return t3_ui::toast(
             app,
             tx,
@@ -71,7 +71,7 @@ pub fn with_workspace_file(
                 };
                 reason.map_or_else(|| t(app, "Please try again.", &[]), str::to_owned)
             }
-            _ if root(app, Some(&owner)) != Some(cwd.as_str()) => {
+            _ if root(app, Some(&owner)).as_ref() != Some(&cwd) => {
                 t(app, "This thread is no longer available.", &[])
             }
             _ => return action(app, tx),
