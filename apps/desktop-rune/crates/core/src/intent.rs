@@ -127,6 +127,13 @@ pub struct OpenPicture {
     pub image: rune::image::Image,
 }
 
+/// Plays a video over the whole window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenVideo {
+    pub thread: Option<ThreadRef>,
+    pub from: PictureSource,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PictureSource {
     /// A web address or a `data:` one.

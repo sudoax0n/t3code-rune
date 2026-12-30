@@ -192,12 +192,6 @@ pub fn command_for(app: &App, event: &KeyEvent, tx: &Tx) -> Option<Arc<str>> {
     {
         return None;
     }
-    // The modifier observer also uses this result to decide which hints to show.
-    if (command.starts_with("thread.jump.") || command.starts_with("tabs.jump."))
-        && (tx.text_focused() || is("terminalFocus"))
-    {
-        return None;
-    }
     // Ctrl+B is a key the shell uses.
     if &*command == "sidebar.toggle" && event.mods.ctrl && is("terminalFocus") {
         return None;
@@ -238,10 +232,12 @@ fn with_window_shortcuts(server: &[Binding]) -> Arc<[Binding]> {
     static TABS: LazyLock<Vec<Binding>> = LazyLock::new(|| parsed(defaults::TABS));
     // Recent-thread shortcuts have no defaults. An explicit assignment such as
     // Ctrl+Tab must win over the window's built-in tab navigation.
+    // Numbers go to tabs. Servers also list them for the rows of the sidebar, which has none here.
+    let numbered = |rule: &&Binding| rule.command.starts_with("thread.jump.");
     let recent =
         |rule: &&Binding| matches!(&*rule.command, "thread.recent.next" | "thread.recent.previous");
     RUNE.iter()
-        .chain(server.iter().filter(|rule| !recent(rule)))
+        .chain(server.iter().filter(|rule| !recent(rule) && !numbered(rule)))
         .chain(&*TABS)
         .chain(server.iter().filter(recent))
         .cloned()
@@ -335,7 +331,6 @@ fn chord_in(bindings: &[Binding], command: &str, platform: KeyPlatform) -> Optio
             "isWeb" => false,
             // Only a window on one thread has no tabs.
             "threadTabs" => true,
-            "sidebarJumpHints" => command.starts_with("thread.jump."),
             // The thread strip yields the close shortcut while the panel has focus.
             "rightPanelFocus" if command == "rightPanel.close" => true,
             name => wanted.contains(&name),

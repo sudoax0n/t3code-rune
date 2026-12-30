@@ -74,7 +74,7 @@ fn for_thread(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, embedded: bool) -
     let menu = t3_composer_menus::menu(app, cx, writes);
     let (top, bottom) = if is_home { (Some(8.0), None) } else { (None, Some(8.0)) };
     let menu = el().key("menu").w_full().h(0.0).child(menu.pin(Some(0.0), top, Some(0.0), bottom));
-    let surface = surface(app, cx, thread);
+    let surface = surface(app, cx, thread, is_home);
     let boxed = col().w_full();
     let boxed =
         if is_home { boxed.child(surface).child(menu) } else { boxed.child(menu).child(surface) };
@@ -126,7 +126,7 @@ fn limited(width: f32) -> El {
 }
 
 /// The one box of the page's end: what waits or needs an answer on top, the editor under it.
-fn surface(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
+fn surface(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, grows_down: bool) -> El {
     let c = &app.colors;
     let failed = app.get::<Composer>().drafts.get(thread).is_some_and(|it| it.error.is_some());
     let queued = t3_queue::queued(app, cx, thread);
@@ -158,18 +158,19 @@ fn surface(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
         .child(part(app, cx, thread, "notice", notice(app, thread)))
         .child(part(app, cx, thread, "reply", reply::banner(app, thread)))
         .child(part(app, cx, thread, "chip", crate::chips::banner(app, thread)))
-        .children(answer_or_editor(app, cx, thread))
+        .children(answer_or_editor(app, cx, thread, grows_down))
 }
 
 /// The box goes straight from the height of one to the height of the other: a question starts as
 /// tall as the editor it replaces, and the editor opens while the answered question closes.
-fn answer_or_editor(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> [El; 2] {
+fn answer_or_editor(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, grows_down: bool) -> [El; 2] {
     /// Long enough for the way back. After it the editor takes its own height again, so the box
     /// follows typing at once.
     const BACK: Duration = Duration::from_millis(700);
     let key = format!("composer-editor-{}-{}", thread.environment, thread.thread);
     let content = format!("{key}-content");
-    let editor = (!t3_requests::waiting(app, thread)).then(|| editor_box(app, cx, thread));
+    let editor =
+        (!t3_requests::waiting(app, thread)).then(|| editor_box(app, cx, thread, grows_down));
     let mut places = app.get::<EditorMotion>().places.borrow_mut();
     let place = places.entry(thread.clone()).or_insert_with(|| EditorPlace {
         bounds: Live::new([0.0; 4]),
@@ -219,7 +220,7 @@ fn part(app: &App, cx: &Cx<App>, thread: &ThreadRef, key: &str, content: Option<
     motion::opening(app, cx, key, open, content)
 }
 
-fn editor_box(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
+fn editor_box(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, grows_down: bool) -> El {
     let c = &app.colors;
     let composer = app.get::<Composer>();
     let draft = composer.drafts.get(thread);
@@ -246,9 +247,8 @@ fn editor_box(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
         .child(
             col()
                 .w_full()
-                .pb(8.0)
                 .opacity(if held { 0.65 } else { 1.0 })
-                .child(grown(app, cx, thread, field)),
+                .child(grown(app, cx, thread, field, grows_down)),
         )
         .children(error.map(|error| {
             col()
@@ -264,20 +264,24 @@ fn editor_box(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
     crate::drops::editor(app, thread, content)
 }
 
-/// Lets the box follow the text to its next height instead of jumping a line. The text stands on
-/// the bottom meanwhile, so a new line shows at once and only the space above it catches up.
+/// Lets the box follow the text to its next height instead of jumping a line. The text keeps its
+/// place on screen meanwhile. In a thread the box grows upwards, so the text stands on the bottom.
+/// On the home page it grows downwards, so the text stands on the top and the box uncovers the new
+/// line, with the space under it as a head start.
 ///
 /// `El::animated_height` would stay a line short: it forgets a new height when a second commit
 /// lands in the same frame, as quick typing makes happen.
-fn grown(app: &App, cx: &Cx<App>, thread: &ThreadRef, text: El) -> El {
+fn grown(app: &App, cx: &Cx<App>, thread: &ThreadRef, text: El, grows_down: bool) -> El {
     const TOP: f32 = 14.0;
+    const BOTTOM: f32 = 8.0;
     // Around the field, which itself knows nothing of its least and most lines.
     let key = format!("{}-room", field_key(thread));
-    let height = cx.layout_size(&key).map(|[_, height]| height + TOP);
+    let height = cx.layout_size(&key).map(|[_, height]| TOP + height + BOTTOM);
     // The field would unroll a new line by itself, and hide what is typed into it meanwhile.
     let field = col().key(key.clone()).w_full().shrink_by(0.0).instant_changes();
     let field = field.child(text.shrink_by(0.0));
-    let holder = col().key(format!("{key}-grown")).w_full().px(16.0).pt(TOP).justify_end();
+    let holder = col().key(format!("{key}-grown")).w_full().px(16.0).pt(TOP).pb(BOTTOM);
+    let holder = if grows_down { holder } else { holder.justify_end() };
     let Some(height) = height else { return holder.child(field) };
     let mut rooms = app.get::<EditorMotion>().rooms.borrow_mut();
     let room = rooms.entry(thread.clone()).or_insert_with(|| Live::new(height));
@@ -732,6 +736,43 @@ mod tests {
         assert!(motion.places.borrow().contains_key(&main));
         assert!(!motion.rooms.borrow().contains_key(&side));
         assert!(!motion.places.borrow().contains_key(&side));
+    }
+
+    #[test]
+    fn the_text_keeps_its_place_while_the_box_grows_either_way() {
+        const LINE: f32 = 22.0;
+        let size = (400.0, 300.0);
+        let scene = rune::App::new(rune::AppSpec::new("Growing", size, App::default, |app, cx| {
+            let grows_down = app.route == Route::Home;
+            let thread = ThreadRef { environment: "local".into(), thread: "typed".into() };
+            let text = el().w_full().h(*app.get::<f32>());
+            let page = col().w_full().h_full().child(grown(app, cx, &thread, text, grows_down));
+            if grows_down { page } else { page.justify_end() }
+        }));
+        let mut rt = scene.headless_runtime(size, rune::Env::default());
+        rt.state.insert(EditorMotion::default());
+        rt.state.insert(2.0 * LINE);
+        for (route, stays) in [(Route::Home, 0.0), (Route::Page("thread"), 1.0)] {
+            rt.update(move |app, _| app.route = route);
+            rt.update(|app, _| *app.get_mut::<f32>() = 2.0 * LINE);
+            (0..60).for_each(|_| _ = rt.frame(1.0 / 60.0));
+            // Where the first line starts on the home page, and where the last one ends in a thread.
+            let edge = |rt: &rune::Runtime<App>| {
+                let ([_, y, _, height], _) =
+                    rt.presented("composer-input-local-typed-room").unwrap();
+                y + height * stays
+            };
+            let rest = edge(&rt);
+            rt.update(|app, tx| {
+                *app.get_mut::<f32>() = 3.0 * LINE;
+                tx.animated();
+            });
+            for frame in 0..30 {
+                rt.frame(1.0 / 60.0);
+                let moved = edge(&rt) - rest;
+                assert!(moved.abs() < 0.5, "frame {frame} moved the text by {moved}");
+            }
+        }
     }
 
     #[test]

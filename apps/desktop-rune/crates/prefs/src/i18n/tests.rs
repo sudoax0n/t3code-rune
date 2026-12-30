@@ -5,9 +5,17 @@ fn load(code: &str) -> Translator {
 }
 
 #[test]
-fn every_bundled_language_has_a_readable_catalog() {
+fn every_bundled_language_has_its_whole_catalog() {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../web/src/i18n/translations");
     for language in LANGUAGES {
-        assert!(!language.messages().is_empty(), "{}", language.code);
+        let source = std::fs::read_to_string(format!("{folder}/{}.json", language.code)).unwrap();
+        let source: HashMap<Box<str>, Value> = serde_json::from_str(&source).unwrap();
+        let bundled: HashMap<_, _> = language
+            .messages()
+            .into_iter()
+            .map(|(key, text)| (key, serde_json::from_str::<Value>(text.get()).unwrap()))
+            .collect();
+        assert!(source.len() > 9000 && source == bundled, "{}", language.code);
     }
 }
 

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rune::Tx;
 use serde_json::json;
@@ -310,7 +311,7 @@ fn no_project(app: &App, place: &Place) -> Option<Row> {
 
 pub(crate) fn run(app: &mut App, tx: &mut Tx, thread: &ThreadRef, act: Act) {
     if !matches!(act, Act::LoadMore) {
-        app.get_mut::<Branches>().making_scratch = None;
+        app.get_mut::<Branches>().making_scratch.remove(thread);
     }
     match act {
         Act::Mode(mode) => {
@@ -363,42 +364,91 @@ fn pick_machine(
     actions::focus_composer(app, tx, &target);
 }
 
-/// Moves a draft to the folder for threads without a project on a machine that never used it,
-/// unless the draft went somewhere else, was sent or got another pick meanwhile.
+pub(crate) struct ScratchPick {
+    ticket: u64,
+    environment: EnvironmentId,
+    project: Option<Id>,
+}
+
+/// The destination of a switch still waiting for its workspace.
+pub fn pending_machine<'a>(app: &'a App, thread: &ThreadRef) -> Option<&'a EnvironmentId> {
+    Some(&app.try_get::<Branches>()?.making_scratch.get(thread)?.environment)
+}
+
 fn make_scratch(app: &mut App, tx: &mut Tx, thread: &ThreadRef, environment: EnvironmentId) {
     picker::close(app, tx);
     actions::focus_composer(app, tx, thread);
-    let Some((asked, machine)) =
-        draft::draft(app, thread).map(|draft| (draft.generation, draft.machine))
-    else {
+    if draft::draft(app, thread).is_none() {
         return;
-    };
-    // Load balancing would move the draft away before the folder is there.
-    draft::settle(app, thread, Machine::Picked);
+    }
     let state = app.get_mut::<Branches>();
-    let pick = state.ticket();
-    state.making_scratch = Some(pick);
-    let (thread, target) = (thread.clone(), environment.clone());
+    let ticket = state.ticket();
+    let pick = ScratchPick { ticket, environment: environment.clone(), project: None };
+    state.making_scratch.insert(thread.clone(), pick);
+    let from = thread.clone();
+    t3_ui::after(app, Duration::from_secs(10), move |app, tx| {
+        let detail = t(app, "The workspace took too long to load. Try again.", &[]);
+        scratch_failed(app, tx, &from, ticket, detail);
+    });
+    let from = thread.clone();
     let method = "projects.ensureScratch";
     actions::request(app, tx, &environment, method, json!({}), move |app, tx, answer| {
-        let is_waiting = Place::of(app, &thread).is_some_and(|place| {
-            place.is_editable() && place.draft.is_some_and(|draft| draft.generation == asked)
-        });
-        if !is_waiting || app.get::<Branches>().making_scratch != Some(pick) {
-            return;
-        }
-        match answer {
-            Ok(value) => {
-                let project = value["projectId"].as_str().unwrap_or_default().into();
-                pick_machine(app, tx, &thread, target, &project);
-            }
-            Err(error) => {
-                draft::settle(app, &thread, machine);
-                let title = t(app, "Could not start without a project", &[]);
-                toast(app, tx, Toast::error(title).description(logic::failure(&error)));
-            }
-        }
+        let value = match answer {
+            Ok(value) => value,
+            Err(error) => return scratch_failed(app, tx, &from, ticket, logic::failure(&error)),
+        };
+        let Some(id) = value["projectId"].as_str().filter(|id| !id.is_empty()) else {
+            let detail = t(app, "The machine did not return a workspace.", &[]);
+            return scratch_failed(app, tx, &from, ticket, detail);
+        };
+        scratch_created(app, tx, &from, ticket, id.into());
     });
+}
+
+fn scratch_created(app: &mut App, tx: &mut Tx, from: &ThreadRef, ticket: u64, project: Id) {
+    let Some(pick) = app.get_mut::<Branches>().making_scratch.get_mut(from) else { return };
+    if pick.ticket != ticket {
+        return;
+    }
+    pick.project = Some(project);
+    let target = pick.environment.clone();
+    scratch_listed(app, tx, &target);
+}
+
+fn scratch_failed(app: &mut App, tx: &mut Tx, from: &ThreadRef, ticket: u64, detail: String) {
+    let pending = &mut app.get_mut::<Branches>().making_scratch;
+    if pending.get(from).is_some_and(|pick| pick.ticket == ticket) {
+        pending.remove(from);
+        let title = t(app, "Could not start without a project", &[]);
+        toast(app, tx, Toast::error(title).description(detail));
+    }
+}
+
+/// The RPC and the project list can arrive in either order. Moving before both arrive
+/// leaves the draft without a workspace, so its manual machine choice cannot be saved.
+pub(crate) fn scratch_listed(app: &mut App, tx: &mut Tx, environment: &EnvironmentId) {
+    let pending = &app.get::<Branches>().making_scratch;
+    if pending.is_empty() || !app.environments.contains_key(environment) {
+        return;
+    }
+    let ready = pending
+        .iter()
+        .filter_map(|(from, pick)| {
+            let project = pick.project.as_ref()?;
+            if pick.environment != *environment
+                || app.get::<Store>().project(environment, project).is_none()
+            {
+                return None;
+            }
+            Some((from.clone(), project.clone()))
+        })
+        .collect::<Vec<_>>();
+    for (from, project) in ready {
+        app.get_mut::<Branches>().making_scratch.remove(&from);
+        if Place::of(app, &from).is_some_and(|place| place.is_editable()) {
+            pick_machine(app, tx, &from, environment.clone(), &project);
+        }
+    }
 }
 
 fn go(
@@ -477,6 +527,41 @@ mod tests {
         assert!(!notice(&app, true));
         checkout(&mut app, "other");
         assert!(notice(&app, true));
+    }
+
+    #[test]
+    fn a_machine_pick_waits_for_its_scratch_project_and_respects_a_newer_pick() {
+        let mut app = App::default();
+        let tx = &mut Tx::default();
+        t3_store::register(&mut app);
+        t3_ui::register(&mut app);
+        crate::register(&mut app);
+        connect(&mut app, "remote");
+        let folder =
+            |id: &str| json!([{ "id": id, "title": "No project", "workspaceRoot": "/scratch" }]);
+        fill_machine(&mut app, "studio", folder("local"));
+        let from = ThreadRef { environment: "studio".into(), thread: "draft".into() };
+        let to = ThreadRef { environment: "remote".into(), ..from.clone() };
+        draft::begin_draft(&mut app, tx, &from, "local".into());
+        let choose = |app: &mut App, tx: &mut Tx| {
+            run(app, tx, &from, Act::Machine(to.environment.clone(), None));
+            app.get::<Branches>().making_scratch[&from].ticket
+        };
+        let first = choose(&mut app, tx);
+        let second = choose(&mut app, tx);
+        scratch_created(&mut app, tx, &from, first, "old".into());
+        fill_machine(&mut app, "remote", folder("old"));
+        app.emit(tx, t3_store::ShellChanged(to.environment.clone()));
+        scratch_created(&mut app, tx, &from, second, "new".into());
+        assert_eq!(pending_machine(&app, &from), Some(&to.environment));
+        assert!(draft::draft(&app, &to).is_none());
+
+        fill_machine(&mut app, "remote", folder("new"));
+        app.emit(tx, t3_store::ShellChanged(to.environment.clone()));
+        assert!(pending_machine(&app, &from).is_none());
+        let moved = draft::draft(&app, &to).unwrap();
+        assert_eq!(moved.machine, Machine::Picked);
+        assert_eq!(&*moved.project, "new");
     }
 
     #[test]

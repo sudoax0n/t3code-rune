@@ -59,19 +59,7 @@ fn list(app: &App, typed: &str, group: Group) -> Vec<Row> {
     grouped(vec![Group::new(key, label, items)])
 }
 
-const JUMPS: [&str; 9] = [
-    "thread.jump.1",
-    "thread.jump.2",
-    "thread.jump.3",
-    "thread.jump.4",
-    "thread.jump.5",
-    "thread.jump.6",
-    "thread.jump.7",
-    "thread.jump.8",
-    "thread.jump.9",
-];
-
-/// The same keys where there are thread tabs.
+/// The keys that go to a tab also pick a numbered row.
 const TAB_JUMPS: [&str; 9] = [
     "tabs.jump.1",
     "tabs.jump.2",
@@ -86,8 +74,7 @@ const TAB_JUMPS: [&str; 9] = [
 
 /// Which numbered row a jump shortcut means.
 pub fn jump_of(command: &str) -> Option<usize> {
-    let place = |jumps: [&str; 9]| jumps.iter().position(|jump| *jump == command);
-    place(JUMPS).or_else(|| place(TAB_JUMPS))
+    TAB_JUMPS.iter().position(|jump| *jump == command)
 }
 
 /// The projects a new thread can go in, and how one begins in the chosen project.

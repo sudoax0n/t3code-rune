@@ -213,6 +213,7 @@ pub(crate) fn can_balance(app: &App, place: &Place) -> bool {
         && place.server.is_none()
         && place.worktree.is_none()
         && !place.is_scratch(app)
+        && crate::pending_machine(app, place.thread).is_none()
         && !keeps_machine(app, place.thread)
         && machines(app, place).len() > 1
 }

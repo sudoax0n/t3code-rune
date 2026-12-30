@@ -51,6 +51,8 @@ if [[ $IDENTITY != - ]]; then SIGN+=(--timestamp); fi
 find "$APP/Contents/Resources" -type f -print0 | while IFS= read -r -d '' file; do
   if file -b "$file" | grep -q '^Mach-O'; then
     lipo "$file" -verify_arch "$MAC_ARCH" || { echo "$file is not for $MAC_ARCH" >&2; exit 1; }
+    # Local builds can use Node from PATH. Bundled Node only needs its exported symbols for addons.
+    if [[ $file == "$APP/Contents/Resources/node" ]]; then strip -x "$file"; fi
     "${SIGN[@]}" --entitlements "$HERE/entitlements.plist" "$file"
   fi
 done
@@ -67,7 +69,15 @@ if [[ -n ${BROWSER_PASSKEYS_PROFILE:-} ]]; then
   entitlements="$WORK/app-entitlements.plist"
 fi
 "${SIGN[@]}" --entitlements "$entitlements" "$APP"
-codesign --verify --deep --strict "$APP"
+# macOS can keep files compressed on disk and unpack them as it reads them, which halves the installed
+# size. Copying the app out of the disk image with macOS keeps them that way.
+if ditto --hfsCompression "$APP" "$WORK/small.app" && codesign --verify --deep --strict "$WORK/small.app"; then
+  rm -rf "$APP"
+  mv "$WORK/small.app" "$APP"
+else
+  rm -rf "$WORK/small.app"
+  codesign --verify --deep --strict "$APP"
+fi
 
 ln -s /Applications "$WORK/dmg/Applications"
 DMG=$OUT/t3-code-rune-$VERSION-$ARCH.dmg

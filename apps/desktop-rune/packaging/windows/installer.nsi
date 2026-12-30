@@ -14,6 +14,7 @@ Unicode true
 
 Var Updating
 Var Installing
+Var Previous
 Name "T3 Code Rune"
 AllowSkipFiles off
 OutFile "${SETUP}"
@@ -122,12 +123,17 @@ FunctionEnd
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "T3 Code Rune is still running. Quit it, then try again." /SD IDCANCEL IDRETRY +3
     SetErrorLevel 2
     Quit
+    StrCpy $1 0
   ${Loop}
 !macroend
 
 Section "Install"
   !insertmacro WaitFor "$INSTDIR\t3code.exe"
-  !insertmacro WaitFor "$INSTDIR\resources\node.exe"
+  ; The browser keeps its native messaging host running between Rune sessions.
+  ; It locks node.exe for writing, but we can still move the whole directory.
+  ${If} $Updating != 1
+    !insertmacro WaitFor "$INSTDIR\resources\node.exe"
+  ${EndIf}
 
   ; The new executable can explain an early launch before the server is ready.
   ; Replace it before touching the old server in case Windows still has it locked.
@@ -153,16 +159,23 @@ Section "Install"
   ; must not leave a partially written resources directory.
   File /r "${FILES}\resources"
   SetOutPath "$INSTDIR"
-  RMDir /r "$INSTDIR\.rune-previous"
   ${If} ${FileExists} "$INSTDIR\resources\*.*"
+    ; A host may span several updates. Leave its locked files for a later cleanup.
+    CreateDirectory "$INSTDIR\.rune-previous"
+    StrCpy $Previous 0
+    ${DoWhile} ${FileExists} "$INSTDIR\.rune-previous\$Previous\*.*"
+      IntOp $Previous $Previous + 1
+    ${Loop}
     ClearErrors
-    Rename "$INSTDIR\resources" "$INSTDIR\.rune-previous"
+    Rename "$INSTDIR\resources" "$INSTDIR\.rune-previous\$Previous"
     IfErrors failed
   ${EndIf}
   ClearErrors
   Rename "$INSTDIR\.rune-next\resources" "$INSTDIR\resources"
   ${If} ${Errors}
-    Rename "$INSTDIR\.rune-previous" "$INSTDIR\resources"
+    ${If} $Previous != ""
+      Rename "$INSTDIR\.rune-previous\$Previous" "$INSTDIR\resources"
+    ${EndIf}
     failed:
     MessageBox MB_ICONSTOP "Could not replace the server files. Close T3 Code Rune and run setup again." /SD IDOK
     Abort
@@ -171,6 +184,14 @@ Section "Install"
   RMDir /r "$INSTDIR\.rune-previous"
   File "${FILES}\icon.ico"
   WriteUninstaller "$INSTDIR\uninstall.exe"
+
+  ; Windows can keep these files compressed and unpack them as it reads them. Where that does not
+  ; work, they stay as they are. LZX saves a fifth more, but takes 25 seconds instead of 6.
+  ; /D can point at a shared folder. Only recurse into the server we just installed.
+  nsExec::Exec /TIMEOUT=60000 '"$SYSDIR\compact.exe" /c /a /i /q /exe:xpress16k t3code.exe icon.ico uninstall.exe'
+  Pop $0
+  nsExec::Exec /TIMEOUT=60000 '"$SYSDIR\compact.exe" /c /s:"$INSTDIR\resources" /a /i /q /exe:xpress16k "*"'
+  Pop $0
 
   CreateShortCut "$SMPROGRAMS\T3 Code Rune.lnk" "$INSTDIR\t3code.exe" "" "$INSTDIR\icon.ico"
 

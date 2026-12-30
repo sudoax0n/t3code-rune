@@ -37,6 +37,8 @@ struct ThreadTabs {
     closed: Vec<(ThreadRef, usize)>,
     /// Threads a server has listed, so one that is deleted can be told from one that is starting.
     listed: HashSet<ThreadRef>,
+    /// Tabs in the order they were on screen, the latest first.
+    recent: Vec<ThreadRef>,
     strip: view::Strip,
     /// The left half's share of a split view.
     share: f32,
@@ -216,6 +218,10 @@ fn update(app: &mut App, tx: &mut Tx, change: impl FnOnce(&mut Tabs)) {
         tx.scroll_into_view_in(view::STRIP, view::tab_key(active));
     }
     let moved_on = tabs.active != before.active;
+    let (active, open) = (tabs.active.clone(), tabs.open.clone());
+    let recent = &mut app.get_mut::<ThreadTabs>().recent;
+    recent.retain(|tab| Some(tab) != active.as_ref() && open.contains(tab));
+    recent.splice(0..0, active);
     let menu = app.get::<ThreadTabs>().strip.menu.as_ref();
     if moved_on || menu.is_some_and(|thread| saved.open.iter().all(|it| *it != name(thread))) {
         t3_ui::close(app, tx, view::MENU);
@@ -258,10 +264,14 @@ fn step(app: &mut App, tx: &mut Tx, forward: bool) {
     }
 }
 
+/// Counts the tabs in the row, not those in its menu.
 fn jump(app: &mut App, tx: &mut Tx, index: usize) {
-    let open = &tabs(app).open;
-    let tab = if index == usize::MAX { open.last() } else { open.get(index) };
-    if let Some(tab) = tab.cloned() {
+    let folded = app.get::<ThreadTabs>().strip.folded.borrow();
+    let mut row = tabs(app).open.iter().filter(|tab| !folded.contains(tab));
+    let tab = if index == usize::MAX { row.next_back() } else { row.nth(index) };
+    let tab = tab.cloned();
+    drop(folded);
+    if let Some(tab) = tab {
         show(app, tx, &tab);
     }
 }

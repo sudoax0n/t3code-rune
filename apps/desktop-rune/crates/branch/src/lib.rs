@@ -39,6 +39,7 @@ pub use draft::{
 pub use mismatch::branch_notice;
 pub use place::{machines_to_add, project_folder};
 pub use pull_request::open_pull_request_checkout;
+pub use rows::pending_machine;
 pub use toolbar::toolbar;
 
 /// Hold a subscription while the hover card is mounted, sharing it with the toolbar.
@@ -68,8 +69,8 @@ pub(crate) struct Branches {
     pub holds: HashMap<ThreadRef, actions::Hold>,
     /// The latest pick of each thread. An older one still being confirmed gives way.
     pub picks: HashMap<ThreadRef, u64>,
-    /// The pick of "No project" that waits for its folder. Any newer pick takes its place.
-    pub making_scratch: Option<u64>,
+    /// Drafts waiting for the target machine to list its "No project" folder.
+    pub making_scratch: HashMap<ThreadRef, rows::ScratchPick>,
     pub tickets: u64,
     /// Drafts whose base branch is being looked for on the machine they moved to.
     pub carrying: HashSet<ThreadRef>,
@@ -114,6 +115,7 @@ pub fn register(app: &mut App) {
     app.on::<ShellChanged>(|app, tx, ShellChanged(environment)| {
         draft::retire(app, tx, environment);
         actions::prune_holds(app);
+        rows::scratch_listed(app, tx, environment);
     });
     app.command("composer.workspace", |app, tx| picker::open(app, tx, picker::Column::Project));
     app.command("composer.branch", |app, tx| picker::open(app, tx, picker::Column::Branch));

@@ -20,7 +20,7 @@ pub struct Video<'a> {
     pub signed: Option<(EnvironmentId, Value)>,
 }
 
-/// Draws a video that plays where it stands. Without one, a video is a link.
+/// Draws a video that can be played. Without one, a video is a link.
 pub struct VideoPlayer(pub fn(&App, &Video<'_>) -> rune::El);
 
 /// A picture or video with a line of its own.

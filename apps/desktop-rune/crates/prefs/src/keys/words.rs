@@ -160,10 +160,8 @@ const CONDITIONS: &[(&str, &str, &str)] = &[
 ];
 
 fn jump(command: &str) -> Option<(&'static str, &str)> {
-    let thread = command.strip_prefix("thread.jump.").map(|n| ("Go to thread {n}", n));
-    let model = || command.strip_prefix("modelPicker.jump.").map(|n| ("Choose model {n}", n));
-    let tab = || command.strip_prefix("tabs.jump.").map(|n| ("Go to tab {n}", n));
-    thread.or_else(model).or_else(tab)
+    let model = command.strip_prefix("modelPicker.jump.").map(|n| ("Choose model {n}", n));
+    model.or_else(|| command.strip_prefix("tabs.jump.").map(|n| ("Go to tab {n}", n)))
 }
 
 fn script(command: &str) -> Option<String> {
@@ -199,9 +197,6 @@ pub fn command_label(app: &App, command: &str) -> String {
 pub fn web_command_label(app: &App, command: &str) -> String {
     if let Some((_, label)) = WEB_NAMES.iter().find(|(known, _)| *known == command) {
         return t(app, label, &[]);
-    }
-    if let Some(n) = command.strip_prefix("thread.jump.") {
-        return t(app, "Thread: Jump: {n}", &[("n", n.into())]);
     }
     if let Some(n) = command.strip_prefix("modelPicker.jump.") {
         return t(app, "Model Picker: Jump: {n}", &[("n", n.into())]);

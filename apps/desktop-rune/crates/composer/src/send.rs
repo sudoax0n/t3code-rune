@@ -104,6 +104,9 @@ pub(crate) fn blocked(app: &App, thread: &ThreadRef) -> Option<String> {
     if is_offline(app, thread) {
         return Some(t(app, "Environment disconnected", &[]));
     }
+    if t3_branch::pending_machine(app, thread).is_some() {
+        return Some(t(app, "Waiting for the workspace", &[]));
+    }
     if crate::workspace::blocked(app, thread) {
         return Some(t(app, "Workspace folder missing", &[]));
     }
@@ -185,7 +188,9 @@ pub(crate) fn send(app: &mut App, tx: &mut Tx, thread: &ThreadRef, how: How) {
     let files = t3_attachments::count(app, thread);
     let editing = t3_queue::is_editing(app, thread);
     let composer = app.get::<Composer>();
-    let waits = composer.held.contains_key(thread) || composer.finding.contains_key(thread);
+    let waits = composer.held.contains_key(thread)
+        || composer.finding.contains_key(thread)
+        || t3_branch::pending_machine(app, thread).is_some();
     if waits || t3_requests::waiting(app, thread) {
         return;
     }

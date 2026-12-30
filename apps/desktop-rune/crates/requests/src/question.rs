@@ -320,7 +320,8 @@ pub fn view(app: &App, thread: &ThreadRef, pending: &PendingQuestion, room: f32)
 }
 
 /// Holds the page on show. The next one comes in from the side it is on, and this one leaves by
-/// the other.
+/// the other. The first is there with the card: its options must not slide away from a pointer on
+/// its way to them.
 fn pages(key: &str, backwards: bool, page: El) -> El {
     let way = if backwards { -SLIDE } else { SLIDE };
     // The old words are gone before the new ones show, as both stand in the same place.
@@ -328,7 +329,7 @@ fn pages(key: &str, backwards: bool, page: El) -> El {
     let slide =
         |from: f32| Transition::opacity().combined(Transition::offset(from, 0.0)).springs(springs);
     let page = page.transition(slide(way)).enter_delay(0.08);
-    col().key(key).w_full().clip_x().child_exit(slide(-way)).child(page)
+    col().key(key).w_full().mount_whole().clip_x().child_exit(slide(-way)).child(page)
 }
 
 fn prose(app: &App, words: &str, key: &str) -> El {
@@ -634,4 +635,36 @@ fn footer(app: &App, ask: &Ask, answered: &Answered, off: bool) -> El {
         .child(el().grow(1.0))
         .children(stop)
         .child(forward.build(app))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_question_appears_in_place_and_only_the_next_one_slides() {
+        let size = (400.0, 200.0);
+        let scene = rune::App::new(rune::AppSpec::new("Pages", size, App::default, |app, _| {
+            let page = app.get::<Option<&'static str>>();
+            let page = page.map(|key| el().key(key).w(100.0).h(20.0));
+            col().w_full().h_full().children(page.map(|page| pages("pages", false, page)))
+        }));
+        let mut rt = scene.headless_runtime(size, rune::Env::default());
+        rt.state.insert(None::<&'static str>);
+        rt.frame(0.016);
+        let mut show = |key: &'static str| {
+            rt.update(move |app, tx| {
+                *app.get_mut() = Some(key);
+                tx.animated();
+            });
+            rt.frame(0.016);
+            let first = rt.presented(key).expect("it is there").0[0];
+            (0..60).for_each(|_| _ = rt.frame(0.016));
+            (first, rt.presented(key).expect("it stays").0[0])
+        };
+        let (first, rest) = show("one");
+        assert_eq!(first, rest);
+        let (first, rest) = show("two");
+        assert!(first > rest + SLIDE / 2.0, "from {first} to {rest}");
+    }
 }

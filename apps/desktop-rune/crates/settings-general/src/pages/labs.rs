@@ -91,6 +91,12 @@ fn beta(app: &App) -> Vec<El> {
     rows.extend([
         device_switch(
             app,
+            "readable-tabs",
+            "Keep tab titles long enough to read. Tabs that no longer fit move into a menu at the end of the row. Those that need you and those you used last stay out of it.",
+            field!(readable_tabs_enabled),
+        ),
+        device_switch(
+            app,
             "task-manager",
             "Show memory and CPU in thread details. Open Task Manager there to inspect local processes.",
             field!(task_manager_enabled),

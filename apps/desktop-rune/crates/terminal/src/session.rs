@@ -31,6 +31,9 @@ const RESIZE_QUIET: Duration = Duration::from_millis(150);
 const DETACH_DELAY: Duration = Duration::from_millis(200);
 /// Hidden terminals that keep their screen, so coming back to one is instant.
 const KEPT: usize = 8;
+/// What the lines of all but the last one hidden may take together. The rest are read from the
+/// server again.
+const KEPT_BYTES: usize = 32 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
@@ -166,17 +169,33 @@ pub fn unmount(app: &mut App, key: &Key) {
         session.sent = None;
         session.epoch += 1;
         let terminals = app.get_mut::<Terminals>();
-        let mut hidden: Vec<(u64, Key)> = terminals
+        let mut hidden: Vec<(u64, usize, Key)> = terminals
             .sessions
             .iter()
             .filter(|(_, session)| !session.mounted)
-            .map(|(key, session)| (session.used, key.clone()))
+            .map(|(key, it)| (it.used, it.shared.engine.lock().bytes(), key.clone()))
             .collect();
-        hidden.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
-        for (_, key) in hidden.into_iter().skip(KEPT) {
+        hidden.sort_by_key(|(used, ..)| std::cmp::Reverse(*used));
+        for key in over_budget(hidden) {
             terminals.sessions.remove(&key);
         }
     });
+}
+
+/// The ones to let go of, given the last used first with what each takes. The first is not counted,
+/// so a long log hidden last leaves room for the small ones before it.
+fn over_budget<K>(hidden: Vec<(u64, usize, K)>) -> Vec<K> {
+    let (mut kept, mut taken) = (1, 0);
+    let mut over = Vec::new();
+    for (_, bytes, key) in hidden.into_iter().skip(1) {
+        if kept < KEPT && taken + bytes <= KEPT_BYTES {
+            kept += 1;
+            taken += bytes;
+        } else {
+            over.push(key);
+        }
+    }
+    over
 }
 
 /// The pane has room for this many cells. The first call attaches.
@@ -478,6 +497,17 @@ fn changed(app: &mut App, _tx: &mut Tx, key: &Key) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_hidden_logs_make_room_for_small_ones() {
+        let mb = |mb: usize| mb << 20;
+        let sizes = [mb(48), mb(1), mb(30), mb(2), mb(1)];
+        let hidden =
+            |sizes: &[usize]| sizes.iter().enumerate().map(|(k, it)| (0, *it, k)).collect();
+        assert_eq!(over_budget(hidden(&sizes)), [3]);
+        assert_eq!(over_budget(hidden(&[mb(1); KEPT + 2])), [KEPT, KEPT + 1]);
+        assert!(over_budget::<usize>(Vec::new()).is_empty());
+    }
 
     #[test]
     fn an_unsent_thread_uses_the_project_until_a_worktree_exists() {

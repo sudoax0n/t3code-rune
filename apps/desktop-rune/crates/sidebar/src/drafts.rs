@@ -45,7 +45,7 @@ pub fn listed(app: &App) -> Vec<Unsent> {
     drafts
 }
 
-pub fn section(app: &App, drafts: &[Unsent], hints: &[Option<String>]) -> Option<El> {
+pub fn section(app: &App, drafts: &[Unsent]) -> Option<El> {
     let here = t3_composer::current(app);
     if drafts.is_empty() {
         return None;
@@ -53,16 +53,7 @@ pub fn section(app: &App, drafts: &[Unsent], hints: &[Option<String>]) -> Option
     let cards = drafts.iter().enumerate().map(|(index, draft)| {
         let open = Some(&draft.thread) == here.as_ref();
         let row = card(app, draft, open);
-        motion::list_item(
-            row.children(
-                hints
-                    .get(index)
-                    .and_then(Option::as_ref)
-                    .map(|label| crate::view::hint(app, label, open)),
-            ),
-            index,
-        )
-        .key(format!("draft-{}", draft.thread.thread))
+        motion::list_item(row, index).key(format!("draft-{}", draft.thread.thread))
     });
     Some(col().key("sidebar-drafts").w_full().pb(8.0).children(cards))
 }

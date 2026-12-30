@@ -257,6 +257,7 @@ pub fn workspace(app: &App, thread: &ThreadRef) -> Result<Workspace, String> {
 pub fn end_draft(app: &mut App, thread: &ThreadRef) {
     let state = app.get_mut::<Branches>();
     state.drafts.remove(thread);
+    state.making_scratch.remove(thread);
     state.holds.remove(thread);
     state.picks.remove(thread);
     state.carrying.remove(thread);

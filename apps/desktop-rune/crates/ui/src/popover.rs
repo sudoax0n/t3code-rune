@@ -94,8 +94,7 @@ impl Popover {
             .padding(self.padding)
             .min_h(0.0)
             .child(content)
-            .modal_tx(true, move |app: &mut App, tx: &mut Tx| close(app, tx, &key))
-            .focus_return(anchor);
+            .modal_tx(true, move |app: &mut App, tx: &mut Tx| close(app, tx, &key));
         if let Some(width) = self.width {
             panel = panel.w(width);
         }
@@ -170,4 +169,73 @@ fn hover(app: &mut App, key: &str, over: bool, tx: &mut Tx) {
         }
         tx.animated();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit, col, el, text_input};
+
+    use super::*;
+
+    const KEY: &str = "colours";
+
+    fn start() -> Runtime<App> {
+        let size = (400.0, 300.0);
+        let scene = rune::App::new(rune::AppSpec::new("Popover", size, App::default, |app, cx| {
+            let field = text_input(app.get::<TextEdit>(), rune::TextStyle::new(14.0, 400.0))
+                .on_edit(|app: &mut App| app.get_mut::<TextEdit>())
+                .key("field");
+            let trigger = el().size(80.0, 24.0).role("button").label("Colours").focusable(true);
+            let trigger = trigger.press_on_return();
+            let trigger = Popover::new(KEY).build(app, trigger, || {
+                el().key("red").size(80.0, 24.0).role("button").label("Red").focusable(true)
+            });
+            app.compose(col().w_full().h_full().child(field).child(trigger), cx)
+        }));
+        let mut rt = scene.headless_runtime(size, Env::default());
+        crate::register(&mut rt.state);
+        rt.state.insert(TextEdit::default());
+        frames(&mut rt);
+        rt
+    }
+
+    fn frames(rt: &mut Runtime<App>) {
+        (0..30).for_each(|_| _ = rt.frame(1.0 / 60.0));
+    }
+
+    fn press(rt: &mut Runtime<App>, key: Key) {
+        rt.key(KeyEvent { key, mods: Mods::NONE });
+        frames(rt);
+    }
+
+    fn focused(rt: &mut Runtime<App>) -> Option<String> {
+        let (tell, told) = std::sync::mpsc::channel();
+        rt.update(move |_, tx| tell.send(tx.focused().map(str::to_owned)).unwrap());
+        told.recv().unwrap()
+    }
+
+    #[test]
+    fn closing_gives_focus_back_to_where_it_was() {
+        let trigger = format!("{KEY}-trigger");
+        for before in [Some("field"), Some(&*trigger), None] {
+            let mut rt = start();
+            rt.update(move |_, tx| tx.blur());
+            if let Some(key) = before.map(str::to_owned) {
+                rt.update(move |_, tx| tx.focus(key, false));
+            }
+            frames(&mut rt);
+            // A shortcut opens it from anywhere. Its button is pressed in place.
+            if before == Some(&*trigger) {
+                press(&mut rt, Key::Enter);
+            } else {
+                rt.update(|app, tx| crate::open(app, tx, KEY));
+                frames(&mut rt);
+            }
+            assert!(is_open(&rt.state, KEY));
+            assert_ne!(focused(&mut rt).as_deref(), before);
+            press(&mut rt, Key::Escape);
+            assert!(!is_open(&rt.state, KEY));
+            assert_eq!(focused(&mut rt).as_deref(), before);
+        }
+    }
 }

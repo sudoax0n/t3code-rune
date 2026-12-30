@@ -113,6 +113,9 @@ fn button(app: &App, place: &Place) -> El {
         .hover_group()
         .focus_ring(1.5, -1.5, c.focus)
         .focusable(true)
+        // The cursor stays in the message, which gets the keys back once the picker is closed.
+        .keyboard_focus_only()
+        .preserve_focus_on_press(true)
         .role("button")
         .label(t(app, "Where the thread runs", &[]))
         .expanded(open)
@@ -136,6 +139,11 @@ fn ink(app: &App, part: El, open: bool) -> El {
 fn summary(app: &App, place: &Place, branch: Option<El>, open: bool) -> El {
     let c = &app.colors;
     let say = |words: String| ink(app, text(words).font(font::SMALL_MEDIUM), open);
+    if let Some(target) = crate::pending_machine(app, place.thread) {
+        let label = machine_label(app, target);
+        let words = t(app, "Switching to {machine}…", &[("machine", label.as_str().into())]);
+        return row().shrink().gap(6.0).items_center().child(say(words).truncate().shrink());
+    }
     let title = place.project.title.to_string();
     // The names give way first, never the pictures.
     let mut whole = row()

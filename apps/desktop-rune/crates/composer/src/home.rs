@@ -99,8 +99,9 @@ pub(crate) fn ensure(app: &mut App, tx: &mut Tx) {
     let store = app.get::<Store>();
     if let Some(home) = current(app) {
         let listed = store.project(&home.environment, &home.project).is_some();
-        // Until its machine connects nobody knows whether the project is still there.
-        if listed || !home.listed || store.shell(&home.environment).is_none() {
+        // A connected machine may still be loading its projects or showing a cached list.
+        let caught_up = store.shell(&home.environment).is_some_and(|shell| shell.is_synchronized());
+        if listed || !home.listed || !caught_up {
             if listed && !home.listed {
                 app.get_mut::<Composer>().homes[0].listed = true;
                 save(app);
@@ -338,6 +339,49 @@ mod tests {
         assert!(appended.starts_with("Keep this ") && appended.ends_with("Why?"));
         assert!(appended.contains("PR #42"));
         assert_eq!(crate::text(&app, &thread), text);
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_restored_draft_waits_for_its_machine_to_finish_listing_projects() {
+        use t3_core::intent::Connected;
+        use t3_store::fixtures::fill_machine;
+
+        let dir = std::env::temp_dir().join(&*new_id());
+        let launch = || {
+            let mut app = App::default();
+            t3_prefs::register_in(&mut app, &dir);
+            t3_store::register(&mut app);
+            t3_branch::register(&mut app);
+            t3_model_picker::register(&mut app);
+            let homes = load(&app);
+            app.insert(Composer { homes, ..Composer::default() });
+            register(&mut app);
+            app
+        };
+        let tx = &mut Tx::default();
+        let scratch = |id: &str| serde_json::json!([{ "id": id, "title": "No project", "workspaceRoot": "/scratch" }]);
+        let remote = EnvironmentId::from("remote");
+        let project = Id::from("away");
+        let mut app = launch();
+        fill_machine(&mut app, &remote, scratch(&project));
+        let thread = start(&mut app, tx, &remote, &project, None, false);
+        t3_prefs::flush(&app);
+        drop(app);
+
+        let mut app = launch();
+        fill_machine(&mut app, "studio", scratch("local"));
+        app.emit(tx, Connected(remote.clone()));
+        app.emit(tx, ShellChanged("studio".into()));
+        assert_eq!(current(&app).unwrap().thread_ref(), thread);
+
+        fill_machine(&mut app, &remote, serde_json::json!([]));
+        app.emit(tx, ShellChanged(remote.clone()));
+        fill_machine(&mut app, &remote, scratch(&project));
+        app.emit(tx, ShellChanged(remote));
+        assert_eq!(current(&app).unwrap().thread_ref(), thread);
+        assert_eq!(t3_branch::draft(&app, &thread).unwrap().project, project);
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
     }
