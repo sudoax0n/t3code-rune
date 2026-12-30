@@ -21,6 +21,7 @@ mod pet_jobs;
 mod pets;
 mod reactions;
 mod reply;
+pub use reply::response_record;
 mod rows;
 mod rules;
 mod started_by;
@@ -35,6 +36,7 @@ pub use guests::{Note, NotesChanged, here, note_row, notes};
 pub use list::section as sidebar_section;
 pub use started_by::{started_by_mark, started_by_tag};
 pub use t3_pets::{portrait, sheet_bytes as sheet};
+pub use t3_settings_connections::bots::enabled;
 
 use data::BotRef;
 
@@ -90,9 +92,15 @@ pub fn open_settings(app: &mut App, tx: &mut Tx, environment: &EnvironmentId, bo
 }
 
 /// A bot's own chat is not watched. Scenes may run without bots.
+pub fn can_watch(app: &App, thread: &ThreadRef) -> bool {
+    app.try_get::<data::Bots>().is_some()
+        && enabled(app, &thread.environment)
+        && !is_bot_thread(app, thread)
+        && data::all(app).next().is_some()
+}
+
 pub fn watch_item(app: &App, thread: &ThreadRef) -> Option<t3_ui::MenuItem> {
-    app.try_get::<data::Bots>()?;
-    if is_bot_thread(app, thread) || data::all(app).next().is_none() {
+    if !can_watch(app, thread) {
         return None;
     }
     let thread = thread.clone();

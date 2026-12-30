@@ -56,7 +56,7 @@ fn finish(mut child: Child, limit: Duration) -> bool {
     }
 }
 
-pub fn capture() -> Result<Picture, String> {
+pub fn capture(_: bool) -> Result<Picture, String> {
     let again = "Try the capture again.";
     let gone = "The active window is not available for capture.";
     let mut script = Command::new("/usr/bin/osascript")
@@ -90,5 +90,14 @@ pub fn capture() -> Result<Picture, String> {
     let png = png.and_then(Result::ok).ok_or(again)?;
     let title = window.title.trim();
     let name = if title.is_empty() { found.owner.name.trim() } else { title };
-    Ok(Picture { png, name: name.to_owned() })
+    Ok(Picture { png, name: name.to_owned(), app_name: found.owner.name, text: None })
+}
+
+pub fn shifts() -> (bool, bool) {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+    }
+    // SAFETY: reads the combined session state for kVK_Shift and kVK_RightShift.
+    unsafe { (CGEventSourceKeyState(0, 56), CGEventSourceKeyState(0, 60)) }
 }

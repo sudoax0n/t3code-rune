@@ -3,11 +3,13 @@
 mod add;
 mod address;
 mod balance;
+mod diagnosis;
 mod link_dialog;
 pub use link_dialog::dialog as link_dialog;
 pub mod linked;
 mod routes;
 mod row;
+mod wsl;
 
 use std::collections::HashSet;
 
@@ -24,6 +26,7 @@ use crate::machine;
 
 #[derive(Default)]
 struct Connections {
+    distros: Option<Result<Vec<t3_backend::WslDistro>, t3_backend::Message>>,
     add: add::Add,
     address: address::Edit,
     links: linked::Links,
@@ -32,6 +35,7 @@ struct Connections {
     unfolded: HashSet<String>,
     /// Rows whose routes are unfolded.
     routes: HashSet<String>,
+    diagnostics: HashSet<String>,
     dragging: Option<routes::Held>,
 }
 
@@ -64,7 +68,17 @@ pub fn view(app: &App, _: &mut Cx<App>) -> El {
 }
 
 fn this_app(app: &App) -> Option<El> {
-    let on = t3_backend::connection(app, LOCAL)?.enabled;
+    let mut rows = Vec::new();
+    if let Some(local) = t3_backend::connection(app, LOCAL) {
+        rows.push(local_environment(app, local.enabled));
+    }
+    if t3_backend::can_configure_wsl(app) {
+        rows.extend(wsl::rows(app));
+    }
+    (!rows.is_empty()).then(|| SettingsSection::new(t(app, "This app", &[])).rows(rows).build(app))
+}
+
+fn local_environment(app: &App, on: bool) -> El {
     let title = t(app, "Local environment", &[]);
     let words = if on {
         "Run agents on this computer. Turn off to use T3 Code Rune only with remote environments."
@@ -88,11 +102,7 @@ fn this_app(app: &App) -> Option<El> {
         })
         .switch(app);
     let row = SettingsRow::new("local-environment", title).description(t(app, words, &[]));
-    Some(
-        SettingsSection::new(t(app, "This app", &[]))
-            .row(row.control(switch).build(app))
-            .build(app),
-    )
+    row.control(switch).build(app)
 }
 
 /// Pinned ones first, then by name.

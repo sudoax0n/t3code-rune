@@ -74,6 +74,24 @@ impl Mind {
         }
     }
 
+    pub fn follow_window(&mut self, right: f32, now: f64) {
+        if !self.resting() || self.hovered() {
+            return;
+        }
+        self.halt(now);
+        let edge = right - self.size();
+        let goal = self.area.keep([edge, self.anchor[1]], self.size())[0];
+        let dx = goal - self.anchor[0];
+        if dx.abs() < 160.0 {
+            return;
+        }
+        self.home = goal;
+        self.faces_right = dx > 0.0;
+        let seconds = (dx.abs() / 220.0).min(4.0);
+        self.walk = Some(Walk::new(0.0, dx, seconds, now));
+        self.start(Timer::StrollEnd, now + f64::from(seconds));
+    }
+
     pub(super) fn stroll(&mut self, now: f64) {
         let gait = self.shown.art.gait();
         let (direction, roll) = ((self.random)(), (self.random)() as f32);

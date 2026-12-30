@@ -73,11 +73,16 @@ pub fn absolute(cwd: &str, path: &str) -> String {
 }
 
 /// `path` relative to `cwd` when it lies inside it.
-pub fn workspace_path<'a>(cwd: &str, path: &'a str) -> &'a str {
+pub fn workspace_path<'a>(cwd: &str, path: &'a str) -> std::borrow::Cow<'a, str> {
     let root = cwd.trim_end_matches(['/', '\\']);
+    // A link may already have lost the project prefix. Let the server resolve
+    // parent steps, including those after symlinks, before choosing a tree.
+    if path.split(['/', '\\']).any(|part| part == "..") {
+        return absolute(cwd, path).into();
+    }
     let inside = path.strip_prefix(root).and_then(|rest| rest.strip_prefix(['/', '\\']));
     let relative = inside.filter(|rest| !root.is_empty() && !rest.is_empty()).unwrap_or(path);
-    relative.strip_prefix("./").unwrap_or(relative)
+    relative.strip_prefix("./").unwrap_or(relative).into()
 }
 
 #[cfg(test)]
@@ -103,5 +108,8 @@ mod tests {
         assert_eq!(workspace_path("/w/app", "/w/app/src/a.rs"), "src/a.rs");
         assert_eq!(workspace_path("/w/app", "/w/apple/a.rs"), "/w/apple/a.rs");
         assert_eq!(workspace_path("/w", "./a.rs"), "a.rs");
+        assert_eq!(workspace_path("/w", "/w/../other"), "/w/../other");
+        assert_eq!(workspace_path("/w", "../other"), "/w/../other");
+        assert_eq!(workspace_path("/w", "/w/漢字"), "漢字");
     }
 }

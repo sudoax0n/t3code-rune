@@ -1,4 +1,5 @@
-//! Whether a plan's allowance is used up for a model, so a new thread starts on the fallback.
+//! What is left of a plan's allowance for a model, and whether it is used up, so a new thread
+//! starts on the fallback.
 
 use serde::Deserialize;
 use t3_prefs::parse_time;
@@ -9,8 +10,12 @@ use crate::catalog::Catalog;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Window {
+pub struct Window {
     id: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    label: String,
     used_percent: Option<f64>,
     #[serde(default)]
     overage_allowed: bool,
@@ -56,13 +61,71 @@ pub fn used_up(catalog: &Catalog, it: &ModelSelection, now: i64) -> Option<UsedU
     blocking(catalog.entry(&it.instance_id)?.it, &it.model, now)
 }
 
-fn blocking(provider: &ServerProvider, model: &str, now: i64) -> Option<UsedUp> {
+/// The allowance a row of the picker shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Limit {
+    pub label: String,
+    /// Percent.
+    pub left: i64,
+}
+
+/// The session's allowance, or the week's for a plan without one. A figure from before a reset
+/// says nothing about what is left now, so it does not count.
+pub fn first(
+    provider: &ServerProvider,
+    windows: &[Window],
+    model: &str,
+    now: i64,
+) -> Option<Limit> {
+    let applies =
+        |it: &Window| it.is_current(now) && it.is_for(model) && in_scope(provider, model, &it.id);
+    let of_kind = |kind: &str| windows.iter().find(|it| it.kind == kind && applies(it));
+    let window = of_kind("session").or_else(|| of_kind("weekly"))?;
+    let left = (100.0 - window.used_percent?.clamp(0.0, 100.0)).round() as i64;
+    Some(Limit { label: window.label.clone(), left })
+}
+
+pub fn windows(provider: &ServerProvider) -> Vec<Window> {
     let windows = provider.rest.get("usageLimits").and_then(|it| it.get("windows")?.as_array());
-    let windows: Vec<Window> = windows
-        .into_iter()
-        .flatten()
-        .filter_map(|window| Window::deserialize(window).ok())
-        .collect();
+    windows.into_iter().flatten().filter_map(|window| Window::deserialize(window).ok()).collect()
+}
+
+impl Window {
+    /// Whether it has not reset since it was read.
+    fn is_current(&self, now: i64) -> bool {
+        self.resets_at.as_deref().and_then(parse_time).is_none_or(|at| at > now)
+    }
+
+    /// Whether the server lets it count for `model`.
+    fn is_for(&self, model: &str) -> bool {
+        let maker = model.split('/').next().unwrap_or_default();
+        self.model_ids.as_ref().is_none_or(|ids| ids.iter().any(|id| id == model))
+            && self.provider_ids.as_ref().is_none_or(|ids| ids.iter().any(|id| id == maker))
+    }
+}
+
+/// Whether the allowance `id` counts for `model`: some agents meter families of models apart.
+fn in_scope(provider: &ServerProvider, model: &str, id: &str) -> bool {
+    match provider.driver.as_str() {
+        "claudeAgent" => {
+            id.strip_prefix("seven_day_").is_none_or(|scope| token(model).contains(scope))
+        }
+        "antigravity" => {
+            let listed = provider.models.iter().find(|it| it.aliases.iter().any(|it| it == model));
+            let slug = listed.map_or(model, |it| it.slug.as_str());
+            let family = slug.split_once('-').map(|(family, _)| family);
+            !matches!(
+                (id.split_once('-').map(|(pool, _)| pool), family),
+                (Some("gemini"), Some("claude" | "gpt")) | (Some("3p"), Some("gemini"))
+            )
+        }
+        "opencode" => !id.starts_with("go_") || model.starts_with("opencode-go/"),
+        _ => true,
+    }
+}
+
+fn blocking(provider: &ServerProvider, model: &str, now: i64) -> Option<UsedUp> {
+    let windows = windows(provider);
     let has = |id: &str| windows.iter().any(|it| it.id == id);
     let driver = provider.driver.as_str();
     // Credits and extra spending only count on plans without allowances of their own.
@@ -71,23 +134,17 @@ fn blocking(provider: &ServerProvider, model: &str, now: i64) -> Option<UsedUp> 
         "claudeAgent" if has("five_hour") || has("seven_day") => "monthly_spend",
         _ => "",
     };
-    let maker = model.split('/').next().unwrap_or_default();
     let used_up: Vec<&Window> = windows
         .iter()
         .filter(|it| {
             !it.overage_allowed && it.id != ignored && it.used_percent.unwrap_or(0.0) >= 100.0
         })
-        .filter(|it| it.model_ids.as_ref().is_none_or(|ids| ids.iter().any(|id| id == model)))
-        .filter(|it| it.provider_ids.as_ref().is_none_or(|ids| ids.iter().any(|id| id == maker)))
-        .filter(|it| it.resets_at.as_deref().and_then(parse_time).is_none_or(|at| at > now))
+        .filter(|it| it.is_for(model))
+        .filter(|it| it.is_current(now))
         .collect();
     let first = |blocks: &dyn Fn(&str) -> bool| used_up.iter().find(|it| blocks(&it.id));
     let out = |id: &str| used_up.iter().any(|it| it.id == id);
     let found = match driver {
-        "claudeAgent" => first(&|id| match id.strip_prefix("seven_day_") {
-            Some(scope) => token(model).contains(scope),
-            None => true,
-        }),
         "cursor" => {
             let split = has("apiPercentUsed") && has("autoPercentUsed");
             let own =
@@ -100,19 +157,7 @@ fn blocking(provider: &ServerProvider, model: &str, now: i64) -> Option<UsedUp> 
                 _ => false,
             })
         }
-        "antigravity" => {
-            let listed = provider.models.iter().find(|it| it.aliases.iter().any(|it| it == model));
-            let slug = listed.map_or(model, |it| it.slug.as_str());
-            let family = slug.split_once('-').map(|(family, _)| family);
-            first(&|id| {
-                !matches!(
-                    (id.split_once('-').map(|(pool, _)| pool), family),
-                    (Some("gemini"), Some("claude" | "gpt")) | (Some("3p"), Some("gemini"))
-                )
-            })
-        }
-        "opencode" => first(&|id| !id.starts_with("go_") || model.starts_with("opencode-go/")),
-        _ => used_up.first(),
+        _ => first(&|id| in_scope(provider, model, id)),
     };
     found.map(|it| UsedUp { resets_at: it.resets_at.as_deref().and_then(parse_time) })
 }

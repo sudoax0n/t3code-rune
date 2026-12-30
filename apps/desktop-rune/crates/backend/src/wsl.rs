@@ -2,7 +2,7 @@
 //! call says so.
 
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -43,6 +43,22 @@ pub fn distros() -> Result<Vec<WslDistro>, Message> {
     if !cfg!(windows) {
         return Err("WSL is not available on this system".into());
     }
+    // On machines without WSL, wsl.exe is an installer stub. Opening Settings
+    // must not prompt the user to install anything.
+    let installed = ["WSLService", "LxssManager"].iter().any(|service| {
+        let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{service}");
+        rune::process::command("reg.exe")
+            .args(["query", &key])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    if !installed {
+        return Err(
+            "Could not find WSL. Check that Windows Subsystem for Linux is installed.".into()
+        );
+    }
     let output = run(None, &["--list", "--verbose"], "", LIST_LIMIT)
         .map_err(|error| Message::plain(format!("Unable to list WSL distributions: {error}")))?;
     Ok(parse_distros(&output))
@@ -54,7 +70,6 @@ pub struct Wsl {
     pub bundle: Bundle,
     pub distro: Option<String>,
     pub secret: String,
-    pub port: u16,
 }
 
 impl Wsl {
@@ -75,7 +90,10 @@ impl Wsl {
         }
         let distro = self.distro.as_deref();
         let retry = |error: String| Refusal::retry(error);
-        run(distro, &["--", "true"], "", WAKE_LIMIT).map_err(retry)?;
+        run(distro, &["--", "true"], "", WAKE_LIMIT).map_err(|error| {
+            let name = distro.unwrap_or("the default distro");
+            Refusal::retry(format!("WSL could not start {name}: {error}"))
+        })?;
 
         let probe = run(distro, &["--", "bash", "-l", "-s"], PROBE, PROBE_LIMIT).map_err(retry)?;
         let probe = String::from_utf8_lossy(&probe).into_owned();
@@ -113,27 +131,36 @@ impl Wsl {
             command.env("T3CODE_DESKTOP_HOST_SCOPE", scope);
             command.env("WSLENV", "T3CODE_DESKTOP_HOST_SCOPE/u");
         }
-        let readiness_secret = crate::random::hex::<32>();
-        let bootstrap = json!({
-            "mode": "desktop",
-            "noBrowser": true,
-            "port": self.port,
-            // Windows reaches the distro through its own network address.
-            "host": "0.0.0.0",
-            "desktopBootstrapToken": crate::random::bootstrap_token(&self.secret),
-            "desktopBootstrapSecret": self.secret,
-            "desktopReadinessSecret": readiness_secret,
-            "tailscaleServeEnabled": false,
-            "tailscaleServePort": 443,
-        });
-        Ok(Launch {
-            command,
-            bootstrap: bootstrap.to_string(),
-            bootstrap_fd: BootstrapFd::Stdin,
-            http_base: format!("http://{}:{}", address(distro), self.port),
-            readiness_secret,
-        })
+        launch(command, address(distro), &self.secret)
     }
+}
+
+fn launch(command: Command, address: IpAddr, secret: &str) -> Result<Launch, Refusal> {
+    // The readiness probe needs the actual port before we start the server.
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|listener| listener.local_addr())
+        .map_err(|error| Refusal::retry(format!("Could not choose a WSL server port: {error}")))?
+        .port();
+    let readiness_secret = crate::random::hex::<32>();
+    let bootstrap = json!({
+        "mode": "desktop",
+        "noBrowser": true,
+        "port": port,
+        // Windows reaches the distro through its own network address.
+        "host": "0.0.0.0",
+        "desktopBootstrapToken": crate::random::bootstrap_token(secret),
+        "desktopBootstrapSecret": secret,
+        "desktopReadinessSecret": readiness_secret,
+        "tailscaleServeEnabled": false,
+        "tailscaleServePort": 443,
+    });
+    Ok(Launch {
+        command,
+        bootstrap: bootstrap.to_string(),
+        bootstrap_fd: BootstrapFd::Stdin,
+        http_base: format!("http://{address}:{port}"),
+        readiness_secret,
+    })
 }
 
 /// The name shown for a WSL environment.
@@ -247,6 +274,17 @@ fn parse_distros(output: &[u8]) -> Vec<WslDistro> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_uses_the_port_passed_to_wsl() {
+        let Ok(launch) = launch(Command::new("wsl.exe"), Ipv4Addr::LOCALHOST.into(), "test") else {
+            panic!("could not pick a port")
+        };
+        let bootstrap: serde_json::Value = serde_json::from_str(&launch.bootstrap).unwrap();
+        let port = bootstrap["port"].as_u64().unwrap();
+        assert_ne!(port, 0);
+        assert_eq!(launch.http_base, format!("http://127.0.0.1:{port}"));
+    }
 
     #[test]
     fn reads_the_distro_list() {

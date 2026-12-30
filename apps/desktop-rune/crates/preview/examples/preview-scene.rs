@@ -1,7 +1,7 @@
 //! The browser panel alone, on the server `scripts/test-server.sh` starts (run with `--realtime`).
 //! `OPEN` is the address to open. With `AS=agent` an agent opens it, over the chat. With `AS=mac` it
 //! opens in the app as on a Mac, and then in the browser agents work in. Without a server it shows
-//! a thread of the fixtures.
+//! a thread of the fixtures. AS=remote exercises moving between the two on the same test server.
 
 use rune::{Cx, El};
 use t3_core::{App, Environment, EnvironmentId, Route, ThreadRef, demo, intent};
@@ -50,7 +50,8 @@ fn setup(app: &mut App) {
 }
 
 fn live(app: &mut App, url: String, token: &str, folder: &std::path::Path) {
-    let home = EnvironmentId::from("local");
+    let remote = std::env::var("AS").is_ok_and(|who| who == "remote");
+    let home = EnvironmentId::from(if remote { "remote" } else { "local" });
     let session = t3_core::session::Session::sign_in(&url, token).expect("signs in");
     let client = session.connect(|_| {}).expect("connects");
     let access_token = session.access_token.clone();
@@ -96,7 +97,7 @@ fn live(app: &mut App, url: String, token: &str, folder: &std::path::Path) {
                     });
                 } else {
                     let is_mac = std::env::var("AS").is_ok_and(|who| who == "mac");
-                    if is_mac {
+                    if is_mac || remote {
                         #[cfg(not(any(target_os = "macos", windows)))]
                         t3_web_view::pretend();
                         t3_preview::scene::own(app, thread.environment.clone());

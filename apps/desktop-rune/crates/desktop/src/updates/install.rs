@@ -53,7 +53,7 @@ impl Kind {
 
 /// The AppImage this process runs from. Programs started by an AppImage inherit its variables, so
 /// this app has to be inside the mounted folder too.
-fn app_image() -> Option<PathBuf> {
+pub(crate) fn app_image() -> Option<PathBuf> {
     let image = PathBuf::from(std::env::var_os("APPIMAGE")?);
     let mounted = PathBuf::from(std::env::var_os("APPDIR")?).canonicalize().ok()?;
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;

@@ -97,6 +97,22 @@ fn organise(app: &App, menu: Menu, target: &ThreadRef, thread: &Thread) -> Menu 
             let label = t(app, "Move to project…", &[]);
             item(label, target, t3_machines::open_change_project).disabled(thread.is_working())
         }))
+        .maybe(can_turn_into_project(app, target, thread).then(|| {
+            let label = t(app, "Turn into project", &[]);
+            item(label, target, actions::turn_into_project).disabled(thread.is_working())
+        }))
+}
+
+fn can_turn_into_project(app: &App, target: &ThreadRef, thread: &Thread) -> bool {
+    let environment = &target.environment;
+    !thread.lineage.side_chat
+        && thread.worktree_path.as_deref().is_some_and(|path| !path.trim().is_empty())
+        && app.environments.contains_key(environment)
+        && server::capability(app, environment, "threadProjectFromScratch")
+        && app
+            .get::<Store>()
+            .project(environment, &thread.project_id)
+            .is_some_and(|project| server::is_scratch(app, environment, &project.workspace_root))
 }
 
 /// The server refuses to move a thread whose turn still runs.

@@ -1,6 +1,6 @@
 //! The card in its states: `SCENE=secret cargo run -p t3-requests --example requests-scene -- --snap a.png`.
 //! Scenes are `asking`, `secret` and `link`, plus `hooks`, `file`, `preview`, `key` and `child`,
-//! which run against a stand-in server in this process. It prints what it is sent, and refuses it
+//! which run against a stand-in server in this process. It prints non-secret requests, and refuses it
 //! when `FAIL` is set. `LATE` holds the request back for 1.5 s. Those need `--realtime`.
 
 use std::collections::HashMap;
@@ -117,6 +117,7 @@ fn connect(app: &mut App, scene: String) -> ThreadRef {
         client,
     };
     let thread = ThreadRef { environment: "stand-in".into(), thread: "parent".into() };
+    t3_settings_connections::set_demo_permissions(app, &thread.environment, &["providers:manage"]);
     // Opened before the server is known, so that `Connected` makes the only subscription.
     t3_store::open_thread(app, &thread);
     app.environments.insert(thread.environment.clone(), connected);
@@ -141,6 +142,15 @@ fn serve(mut socket: WebSocket<TcpStream>, scene: &str) {
         let chunk =
             |id: &Value, it: Value| json!({ "_tag": "Chunk", "requestId": id, "values": [it] });
         match request["tag"].as_str().unwrap_or_default() {
+            "subscribeServerConfig" if scene == "key" => {
+                let config = json!({
+                    "secretRequestReferences": true, "featureFlags": { "secretProviders": true },
+                    "settings": { "secretProviders": { "work": {
+                        "kind": "one_password", "label": "Work", "config": { "account": "work" }
+                    } } }
+                });
+                send(chunk(id, json!({ "version": 1, "type": "snapshot", "config": config })));
+            }
             "orchestration.subscribeShell" => {
                 let threads = json!([shell("parent", scene), shell("child", scene)]);
                 let snapshot = json!({ "snapshotSequence": 1, "projects": [], "threads": threads });
@@ -157,7 +167,9 @@ fn serve(mut socket: WebSocket<TcpStream>, scene: &str) {
             }
             tag if tag.starts_with("subscribe") => {}
             tag => {
-                eprintln!("SENT {tag} {}", request["payload"]);
+                if !tag.starts_with("secrets.") {
+                    eprintln!("SENT {tag} {}", request["payload"]);
+                }
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 let refused = std::env::var_os("FAIL").is_some();
                 let exit = if refused {

@@ -1,7 +1,8 @@
 //! The code tab over a made-up pull request, without a server:
 //! `cargo run -p t3-pr-code --example pr-code-scene -- --settle --snap out.png`.
 //! `SHOW=guide` opens the guide instead. `STATE=loading|failed|empty|raw|gitlab|read-only|unlinked`
-//! changes the pull request, and `STATE=none|running|broken|stale` its guide. `BESIDE=1` puts it
+//! changes the pull request. `LINK` supplies a commit path or diff fragment.
+//! `STATE=none|running|broken|stale` changes its guide. `BESIDE=1` puts it
 //! next to a thread, `FOLDED=1` starts with the files folded, `TREE=1` opens the file tree, `SPLIT=1`
 //! draws the diff side by side. `BIG=60` is a change of that many long files, to measure scrolling:
 //! `BIG=60 ... --script wheel.json --frames 240` prints the time a frame takes.
@@ -69,6 +70,11 @@ fn arrive(app: &mut App, tx: &mut Tx) {
     if state == "unlinked" {
         return;
     }
+    if let Some(t3_pr_code::anchor::Anchor::Code { commit, file }) =
+        t3_pr_code::anchor::parse(&format!("{url}{}", var("LINK")))
+    {
+        t3_pr_code::follow(app, tx, &environment, &url, commit, file);
+    }
     let mut feed = |method: &str, answer: Value| {
         t3_pr_code::feed(app, tx, &environment, &url, method, answer);
     };
@@ -125,7 +131,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
         "guide" => t3_pr_code::guide_tab(app, cx, environment, url),
         _ => t3_pr_code::tab(app, cx, environment, url),
     };
-    let review = t3_pr_code::review_button(app, cx, environment, url);
+    let review = t3_pr_code::review_button(app, cx, environment, url, None);
     el().w_full()
         .h_full()
         .on_mount(arrive)
@@ -186,7 +192,7 @@ fn activity() -> Value {
               "comments": [comment("c5", "theo", "This file is gone now, is the limit kept anywhere?")] },
         ],
         "commits": [
-            commit("1c0de5a7b", "Add a retry helper with growing waits", "2026-12-22T09:00:00Z"),
+            commit("1c0de5a7b1234567890123456789012345678901", "Add a retry helper with growing waits", "2026-12-22T09:00:00Z"),
             commit("2b1ffa90c", "Use it for uploads", "2026-12-23T09:00:00Z"),
             commit("9f2c41d3e", "Say how long it waits in the docs, and stop at five tries so a broken server is not asked forever", "2026-12-24T09:00:00Z"),
         ],

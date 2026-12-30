@@ -265,7 +265,13 @@ fn open(app: &mut App, tx: &mut Tx, key: &str, turn: u64, address: &Value) -> Op
             } else {
                 format!("{url}{start}&t3-inert-links&t3-contain-scroll")
             };
-            Framed { url, title: page.title.clone(), permissions: Default::default(), proof: None }
+            Framed {
+                url,
+                srcdoc: None,
+                title: page.title.clone(),
+                permissions: Default::default(),
+                proof: None,
+            }
         }
         What::Tool(tool_app) => {
             let Some(proof) = address["mcpAppDocumentProof"].as_str() else {
@@ -275,6 +281,7 @@ fn open(app: &mut App, tx: &mut Tx, key: &str, turn: u64, address: &Value) -> Op
             let url = with(&format!("t3-color-scheme={}", theme.appearance()));
             Framed {
                 url,
+                srcdoc: None,
                 title: tool_app.title(app),
                 permissions: tool_app.reference.permissions,
                 proof: Some(proof.to_owned()),
@@ -429,6 +436,8 @@ fn hear(app: &mut App, tx: &mut Tx, key: &str, event: Event) {
             }
         },
         // Only pages in the browser panel say these.
+        #[cfg(target_os = "macos")]
+        Event::Untrusted { .. } => {}
         Event::State(_)
         | Event::OpenElsewhere(_)
         | Event::Popup(_)

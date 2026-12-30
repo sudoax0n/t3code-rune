@@ -9,7 +9,7 @@ use t3_ui::{
 };
 
 use super::comments::{self, Editor, card, pencil, reactions};
-use super::{PAD, Scene, checks, faint, muted, people, prose, remark};
+use super::{PAD, Scene, checks, faint, muted, people, prose_with_tasks, remark};
 use crate::actions::{self, BODY};
 use crate::logic::{self, visible_body};
 use crate::state;
@@ -31,7 +31,15 @@ pub fn tab(scene: &Scene, cx: &mut Cx<App>) -> El {
     let about = |gap: f32| {
         col().w_full().gap(gap).child(people::reviewers(scene)).children(people::labels(scene))
     };
+    let runs = scene.app.try_get::<crate::WorkflowRuns>().and_then(|view| {
+        let mut input = serde_json::json!({"subject": detail.url});
+        if scene.pr.project.is_some() {
+            input["pullRequest"] = scene.pr.reference();
+        }
+        (view.0)(scene.app, input)
+    });
     let main = col()
+        .children(runs)
         .child(section(scene, "description", &scene.t("Description"), true, None, description))
         .child(section(
             scene,
@@ -134,13 +142,26 @@ fn description(scene: &Scene, cx: &mut Cx<App>) -> El {
                 }
             },
         }
-        .build(scene, edit);
+        .build(scene, cx, edit);
     }
-    let words = match visible_body(&detail.body) {
-        Some(body) => prose(scene, cx, "pr-description-md", &body),
+    let editable = logic::can_edit(detail) && !scene.pr.is_busy(BODY);
+    let body = scene.pr.task_draft.as_deref().unwrap_or(&detail.body);
+    let words = match visible_body(body) {
+        Some(_) => {
+            let tasks = editable.then(|| {
+                let key = scene.key.clone();
+                let body = body.to_owned();
+                let change: t3_markdown::TaskChange =
+                    std::rc::Rc::new(move |app, tx, offset, checked| {
+                        actions::toggle_task(app, tx, &key, &body, offset, checked);
+                    });
+                change
+            });
+            prose_with_tasks(scene, cx, "pr-description-md", body, tasks)
+        }
         None => faint(scene.app, scene.t("No description provided.")),
     };
-    let edit = logic::can_edit(detail).then(|| {
+    let edit = (editable && scene.pr.task_draft.is_none()).then(|| {
         pencil(scene, "Edit description", "pr-description-words", scene.on(actions::edit_body))
     });
     let can = scene.forge.reacts_to_description() && detail.capabilities.reactions;

@@ -17,6 +17,7 @@ use crate::{attachment, editor, text};
 fn setting(kind: Kind) -> Option<(&'static str, bool)> {
     match kind {
         Kind::Markdown => Some(("t3code.renderMarkdown", false)),
+        Kind::Html => Some(("t3code.renderBrowserFile", true)),
         Kind::Table => Some(("t3code.renderTable", true)),
         Kind::Mermaid => Some(("t3code.renderMermaid", true)),
         _ => None,
@@ -26,9 +27,12 @@ fn setting(kind: Kind) -> Option<(&'static str, bool)> {
 /// Whether the file has a view besides its text.
 fn can_render(file: &OpenFile) -> bool {
     let Content::Text(text) = &file.content else { return false };
+    if file.kind == Kind::Html {
+        return !text.truncated && (text.page.is_some() || t3_web_view::frames_supported());
+    }
     // The start of a table would read as all of it.
     let whole = !(text.truncated && file.kind == Kind::Table);
-    text.page.is_some() || (whole && setting(file.kind).is_some())
+    whole && setting(file.kind).is_some()
 }
 
 /// Whether the file shows as a page, table or drawing rather than as its text. Attachments start
@@ -52,10 +56,15 @@ fn toggle_rendered(app: &mut App, key: &FileKey) {
     let Some(file) = app.get_mut::<Files>().file_mut(key) else { return };
     file.source = key.attachment.is_some() && rendered;
     if let Content::Text(text) = &mut file.content
-        && file.kind == Kind::Table
         && !rendered
     {
-        text.table = Some(text.edit.text.as_bytes().into());
+        match file.kind {
+            Kind::Table => text.table = Some(text.edit.text.as_bytes().into()),
+            Kind::Html if text.saves.is_pending() => {
+                text.page = t3_documents::Html::read(text.edit.text.as_bytes());
+            }
+            _ => {}
+        }
     }
 }
 
@@ -96,7 +105,12 @@ pub fn buttons(app: &App, thread: &ThreadRef, key: &FileKey, file: Option<&OpenF
         };
         let of = key.clone();
         let toggle = tool("rendered", mark, t(app, label, &[])).pressed(rendered);
-        buttons.push(toggle.on_press(move |app, _| toggle_rendered(app, &of)));
+        buttons.push(toggle.on_press(move |app, tx| {
+            if app.get::<Files>().find.is_open(&of) {
+                crate::find::close(app, tx);
+            }
+            toggle_rendered(app, &of);
+        }));
     }
     let open_in = || open_in::control(app, "file-open-in", &key.target(Some(file)));
     let open_in = key.attachment.is_none().then(open_in);
@@ -125,7 +139,8 @@ pub fn buttons(app: &App, thread: &ThreadRef, key: &FileKey, file: Option<&OpenF
         let of = key.clone();
         let label = t(app, "Open file in preview browser", &[]);
         let open = tool("browser", Icon::Globe, label);
-        buttons.push(open.on_press(move |app, tx| open_in_browser(app, tx, &of)).build(app));
+        let owner = thread.clone();
+        buttons.push(open.on_press(move |app, _| open_in_browser(app, &owner, &of)).build(app));
     }
     let label = if file.saving_copy { "Preparing file…" } else { "Save file" };
     let of = key.clone();
@@ -145,9 +160,8 @@ pub fn reason(app: &App, error: &RpcError) -> String {
     said.map_or_else(|| t(app, "Please try again.", &[]), str::to_owned)
 }
 
-fn open_in_browser(app: &mut App, _tx: &mut Tx, key: &FileKey) {
-    let Some(file) = app.get::<Files>().file(key) else { return };
-    let thread = file.thread.clone();
+pub fn open_in_browser(app: &mut App, thread: &ThreadRef, key: &FileKey) {
+    let thread = thread.clone();
     // Pages in the project may load what sits beside them; other files stand alone.
     let purpose = if key.is_host() { Purpose::Page } else { Purpose::ProjectPage };
     asset::create(app, &thread.clone(), key, purpose, move |app, tx, asset| match asset {

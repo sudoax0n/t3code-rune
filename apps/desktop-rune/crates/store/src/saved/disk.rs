@@ -6,8 +6,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use t3_core::{EnvironmentId, ThreadRef};
 
 use crate::detail::{DetailEvent, SavedThread};
@@ -35,13 +34,13 @@ pub(super) struct SavedList {
 
 /// What each file holds. The ids are checked on reading, as a name may stand for two ids on a disk
 /// that ignores case.
-#[derive(Serialize)]
-struct File<'a, T> {
+#[derive(Serialize, Deserialize)]
+struct File<S, T> {
     version: u64,
-    environment: &'a str,
+    environment: S,
     /// The machine's label in a list, the thread's id in a thread.
-    name: &'a str,
-    event: &'a T,
+    name: S,
+    event: T,
 }
 
 impl Disk {
@@ -75,7 +74,7 @@ impl Disk {
         entries(&self.folder).filter_map(|machine| {
             let path = machine.path().join("list.json");
             read(&path, LIST_LIMIT, |environment, label, event| {
-                let event = ShellEvent::read(event)?;
+                let event = SavedShell::into_event(event);
                 Some(SavedList { environment: environment.into(), label: label.into(), event })
             })
         })
@@ -152,22 +151,20 @@ fn entries(folder: &Path) -> impl Iterator<Item = fs::DirEntry> + use<> {
 }
 
 /// Reads a file, or drops it when it is damaged, from another version or not what it should be.
-fn read<T>(
+fn read<T, E: DeserializeOwned>(
     path: &Path,
     limit: usize,
-    decode: impl FnOnce(&str, &str, Value) -> Option<T>,
+    decode: impl FnOnce(&str, &str, E) -> Option<T>,
 ) -> Option<T> {
     let size = fs::metadata(path).ok()?.len();
     let decoded = if size > limit as u64 {
         None
     } else {
         let bytes = fs::read(path).ok()?;
-        serde_json::from_slice::<Value>(&bytes).ok().and_then(|mut file| {
-            let event = file.get_mut("event")?.take();
-            let text = |key: &str| file.get(key)?.as_str();
-            let is_current = file.get("version")?.as_u64() == Some(VERSION);
-            is_current.then(|| decode(text("environment")?, text("name")?, event))?
-        })
+        serde_json::from_slice::<File<String, E>>(&bytes)
+            .ok()
+            .filter(|file| file.version == VERSION)
+            .and_then(|file| decode(&file.environment, &file.name, file.event))
     };
     if decoded.is_none() {
         remove_file(path);
@@ -184,7 +181,7 @@ fn write(path: &Path, file: &impl Serialize, limit: usize) {
     report("save", path, replace(path, &text.bytes));
 }
 
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         let mut builder = DirBuilder::new();
         builder.recursive(true);
@@ -197,7 +194,7 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    // Not synced: a file that a power cut damages is dropped, and the server has it all.
+    // Rename keeps a process exit from leaving a partial file. This does not sync on power loss.
     options.open(&temp)?.write_all(bytes)?;
     fs::rename(&temp, path)
 }

@@ -45,6 +45,20 @@ fn page(key: &str, title: String, icon: Icon, terms: &[&str], to: Page) -> Item 
 pub fn all(app: &App) -> Vec<Item> {
     let mut items = Vec::new();
     starting(app, &mut items);
+    if let Route::Thread(thread) = &app.route
+        && app.environments.contains_key(&thread.environment)
+        && server::capability(app, &thread.environment, "threadPullRequests")
+        && app.get::<Store>().thread(thread).is_some()
+    {
+        let target = thread.clone();
+        items.push(act(
+            "link-pull-request",
+            t(app, "Link pull request to thread", &[]),
+            Icon::Link2,
+            &["link", "pull request", "pr", "merge request", "mr", "attach", "stack"],
+            move |app, tx| app.emit(tx, t3_core::intent::LinkPullRequest(target.clone())),
+        ));
+    }
     if let Some(place) = place(app) {
         if matches!(app.route, Route::Thread(_)) {
             open_thread(app, &place, &mut items);
@@ -126,6 +140,15 @@ fn starting(app: &App, items: &mut Vec<Item>) {
                 .command("chat.newWithoutProject"),
         );
     }
+    if let Some(environment) = crate::triage::target(app) {
+        let terms = ["triage", "bug", "issue", "report", "broken", "debug", "help", "support"];
+        let mut item = act("triage", t("Triage an issue"), Icon::Bug, &terms, move |app, tx| {
+            crate::triage::start(app, tx, &environment);
+        });
+        let note = t("Investigate a Rune problem with an agent");
+        item.under = crate::item::Under::Note(note);
+        items.push(item);
+    }
     if let Some(environment) = bot_machine(app) {
         items.push(act(
             "new-bot",
@@ -153,9 +176,7 @@ fn starting(app: &App, items: &mut Vec<Item>) {
 }
 
 fn bot_machine(app: &App) -> Option<EnvironmentId> {
-    let on = |id: &EnvironmentId| {
-        app.environments.contains_key(id) && server::settings(app, id).bots_enabled
-    };
+    let on = |id: &EnvironmentId| t3_bots::enabled(app, id);
     let first = server::primary_environment(app).filter(on);
     first.or_else(|| app.environments.keys().filter(|id| on(id)).min().cloned())
 }
@@ -178,6 +199,126 @@ fn open_thread(app: &App, place: &Place, items: &mut Vec<Item>) {
         &find,
         "chat.find",
     ));
+    if t3_preview::can_find_in_page(app, thread) {
+        items.push(command(
+            "find-in-browser-page",
+            t("Find on page in browser"),
+            Icon::TextSearch,
+            &["find", "search", "browser", "preview", "page"],
+            "preview.find",
+        ));
+    }
+    if let Some(branch) = &row.branch {
+        let title =
+            t3_prefs::t(app, "New thread on {branch}", &[("branch", branch.as_str().into())]);
+        items.push(act(
+            "branch-thread",
+            title,
+            Icon::MessageSquarePlus,
+            &["branch", "git"],
+            on(t3_composer::new_thread_on_branch),
+        ));
+    }
+    if t3_popout::can_pop_out(app, thread) {
+        let terms = ["popout", "detach", "new window", "main window"];
+        let window = if t3_popout::is_open(app, thread) {
+            act(
+                "return-to-window",
+                t("Return to main window"),
+                Icon::SquareArrowDownLeft,
+                &terms,
+                on(|app, _, thread| t3_popout::close(app, thread)),
+            )
+        } else {
+            act(
+                "pop-out",
+                t("Pop out into window"),
+                Icon::SquareArrowOutUpRight,
+                &terms,
+                on(t3_popout::open),
+            )
+        };
+        items.push(window.command("thread.popout"));
+    }
+    if server::settings(app, &thread.environment).thread_groups_enabled {
+        let label = if row.group.is_some() { "Move to group…" } else { "Add to group…" };
+        items.push(act(
+            "add-to-group",
+            t(label),
+            Icon::ListTree,
+            &["organize"],
+            on(|app, tx, thread| {
+                t3_sidebar_row::add_to_group(app, tx, vec![thread.clone()]);
+            }),
+        ));
+        if row.group.is_some() {
+            items.push(act(
+                "remove-from-group",
+                t("Remove from group"),
+                Icon::Ungroup,
+                &["organize"],
+                on(|app, tx, thread| {
+                    t3_sidebar_row::set_group(app, tx, std::slice::from_ref(thread), None);
+                }),
+            ));
+        }
+    }
+    items.push(page(
+        "auto-settle",
+        t("Auto-settle behavior"),
+        Icon::Timer,
+        &["follow settings", "never"],
+        Page::AutoSettle(thread.clone()),
+    ));
+    if t3_machines::can_change_project(app, &thread.environment, &row) {
+        let mut item = act(
+            "move-project",
+            t("Move to project…"),
+            Icon::Folder,
+            &["thread"],
+            on(t3_machines::open_change_project),
+        );
+        item.disabled = row.is_working();
+        items.push(item);
+    }
+    if t3_machines::can_move(app, thread, &row) {
+        let mut item = act(
+            "move-machine",
+            t("Continue on another machine…"),
+            Icon::MonitorUp,
+            &["move", "thread"],
+            on(t3_machines::open_move),
+        );
+        item.disabled = row.is_working();
+        items.push(item);
+    }
+    if t3_bots::can_watch(app, thread) {
+        items.push(act(
+            "watch-with-bot",
+            t("Watch with a bot…"),
+            Icon::Eye,
+            &["thread"],
+            on(t3_bots::open_watch),
+        ));
+    }
+    let mut links = act(
+        "linked-items",
+        t("Show linked items"),
+        Icon::Link2,
+        &["pull requests", "merge requests", "issues", "stack", "prs", "mrs"],
+        on(t3_right_panel::show_linked_items),
+    );
+    links.disabled = !t3_right_panel::has_links(app, thread);
+    items.push(links);
+    let mut agents = act(
+        "subagents",
+        t("Show subagents"),
+        Icon::Bot,
+        &["agents", "lineage", "delegated", "children", "panel"],
+        on(t3_right_panel::show_subagents),
+    );
+    agents.disabled = !t3_right_panel::has_subagents(app, thread);
+    items.push(agents);
     let copy = |key, title, icon, terms: &[&str], value: String| {
         act(key, title, icon, terms, move |_, tx| t3_ui::copy(tx, value.clone()))
     };
@@ -276,6 +417,13 @@ fn open_thread(app: &App, place: &Place, items: &mut Vec<Item>) {
             })
         }));
     }
+    items.push(act(
+        "delete-thread",
+        t("Delete"),
+        Icon::Trash2,
+        &["remove", "thread"],
+        on(t3_sidebar_row::delete),
+    ));
     let change =
         Page::Folder(thread.environment.clone(), crate::state::Purpose::Thread(thread.clone()));
     let terms = ["workspace", "folder", "directory", "worktree", "change"];
@@ -418,9 +566,12 @@ fn places(app: &App, items: &mut Vec<Item>) {
     let terms = ["mcp", "connector", "another app", "outside agents", "server address"];
     let title = t("Use T3 Code Rune in another app (MCP)");
     items.push(act("use-in-another-app", title, Icon::Plug, &terms, |app, tx| {
-        if let Some(home) = crate::search::home_machine(app) {
-            t3_settings_connections::show_access(app, tx, &home);
-            t3_settings_general::open_setting(app, tx, "mcp-url");
+        // Never grant access to a different machine when the current one is offline.
+        let target = t3_composer::current(app)
+            .map(|thread| thread.environment)
+            .or_else(|| server::primary_environment(app));
+        if let Some(machine) = target {
+            t3_settings_connections::use_in_another_app(app, tx, &machine);
         } else {
             app.emit(tx, Navigate(Route::Settings("connections")));
         }
@@ -499,4 +650,53 @@ pub fn pin_project(
         }
     };
     store::update_project(app, tx, environment, &id.into(), &change, done);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_actions_follow_the_current_thread_and_keep_delete_confirmation() {
+        let mut app = App::default();
+        t3_ui::register(&mut app);
+        t3_store::register(&mut app);
+        t3_bots::register(&mut app);
+        let threads = store::fixtures::fill(&mut app);
+        let list = |app: &App, thread: ThreadRef| {
+            let place = Place {
+                environment: thread.environment.clone(),
+                thread,
+                title: "Atlas".into(),
+                folder: "/atlas".into(),
+            };
+            let mut items = Vec::new();
+            open_thread(app, &place, &mut items);
+            items
+        };
+        app.route = Route::Thread(threads.long.clone());
+        let items = list(&app, threads.long.clone());
+        let find = |key: &str| items.iter().find(|item| item.key == key);
+        assert!(find("action:watch-with-bot").is_none());
+        assert!(find("action:move-machine").is_none());
+        assert!(find("action:move-project").is_none());
+        assert!(find("action:pop-out").is_none());
+        assert!(find("action:find-in-browser-page").is_none());
+        assert!(!find("action:subagents").unwrap().disabled);
+        let asking = list(&app, threads.asking.clone());
+        assert!(asking.iter().any(|item| item.key == "action:subagents" && item.disabled));
+        let delete = find("action:delete-thread").unwrap();
+        let mut tx = Tx::default();
+        crate::register(&mut app);
+        app.on::<Navigate>(|app, _, Navigate(route)| app.route = route.clone());
+        let state = crate::state::palette_mut(&mut app);
+        state.open = true;
+        state.rows = vec![crate::item::Row::Item(Box::new(delete.clone()))];
+        app.emit(&mut tx, Navigate(Route::Thread(threads.asking)));
+        crate::keys::choose(&mut app, &mut tx, 0);
+        assert!(!t3_ui::is_confirming(&app));
+        app.route = Route::Thread(threads.long);
+        (delete.run)(&mut app, &mut tx);
+        assert!(t3_ui::is_confirming(&app));
+    }
 }

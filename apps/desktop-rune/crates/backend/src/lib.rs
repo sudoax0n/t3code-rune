@@ -11,17 +11,20 @@
 //!   [`add_connector`] for other routes such as T3 Connect.
 //! - Changing: [`retry`], [`set_enabled`], [`update_address`], [`remove`], [`restart_server`],
 //!   [`update_settings`].
+//! - Threads of the official T3 Code app: [`thread_copy`], [`copy_threads`].
 //! - Routes: a saved environment can have several, tried in order. [`pair_route`],
 //!   [`add_ssh_route`], [`remove_route`], [`reorder_routes`].
 //! - Quitting: `rune_app.on_quit_cleanup(t3_backend::QUIT_LIMIT, t3_backend::quit)`.
 //!
 //! Work happens on background threads and results come back through `app.handle`. Debug builds use
-//! their own T3 home (`$T3CODE_RUNE_HOME`, or a temp folder per program) and never `~/.t3`. With
+//! their own T3 home (`$T3CODE_RUNE_HOME`, or a temp folder per program) and only read `~/.t3`. With
 //! `T3_URL` and `T3_TOKEN` set, a debug build attaches to that server instead of starting one.
 
 mod catalog;
 mod connection;
 mod connectors;
+mod copy_settings;
+mod copy_threads;
 mod disk;
 mod http;
 mod manifest;
@@ -47,9 +50,11 @@ pub use connection::{
     Blocked, ConnectionEvents, ConnectionStatus, Connector, Failure, FailureKind, Link, OnClose,
     Phase,
 };
+pub use copy_threads::ThreadCopy;
 pub use disk::{path_on_server, shares_disk};
 pub use message::Message;
 pub use pairing::PairingTarget;
+pub use random::hex as random_hex;
 pub use removal::Removed;
 pub use routes::{RouteInfo, RouteKind};
 use rune::{QuitCleanup, Tx};
@@ -59,8 +64,32 @@ pub use ssh::SshTarget;
 pub use ssh::config::{SshHost, SshHostSource};
 use state::Backend;
 pub use state::{Changed, ConnectionInfo, ConnectionKind, Shutdown};
+use t3_core::intent::Connected;
 use t3_core::{App, EnvironmentId, Slot};
 pub use wsl::WslDistro;
+
+/// The version of the server this app brings along. The app has releases of its own.
+pub fn server_version() -> &'static str {
+    &manifest::SERVER.version
+}
+
+/// Run the bundled CLI against the same home the app uses.
+pub fn run_cli(args: &[std::ffi::OsString]) -> Result<i32, String> {
+    let bundle = paths::Bundle::find();
+    let home = paths::Home::find()?;
+    let mut command = std::process::Command::new(paths::find_node(&bundle)?);
+    command.arg(bundle.entry).args(args).env("T3CODE_HOME", home.base);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(command.exec().to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        let status = command.status().map_err(|error| error.to_string())?;
+        Ok(status.code().unwrap_or(1))
+    }
+}
 
 /// The server this app runs on this computer.
 pub const LOCAL: &str = "local";
@@ -73,6 +102,7 @@ pub fn register(app: &mut App) {
     let home = paths::Home::find();
     app.insert(Backend::new(home));
     app.fill(Slot::Overlay("backend"), view::overlay);
+    app.on::<Connected>(|app, _, Connected(environment)| copy_settings::check(app, environment));
     state::start(app);
 }
 
@@ -160,6 +190,19 @@ pub fn set_enabled(app: &mut App, tx: &mut Tx, id: &str, enabled: bool) {
 /// Stops the server this app runs and starts it again, or starts one that had given up.
 pub fn restart_server(app: &mut App, tx: &mut Tx, id: &str) {
     own_server::restart_server(app, tx, id);
+}
+
+/// Whether the threads of the official T3 Code app on this computer can be copied, and if they
+/// have been. `None` without that app, or when this app runs no local server.
+pub fn thread_copy(app: &App) -> Option<ThreadCopy> {
+    copy_threads::status(app)
+}
+
+/// Copies those threads into [`LOCAL`], which restarts for it, and says how it went. Threads that
+/// were copied before are left alone. The first time that app's settings come along. Asks first when
+/// an agent is working here.
+pub fn copy_threads(app: &mut App, tx: &mut Tx) {
+    copy_threads::ask(app, tx);
 }
 
 /// Forgets a saved environment and its token. The local server can only be turned off.
@@ -256,6 +299,11 @@ pub fn settings(app: &App) -> &DesktopSettings {
 /// Saves the change and restarts the server when it affects it.
 pub fn update_settings(app: &mut App, tx: &mut Tx, change: impl FnOnce(&mut DesktopSettings)) {
     own_server::update_settings(app, tx, change);
+}
+
+/// An attached debug session uses only its supplied server, even after relaunch.
+pub fn can_configure_wsl(app: &App) -> bool {
+    cfg!(windows) && app.try_get::<Backend>().is_some_and(|backend| !backend.attached)
 }
 
 /// The WSL distros on this computer, or why there are none to list.

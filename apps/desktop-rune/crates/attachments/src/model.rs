@@ -145,6 +145,7 @@ pub struct Attachments {
     sent: Vec<Item>,
     last_key: Key,
     pub dropping: Option<ThreadRef>,
+    pub flashing: Option<Key>,
     pub viewer: Option<Viewer>,
     /// Where a label field that is going away puts its last edits.
     pub no_label: TextEdit,
@@ -196,6 +197,17 @@ impl Attachments {
             _ => None,
         };
         self.items(thread).iter().filter_map(ready).collect()
+    }
+
+    /// The uploaded pictures whose bytes are here.
+    pub fn pictures(&self, thread: &ThreadRef) -> Vec<(Id, Arc<[u8]>)> {
+        let picture = |item: &Item| match (&item.state, &item.source) {
+            (State::Ready(id), Source::Memory(bytes)) if item.kind == Kind::Image => {
+                Some((id.clone(), Arc::clone(bytes)))
+            }
+            _ => None,
+        };
+        self.items(thread).iter().filter_map(picture).collect()
     }
 
     pub fn take(&mut self, thread: &ThreadRef) -> Vec<Attachment> {

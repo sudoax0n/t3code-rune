@@ -105,11 +105,7 @@ pub fn changed_repositories(detail: &ThreadDetail) -> Vec<Repository> {
 
 /// The folder the thread works in.
 pub fn thread_folder(app: &App, thread: &ThreadRef) -> Option<String> {
-    let store = app.get::<Store>();
-    let row = store.thread(thread)?;
-    row.worktree_path.clone().map(|path| path.to_string()).or_else(|| {
-        Some(store.project(&thread.environment, &row.project_id)?.workspace_root.clone())
-    })
+    t3_branch::project_folder(app, thread).map(|(_, cwd)| cwd.to_owned())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -181,7 +177,9 @@ pub fn target(app: &App, thread: &ThreadRef) -> Target {
     let store = app.get::<Store>();
     let detail = store.detail(thread).filter(|detail| detail.is_loaded());
     let turns = detail.map(turns).unwrap_or_default();
-    let scope = settle(panel.scope.clone(), default_scope(app), &turns, detail.is_some());
+    // A draft has no turn history to wait for, including when Latest turn is the default.
+    let draft = store.thread(thread).is_none() && t3_branch::draft(app, thread).is_some();
+    let scope = settle(panel.scope.clone(), default_scope(app), &turns, detail.is_some() || draft);
     let ignore_whitespace = diffs.ignore_whitespace(app);
     let completed = store.thread(thread).and_then(|row| row.latest_run_completed_at);
     let query = match &scope {
@@ -241,6 +239,58 @@ fn settle(chosen: Option<Scope>, default: Scope, turns: &[Turn], loaded: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draft_with_latest_turn_selected_can_still_show_git_changes() {
+        let mut app = App::default();
+        let dir = std::env::temp_dir().join(&*t3_store::new_id());
+        t3_prefs::register_in(&mut app, &dir);
+        t3_store::register(&mut app);
+        t3_branch::register(&mut app);
+        crate::register(&mut app);
+        let fixtures = t3_store::fixtures::fill(&mut app);
+        let thread = ThreadRef { thread: "draft".into(), ..fixtures.long.clone() };
+        let tx = &mut rune::Tx::default();
+        t3_branch::begin_draft(&mut app, tx, &thread, fixtures.project);
+        remember_default(&mut app, &Scope::LatestTurn);
+        let target = target(&app, &thread);
+        assert_eq!(target.scope, Scope::Branch);
+        assert!(matches!(target.query, Ok(Query::Git { cwd, .. }) if cwd == "/home/dev/atlas"));
+        assert_eq!(default_scope(&app), Scope::LatestTurn);
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn moving_a_draft_leaves_its_previous_repository_and_base_behind() {
+        let mut app = App::default();
+        t3_store::register(&mut app);
+        t3_branch::register(&mut app);
+        crate::register(&mut app);
+        let fixtures = t3_store::fixtures::fill(&mut app);
+        let thread = ThreadRef { thread: "draft".into(), ..fixtures.long };
+        let tx = &mut rune::Tx::default();
+        t3_branch::begin_draft(&mut app, tx, &thread, "harbor".into());
+        let panel = app.get_mut::<Diffs>().panel_mut(&thread);
+        panel.repository = Some("docs".into());
+        panel.repositories.push(Repository {
+            path: "docs".into(),
+            name: "docs".into(),
+            cwd: "/home/dev/harbor-docs".into(),
+        });
+        panel.base = Some("docs-main".into());
+        assert!(t3_branch::move_draft(
+            &mut app,
+            tx,
+            &thread,
+            &thread.environment,
+            &fixtures.project
+        ));
+        let moved = target(&app, &thread);
+        assert!(
+            matches!(moved.query, Ok(Query::Git { cwd, base: None, .. }) if cwd == "/home/dev/atlas")
+        );
+    }
 
     #[test]
     fn a_vanished_turn_gives_way_to_what_exists() {

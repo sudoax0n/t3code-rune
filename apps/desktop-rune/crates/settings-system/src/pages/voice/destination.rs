@@ -83,8 +83,8 @@ pub fn row(app: &App) -> El {
     let unset = choice.is_none();
     let chosen = choice.flatten();
     let label = |id: &str| app.environments.get(id).map(|found| found.label.clone());
-    let place = chosen.as_ref().and_then(|to| label(to.environment()));
-    let default = default.and_then(|to| label(to.environment()));
+    let place = chosen.as_ref().and_then(|to| label(to.environment()?));
+    let default = default.and_then(|to| label(to.environment()?));
     let gone = || t(app, "Chosen environment (unavailable)", &[]);
 
     let cannot = match &chosen {
@@ -112,7 +112,14 @@ pub fn row(app: &App) -> El {
         icon: Some(Icon::MicOff),
         brand: None,
     };
+    let device = chosen == Some(Destination::Device);
+    let available = !crate::voice::apple_locales(app).is_empty();
+    let apple = if available { "Apple Speech" } else { "Apple Speech (unavailable)" };
     match (&chosen, &default) {
+        (Some(Destination::Device), _) => {
+            trigger.name = t(app, apple, &[]);
+            trigger.icon = Some(Icon::Monitor);
+        }
         (Some(Destination::Cloud { provider, .. }), _) => {
             trigger.name = cloud_label(provider).to_owned();
             let server = place.clone().unwrap_or_else(|| t(app, "unavailable environment", &[]));
@@ -135,7 +142,7 @@ pub fn row(app: &App) -> El {
     let picker = menu(app, "voice-destination", trigger.build(app), |menu| {
         let choose = |to: Option<Destination>| {
             move |app: &mut App, tx: &mut Tx| {
-                consent::choose(app, to.clone());
+                consent::choose(app, tx, to.clone());
                 tx.animated();
             }
         };
@@ -146,6 +153,15 @@ pub fn row(app: &App) -> El {
                 .radio(chosen.is_none() && !unset)
                 .on_select(choose(None)),
         );
+        if available || device {
+            menu = menu.separator().label(t(app, "On this Mac", &[])).item(
+                MenuItem::new(t(app, apple, &[]))
+                    .key("device")
+                    .icon(Icon::Monitor)
+                    .radio(device)
+                    .on_select(choose(Some(Destination::Device))),
+            );
+        }
         let servers = servers(app);
         if !servers.is_empty() {
             menu = menu.separator().label(t(app, "On an environment", &[]));
@@ -156,7 +172,8 @@ pub fn row(app: &App) -> El {
             let on = chosen.as_ref() == Some(&to);
             menu = menu.item(item.radio(on).on_select(choose(Some(to))));
         }
-        let mut listed = matches!(chosen, Some(Destination::Environment { .. })) && place.is_some();
+        let mut listed =
+            device || matches!(chosen, Some(Destination::Environment { .. })) && place.is_some();
         for (id, label) in &servers {
             if !server::capability(app, id, "cloudVoiceTranscription") {
                 continue;
@@ -164,9 +181,9 @@ pub fn row(app: &App) -> El {
             let via = t(app, "Cloud via {environment}", &[("environment", label.as_str().into())]);
             menu = menu.separator().label(via);
             for provider in PROVIDERS {
-                let on = chosen
-                    .as_ref()
-                    .is_some_and(|to| to.provider() == Some(provider) && *to.environment() == **id);
+                let on = chosen.as_ref().is_some_and(|to| {
+                    to.provider() == Some(provider) && to.environment() == Some(&**id)
+                });
                 listed |= on;
                 let id = id.clone();
                 let item = MenuItem::new(cloud_label(provider))
@@ -186,7 +203,7 @@ pub fn row(app: &App) -> El {
     });
 
     let manage = chosen.as_ref().filter(|_| place.is_some()).and_then(|to| {
-        let (provider, id) = (to.provider()?, EnvironmentId::from(to.environment()));
+        let (provider, id) = (to.provider()?, EnvironmentId::from(to.environment()?));
         let provider = PROVIDERS.into_iter().find(|known| *known == provider)?;
         Some(manage(app, "voice-manage-key", move |app, tx| {
             keys::open(app, tx, Purpose::Dictation, id.clone(), provider);
@@ -254,6 +271,7 @@ fn picker(app: &App, server: EnvironmentId, current: &str, models: &[Cloud]) -> 
         .on_change(move |app, model, tx| {
             consent::choose(
                 app,
+                tx,
                 Some(Destination::Cloud {
                     environment_id: server.to_string(),
                     provider: "openrouter".into(),

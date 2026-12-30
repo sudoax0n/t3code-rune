@@ -8,7 +8,7 @@ use t3_ui::{Button, ButtonKind, ButtonSize, FieldSize, Icon, font, icon, input};
 
 use crate::live::{self, Live};
 use crate::sessions::Session;
-use crate::state::{browser, browser_mut};
+use crate::state::{self, browser, browser_mut};
 use crate::stream::{FileChooser, PageDialog, SelectMenu, Size};
 use crate::surface::Placed;
 
@@ -68,7 +68,7 @@ fn stalled(app: &App) -> El {
             .key("browser-stalled-open")
             .kind(ButtonKind::Outline)
             .size(ButtonSize::Compact)
-            .on_press(move |app, tx| t3_ui::open_link(app, tx, &url))
+            .on_press(state::outside(app, url))
             .build(app)
     });
     let page = col().pin(Some(24.0), Some(0.0), Some(24.0), Some(0.0)).center().gap(12.0);

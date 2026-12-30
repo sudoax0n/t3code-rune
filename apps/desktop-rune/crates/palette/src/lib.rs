@@ -17,12 +17,14 @@ mod pages;
 mod paths;
 mod ports;
 mod rank;
+mod recent;
 mod row_view;
 mod search;
 mod snoozes;
 mod state;
 mod themes;
 mod threads;
+mod triage;
 mod view;
 
 use rune::Tx;
@@ -40,10 +42,17 @@ pub fn is_open(app: &App) -> bool {
 }
 
 pub fn register(app: &mut App) {
+    app.on::<t3_composer::MissingWorkspace>(|app, tx, request| {
+        let home = request.thread.environment.clone();
+        let page = Page::Folder(home, Purpose::Recover(request.clone()));
+        let parent = paths::parent(&paths::as_folder(&request.path)).unwrap_or_else(|| "~/".into());
+        open_at(app, tx, page, &parent);
+    });
     app.insert(Palette::default());
     app.fill(Slot::Overlay("palette"), view::view);
     app.on_key = Some(keys::on_key);
     link::register(app);
+    recent::register(app);
 
     app.command("commandPalette.toggle", |app, tx| state::toggle(app, tx, Page::Root));
     app.command("filePicker.toggle", |app, tx| state::toggle(app, tx, Page::Files));
@@ -58,12 +67,29 @@ pub fn register(app: &mut App) {
     app.command("theme.select", |app, tx| state::toggle(app, tx, Page::Themes));
     app.command("usage.open", |app, tx| app.emit(tx, Navigate(Route::Page("usage"))));
 
+    app.on::<t3_prefs::server::ServerConfigChanged>(|app, _, _| refresh(app, false));
+    // A notification or another window can navigate while a thread action
+    // is highlighted. Drop the old rows before Enter can run one of them.
+    app.on::<Navigate>(|app, tx, _| {
+        if is_open(app)
+            && matches!(palette(app).page(), Page::Root | Page::AutoSettle(_) | Page::Snooze(_))
+        {
+            state::close(app, tx);
+        }
+    });
     app.on::<ShellChanged>(|app, _, _| refresh(app, false));
+    t3_settings_connections::bots::on_change(app, |app, _, environment| {
+        if !t3_bots::enabled(app, environment) {
+            palette_mut(app).bots.remove(environment);
+        } else if palette(app).open {
+            bots::follow(app);
+        }
+        refresh(app, false);
+    });
     app.on::<Connected>(|app, tx, _| {
         if !palette(app).open {
             return;
         }
-        bots::follow(app);
         if palette(app).moved {
             refresh(app, false);
         } else {
@@ -74,7 +100,6 @@ pub fn register(app: &mut App) {
     app.on::<t3_port_forward::Changed>(|app, _, _| refresh(app, false));
     app.on::<Disconnected>(|app, _, Disconnected(environment)| {
         let state = palette_mut(app);
-        state.bots.remove(environment);
         state.hosts.remove(environment);
         refresh(app, false);
     });

@@ -166,6 +166,54 @@ fn group(rows: Vec<Row>) -> Vec<Row> {
     grouped
 }
 
+/// The virtual row, the comment inside it, and whether the row starts expanded.
+pub fn linked_comment(
+    detail: &Detail,
+    activity: &Activity,
+    anchor: &str,
+) -> Option<(String, Option<String>, bool)> {
+    let matches = |url: &Option<String>| {
+        url.as_deref().is_some_and(|url| t3_pr_code::anchor::matches_comment(url, anchor))
+    };
+    // A review without its own text is represented by the first inline comment it posted.
+    let first = activity
+        .review_threads
+        .iter()
+        .flat_map(|thread| &thread.comments)
+        .filter(|comment| matches(&comment.review_url))
+        .min_by_key(|comment| comment.at());
+    let direct = activity.comments.iter().any(|comment| matches(&comment.url));
+    let selected = |comment: &Comment| {
+        matches(&comment.url) || (!direct && first.is_some_and(|posted| posted.id == comment.id))
+    };
+    for row in timeline(detail, activity) {
+        match &row.event {
+            Event::Said(Item::Comment(comment)) if selected(comment) => {
+                return Some((row.key, None, true));
+            }
+            Event::Comments(comments) => {
+                if let Some(comment) = comments.iter().find(|comment| selected(comment)) {
+                    return Some((row.key, Some(format!("remark-{}", comment.id)), false));
+                }
+            }
+            Event::Said(item @ Item::Thread(thread)) => {
+                if let Some((at, comment)) =
+                    thread.comments.iter().enumerate().find(|(_, c)| selected(c))
+                {
+                    let kind = if at == 0 { "remark" } else { "reply" };
+                    return Some((
+                        row.key,
+                        Some(format!("{kind}-{}", comment.id)),
+                        !item.is_settled(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

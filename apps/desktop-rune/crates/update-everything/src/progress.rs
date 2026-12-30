@@ -12,7 +12,8 @@ const SLOW_AFTER_MS: i64 = 3 * 60 * 1000;
 pub enum Local {
     /// It stays as it is.
     None,
-    Downloading,
+    /// Only the version confirmed in the dialog.
+    Downloading(String),
     /// Downloaded, and installed once the servers no longer need this app.
     Ready(String),
 }
@@ -159,7 +160,7 @@ impl Run {
         }
         let mut open = self.rows.iter().filter(|row| row.result.is_none());
         match self.local {
-            Local::Downloading => Step::Wait,
+            Local::Downloading(_) => Step::Wait,
             Local::Ready(_) if open.all(|row| !row.providers && has_left(&row.id)) => {
                 Step::CountDown
             }
@@ -193,7 +194,7 @@ impl Run {
         if self.rows.iter().any(|row| row.result.is_none()) {
             return progress;
         }
-        if self.local == Local::Downloading {
+        if matches!(self.local, Local::Downloading(_)) {
             return Capsule::Downloading;
         }
         let failed = || self.rows.iter().filter(|row| status(row) == Status::Failed);
@@ -228,8 +229,11 @@ mod tests {
     #[test]
     fn this_app_restarts_once_every_server_can_do_without_it() {
         let ready = Local::Ready("0.3.0".into());
-        let mut run =
-            Run::new(1, Local::Downloading, vec![row("a", true, true), row("b", false, true)]);
+        let mut run = Run::new(
+            1,
+            Local::Downloading("0.3.0".into()),
+            vec![row("a", true, true), row("b", false, true)],
+        );
         assert_eq!(run.next(|_| true), Step::Wait, "the download is still running");
         run.local = ready;
         assert_eq!(run.next(|_| true), Step::Wait, "a's server has not even started");

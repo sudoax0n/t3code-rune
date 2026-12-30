@@ -69,7 +69,9 @@ fn frame(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, height: f32) -> El {
 
 /// The parts of the card, to turn on and off.
 pub(crate) fn choices(app: &App, menu: t3_ui::Menu) -> t3_ui::Menu {
-    let rows = items::ITEMS.iter().map(|item| {
+    let bots =
+        matches!(&app.route, Route::Thread(thread) if t3_bots::enabled(app, &thread.environment));
+    let rows = items::ITEMS.iter().filter(|item| item.id != "botsHere" || bots).map(|item| {
         let on = items::shows(app, item.id);
         MenuItem::new(t(app, item.label, &[]))
             .checked(on)

@@ -9,7 +9,9 @@ mod environment;
 mod host;
 mod link;
 pub mod live;
+pub mod mcp;
 mod model;
+mod notices;
 mod revoke;
 mod rows;
 pub mod scopes;
@@ -55,6 +57,8 @@ pub fn register(app: &mut App) {
     app.insert(Access::default());
     app.insert(live::Live::default());
     connect::register(app);
+    app.on::<t3_prefs::server::ServerSettingsChanged>(|app, tx, _| notices::refresh(app, tx));
+    mcp::register(app);
 }
 
 pub use environment::granted_word;
@@ -66,6 +70,7 @@ fn state(app: &mut App) -> &mut Access {
 /// Takes away what was asked about an environment that went away.
 pub fn left(app: &mut App, tx: &mut Tx, environment: &EnvironmentId) {
     live::forget(app, environment);
+    notices::refresh(app, tx);
     approvals::announce(app, tx, environment);
 }
 

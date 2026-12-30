@@ -235,6 +235,7 @@ fn framed(server: &Server, proof: Option<&str>) -> Framed {
     Framed {
         url: format!("http://127.0.0.1:{}/api/assets/x/page.html?sig=1#dark", server.port),
         title: "Page".into(),
+        srcdoc: None,
         permissions: Permissions::default(),
         proof: proof.map(str::to_owned),
     }
@@ -466,4 +467,28 @@ fn only_the_person_s_own_input_counts() {
     let escape = json!({ "type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27 });
     browser.input("Input.dispatchKeyEvent", escape);
     assert!(browser.heard.borrow().iter().any(|it| matches!(it, Event::Escape)));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn offline_document_loads_without_fetching_assets_or_running_scripts() {
+    let server = Server::start(|_| String::new());
+    let html = format!(
+        r#"<h1>Preview</h1><img src="http://127.0.0.1:{}/api/assets/x/data.txt">
+        <script>parent.postMessage("ran", "*")</script>"#,
+        server.port
+    );
+    let page = Framed::document("index.html".into(), html);
+    let mut browser = Chromium::open(&page, &browser_arguments().unwrap());
+    browser.until("document", |heard| heard.iter().any(|e| matches!(e, Event::Loaded)));
+    browser.page.run(r#"
+        const frame = document.querySelector("iframe");
+        const locked = frame.getAttribute("sandbox") === "" && !frame.hasAttribute("src")
+          && frame.srcdoc.includes("<h1>Preview</h1>") && frame.srcdoc.includes("default-src 'none'")
+          && frame.contentDocument === null && typeof t3Send === "undefined";
+        webkit.messageHandlers.t3.postMessage(JSON.stringify({kind:"message", data:locked}));
+    "#);
+    browser.until("sandbox", |heard| said(heard, "true"));
+    assert!(!said(&browser.heard.borrow(), "ran"));
+    assert!(server.seen.lock().unwrap().is_empty());
 }

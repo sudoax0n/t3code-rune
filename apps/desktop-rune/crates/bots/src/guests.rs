@@ -8,8 +8,8 @@ use rune::{Cx, El, col, row, text};
 use serde::Deserialize;
 use serde_json::json;
 use t3_core::{App, StreamEvent, Subscription, ThreadRef, intent};
-use t3_prefs::server::capability;
 use t3_prefs::{Arg, t};
+use t3_settings_connections::bots as access;
 use t3_store::{Id, Store, Timestamp};
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, font};
 
@@ -60,7 +60,7 @@ struct Watcher {
 struct Visited {
     notes: Arc<[Note]>,
     watchers: Vec<Watcher>,
-    _stream: Option<Subscription>,
+    stream: Option<Subscription>,
 }
 
 /// The threads that are open, by what bots do in them.
@@ -78,10 +78,20 @@ pub fn register(app: &mut App) {
         }
     });
     app.on::<intent::Navigate>(|app, _, _| leave_closed(app));
-    app.on::<intent::Connected>(|app, _, connected| {
+    access::on_change(app, |app, tx, environment| {
         let open = app.get::<Guests>().0.keys();
-        let open: Vec<_> = open.filter(|it| it.environment == connected.0).cloned().collect();
-        open.iter().for_each(|thread| follow(app, thread));
+        let open: Vec<_> = open.filter(|it| it.environment == *environment).cloned().collect();
+        for thread in open {
+            if access::enabled(app, environment) {
+                follow(app, &thread);
+            } else if let Some(visited) = app.get_mut::<Guests>().0.get_mut(&thread) {
+                let had_notes = !visited.notes.is_empty();
+                *visited = Visited::default();
+                if had_notes {
+                    app.emit(tx, NotesChanged(thread));
+                }
+            }
+        }
     });
 }
 
@@ -98,9 +108,9 @@ fn follow(app: &mut App, thread: &ThreadRef) {
     if app.get::<Store>().detail(thread).is_none() {
         return;
     }
-    if !capability(app, &thread.environment, "bots") {
-        // Asked again once the server has said what it can do.
-        app.get_mut::<Guests>().0.remove(thread);
+    // Remember open threads while the config or session is still on its way.
+    let visited = app.get_mut::<Guests>().0.entry(thread.clone()).or_default();
+    if visited.stream.is_some() || !access::enabled(app, &thread.environment) {
         return;
     }
     let payload = json!({ "threadId": thread.thread });
@@ -111,6 +121,9 @@ fn follow(app: &mut App, thread: &ThreadRef) {
         // Each one replaces the last.
         let Some(mut value) = values.into_iter().next_back() else { return };
         let Some(visited) = app.get_mut::<Guests>().0.get_mut(&at) else { return };
+        if visited.stream.is_none() {
+            return;
+        }
         visited.watchers = read_list(&mut value, "watchers");
         let notes: Vec<Note> = read_list(&mut value, "notes");
         if *visited.notes != *notes {
@@ -119,7 +132,7 @@ fn follow(app: &mut App, thread: &ThreadRef) {
         }
         tx.animated();
     });
-    app.get_mut::<Guests>().0.entry(thread.clone()).or_default()._stream = stream;
+    app.get_mut::<Guests>().0.entry(thread.clone()).or_default().stream = stream;
 }
 
 /// What the user asked bots in this thread and what they answered, oldest first.
@@ -188,6 +201,9 @@ enum Leave {
 /// A line for each bot in the thread: watching it, or answering a tag.
 pub fn here(app: &App, thread: &ThreadRef) -> Vec<El> {
     let Some(guests) = app.try_get::<Guests>() else { return Vec::new() };
+    if !access::enabled(app, &thread.environment) {
+        return Vec::new();
+    }
     let mut lines = Vec::new();
     let mut named: Vec<(String, Option<String>)> = Vec::new();
     for (at, bot) in data::all(app) {

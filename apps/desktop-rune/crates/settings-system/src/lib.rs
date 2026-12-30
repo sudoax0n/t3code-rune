@@ -3,6 +3,7 @@
 //! Other features use [`voice`] for dictation and [`read_aloud`] for reading replies.
 
 mod http;
+pub mod layout;
 mod pages;
 pub mod read_aloud;
 pub mod voice;

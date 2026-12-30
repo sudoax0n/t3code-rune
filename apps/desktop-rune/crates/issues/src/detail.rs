@@ -89,8 +89,18 @@ pub fn view(app: &App, cx: &mut Cx<App>, key: &DetailKey, thread: Option<&Thread
     });
     let about = properties(app, key, issue, detail, &access, wide);
     let (above, beside) = if wide { (None, Some(about)) } else { (Some(about), None) };
+    let runs = app.try_get::<t3_pr_detail::WorkflowRuns>().and_then(|view| {
+        let mut reference = issue.reference.clone()?;
+        // Only the item identity travels to other machines.
+        reference.account_id = None;
+        if reference.host.as_deref().is_none_or(str::is_empty) {
+            reference.host = (!detail.issue.host.is_empty()).then(|| detail.issue.host.clone());
+        }
+        (view.0)(app, serde_json::json!({"subject": detail.issue.url, "issue": reference}))
+    });
     let main = col()
         .gap(16.0)
+        .children(runs)
         .children(above)
         .child(description)
         .children(attachments(app, detail))
@@ -205,7 +215,7 @@ fn top_row(
 
 fn title(app: &App, key: &DetailKey, held: &Issue, detail: &Detail, can_edit: bool) -> El {
     let c = &app.colors;
-    let Some(Editing { text: edit, saving }) = &held.title else {
+    let Some(Editing { text: edit, saving, .. }) = &held.title else {
         let at = key.clone();
         let pencil = can_edit.then(|| {
             let edit = Button::icon(Icon::Pencil, t(app, "Edit title", &[]))
@@ -359,8 +369,18 @@ fn description(
         let [at, save, cancel] = [(); 3].map(|()| key.clone());
         editor(
             app,
-            ("issue-body", &title),
-            people(key, held),
+            ("issue-body", &title, people(key, held), None),
+            |body| {
+                t3_markdown::preview(
+                    app,
+                    cx,
+                    "issue-body-preview",
+                    body,
+                    thread,
+                    &page(app, key, detail),
+                    None,
+                )
+            },
             editing,
             move |app| held_mut(app, &at).body.as_mut(),
             move |app, tx| save_body(app, tx, &save),
@@ -389,8 +409,8 @@ pub fn people(key: &DetailKey, issue: &Issue) -> Option<Scope> {
 /// A many-line editor with Save and Cancel. Ctrl+Enter saves and Escape gives up.
 pub fn editor(
     app: &App,
-    (key, label): (&str, &str),
-    scope: Option<Scope>,
+    (key, label, scope, microphone): (&str, &str, Option<Scope>, Option<El>),
+    render: impl FnOnce(&str) -> El,
     editing: &Editing,
     edit: impl Fn(&mut App) -> Option<&mut Editing> + Clone + 'static,
     save: impl Fn(&mut App, &mut Tx) + Clone + 'static,
@@ -400,10 +420,12 @@ pub fn editor(
     let area = text_area(&editing.text, label, 5, 18).disabled(editing.saving).autofocus();
     let field =
         Field { key: format!("{key}-field"), edit: &editing.text, area, scope, above: false };
-    let field = field.build(
+    let field = field.editor(
         app,
-        move |app| edit(app).map(|editing| &mut editing.text),
-        |_| {},
+        editing.preview,
+        editing.saving,
+        edit,
+        render,
         move |app, event: &KeyEvent, tx| {
             match event.key {
                 Key::Escape => gives_up(app, tx),
@@ -417,6 +439,7 @@ pub fn editor(
         .w_full()
         .gap(8.0)
         .justify_end()
+        .children(microphone)
         .child(
             Button::new(t(app, "Cancel", &[]))
                 .key(format!("{key}-cancel"))

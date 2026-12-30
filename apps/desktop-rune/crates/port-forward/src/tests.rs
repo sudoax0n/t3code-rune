@@ -348,6 +348,8 @@ fn quitting_or_removing_a_machine_closes_clients_waiting_for_reconnection() {
 fn only_web_addresses_on_the_machines_own_localhost_are_forwarded() {
     for (url, port) in [
         ("http://localhost:5173/a?b#c", Some(5173)),
+        ("http://dev.localhost.:5173/a", Some(5173)),
+        ("http://[::ffff:127.0.0.1]:8080", Some(8080)),
         ("https://127.0.0.1", Some(443)),
         ("http://[::1]:8080", Some(8080)),
         ("http://0.0.0.0:3000", Some(3000)),
@@ -359,4 +361,31 @@ fn only_web_addresses_on_the_machines_own_localhost_are_forwarded() {
         assert_eq!(web_port(url), port, "{url}");
     }
     assert_eq!(moved("https://0.0.0.0:3000/a?b#c", 4100), "https://localhost:4100/a?b#c");
+}
+
+#[test]
+fn a_browser_dials_only_the_port_its_handshake_approved_and_dropping_it_revokes_access() {
+    let server = Server::start(Manner::Open);
+    let port = dev_server(echo);
+    let listener = Listener::browser(
+        server.access(),
+        Box::new(move |mut socket| {
+            let mut proof = [0; 4];
+            socket.read_exact(&mut proof)?;
+            Ok((proof == *b"view").then_some(port))
+        }),
+    )
+    .unwrap();
+    let mut refused = dial(listener.local);
+    refused.write_all(b"nope").unwrap();
+    assert!(is_over(&mut refused));
+    assert_eq!(server.tickets.load(Ordering::SeqCst), 0);
+    let mut client = dial(listener.local);
+    client.write_all(b"view").unwrap();
+    let mut response = [0; 10];
+    client.read_exact(&mut response).unwrap();
+    assert_eq!(response, [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    says(&mut client, "the other machine");
+    drop(listener);
+    assert!(is_over(&mut client));
 }

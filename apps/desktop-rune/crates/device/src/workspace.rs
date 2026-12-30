@@ -15,16 +15,30 @@ pub const RAIL: f32 = 56.0;
 /// Panels at least this wide put the tools beside the device instead of over it.
 const WIDE: f32 = 700.0;
 
-pub fn view(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, device: &Device, width: f32) -> El {
-    let key = format!("device-{}-{}-{}", thread.environment, device.host_id, device.id);
+pub fn view(
+    app: &App,
+    cx: &mut Cx<App>,
+    thread: &ThreadRef,
+    device: &Device,
+    panel_width: Option<f32>,
+) -> El {
+    let key =
+        format!("device-{:?}", (&thread.environment, &thread.thread, &device.host_id, &device.id));
     let (started, ended, gone) = (thread.clone(), thread.clone(), device.key());
+    let target = device.key();
     let root = row()
         .key(key)
         .min_h(0.0)
-        .on_mount(move |app: &mut App, _: &mut Tx| live::start(app, &started))
+        .on_mount(move |app: &mut App, _: &mut Tx| {
+            state::select(app, &started, target.clone());
+            live::start(app, &started)
+        })
         .on_unmount(move |app: &mut App, _: &mut Tx| live::end(app, &ended, &gone));
     let Some(live) = live::live(app, thread).filter(|live| live.device.is(&device.key())) else {
         return root;
+    };
+    let Some(width) = panel_width else {
+        return root.child(stage(app, cx, thread, live, true));
     };
     let problem = live.capture_error.as_ref();
     let problem = problem.or(live.controls_error.as_ref().filter(|_| !live.tools)).map(|error| {
@@ -43,7 +57,7 @@ pub fn view(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, device: &Device, wi
         .h_full()
         .min_h(0.0)
         .children(problem)
-        .child(stage(app, cx, thread, live));
+        .child(stage(app, cx, thread, live, false));
     let root = root.child(main);
     if !live.tools {
         return root;
@@ -62,7 +76,7 @@ fn fit(room: [f32; 2], aspect: f32) -> [f32; 2] {
     [width.round(), (width / aspect).round()]
 }
 
-fn stage(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, live: &Live) -> El {
+fn stage(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, live: &Live, floating: bool) -> El {
     let c = &app.colors;
     let key = format!("device-stage-{}", thread.thread);
     let [width, height] = cx.layout_with(&key, |[_, _, w, h]| [w, h]).unwrap_or_default();
@@ -89,7 +103,13 @@ fn stage(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, live: &Live) -> El {
     let silent = live.status == Status::Connecting && live.framed;
     let retained = silent && live.input && live.screen.is_some();
     if live.status == Status::Streaming || retained {
-        stage = stage.child(picture(app, thread, live, &key, [width, height]));
+        stage = stage.child(picture(
+            app,
+            thread,
+            live,
+            &key,
+            [if floating { width } else { width - RAIL }, height],
+        ));
     } else {
         stage = stage.child(waiting(app, thread, live));
     }
@@ -103,10 +123,12 @@ fn stage(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, live: &Live) -> El {
         _ if retained && live.waiting => Some(t(app, "Waiting for device video…", &[])),
         _ => None,
     };
-    stage.children(pill.map(|line| say(app, line))).child(rail::view(app, thread, live, height))
+    stage
+        .children(pill.map(|line| say(app, line, floating)))
+        .children((!floating).then(|| rail::view(app, thread, live, height)))
 }
 
-fn say(app: &App, line: String) -> El {
+fn say(app: &App, line: String, floating: bool) -> El {
     let c = &app.colors;
     let line = text(line).font(font::SMALL).color(c.text_muted).wrap().shrink();
     let pill = row()
@@ -119,7 +141,7 @@ fn say(app: &App, line: String) -> El {
         .child(line);
     row()
         .key("device-pill")
-        .pin(Some(0.0), None, Some(RAIL), Some(8.0))
+        .pin(Some(0.0), None, Some(if floating { 0.0 } else { RAIL }), Some(8.0))
         .px(8.0)
         .justify_center()
         .inert()
@@ -153,10 +175,12 @@ fn waiting(app: &App, thread: &ThreadRef, live: &Live) -> El {
     waiting.view(app).absolute(0.0, 0.0)
 }
 
-fn picture(app: &App, thread: &ThreadRef, live: &Live, stage: &str, room: [f32; 2]) -> El {
-    let usual = if live.device.platform == Platform::Ios { 9.0 / 19.5 } else { 9.0 / 20.0 };
-    let aspect = live.screen.map_or(usual, |screen| screen.aspect());
-    let free = [room[0] - RAIL, room[1]];
+pub fn usual_aspect(platform: Platform) -> f32 {
+    if platform == Platform::Ios { 9.0 / 19.5 } else { 9.0 / 20.0 }
+}
+
+fn picture(app: &App, thread: &ThreadRef, live: &Live, stage: &str, free: [f32; 2]) -> El {
+    let aspect = live.screen.map_or(usual_aspect(live.device.platform), |screen| screen.aspect());
     let size = fit(free, aspect);
     let degrees = live.screen.map_or(0.0, |screen| screen.degrees());
     // A device on its side still sends an upright picture, so it is drawn upright and turned.

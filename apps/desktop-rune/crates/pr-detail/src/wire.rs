@@ -129,6 +129,7 @@ records! {
         created_at: String,
         edited_at: Option<String>,
         url: Option<String>,
+        review_url: Option<String>,
         path: Option<String>,
         review_state: Option<String>,
         approval_confirmed: Option<bool>,

@@ -82,9 +82,26 @@ fn it_moves_resizes_and_goes_back_to_the_panel() {
     assert_eq!((left, top, wide), (x - 380.0, y + 200.0, width + 80.0));
     assert!((tall / wide - height / width).abs() < 0.01);
 
+    rt.update(|app, tx| t3_preview::float_current(app, tx, &thread, &thread));
+    rest(&mut rt);
+    assert_eq!(frame(&rt), [left, top, wide, tall], "a new reveal keeps the chosen frame");
+
     rt.click("browser-float-dock");
     rest(&mut rt);
     assert!(rect(&rt, "browser-float").is_none() && rect(&rt, "browser-page").is_some());
     let now = asked(&rt).iter().filter(|what| what.starts_with("open ")).count();
     assert_eq!(now, opened, "the page never loads again");
+}
+
+#[test]
+fn a_focused_player_can_be_docked_with_the_keyboard() {
+    let mut rt = floating();
+    let Route::Thread(thread) = rt.state.route.clone() else { unreachable!() };
+    rt.update(|app, tx| t3_preview::float_current(app, tx, &thread, &thread));
+    rest(&mut rt);
+    rt.update(|_, tx| tx.focus("browser-float-dock", true));
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+    rest(&mut rt);
+    assert!(!scene::floats(&rt.state, &thread));
+    assert!(rect(&rt, "browser-page").is_some());
 }

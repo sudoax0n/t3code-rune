@@ -172,14 +172,14 @@ pub fn open_slides(bytes: &Arc<[u8]>) -> Result<Deck, Failure> {
             let fill = look("fill-color").filter(|_| look("fill") == Some("solid"));
             fill.and_then(styles::colour)
         });
-        Slide { ground: Fill::Solid(ground.unwrap_or(Color::WHITE)), shapes }
+        Slide { ground: Fill::Solid(ground.unwrap_or(Color::WHITE)), shapes, ..Slide::default() }
     });
     let slides: Vec<_> = slides.collect();
     if slides.is_empty() {
         return Err(BROKEN.into());
     }
     let notice = if reader.cut { CUT } else { SAID };
-    Ok(Deck { slides, size, fit: paged::Fit::default(), notice: Some(notice) })
+    Ok(Deck { position: None, slides, size, fit: paged::Fit::default(), notice: Some(notice) })
 }
 
 fn shape(reader: &mut Reader<'_>, it: &Element<'_>, out: &mut Vec<Shape>) {

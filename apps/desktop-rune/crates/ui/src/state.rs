@@ -6,6 +6,7 @@ use rune_kit::{ComboboxState, MenuState, SelectState};
 use t3_core::App;
 
 use crate::dialog::Confirm;
+use crate::search_menu::Search;
 use crate::toast::Toasts;
 
 /// What is open, by the key its caller gave it. Keys come and go with threads and rows, so closed
@@ -19,6 +20,7 @@ pub(crate) struct Ui {
     /// What the pointer is on, and the card that is open, which follows a moment later.
     pub hovering: Option<String>,
     pub hover_card: Option<String>,
+    pub search: Search,
     pub copied: HashMap<String, u64>,
     pub copies: u64,
     /// The last question stays after it is answered so it can fade out with its words.

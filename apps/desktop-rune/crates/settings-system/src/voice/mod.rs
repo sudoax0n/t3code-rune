@@ -9,6 +9,8 @@
 //! voice::stop(app);                                  // transcribe and insert
 //! ```
 
+mod apple;
+pub mod comment;
 pub mod consent;
 mod insert;
 pub mod languages;
@@ -78,6 +80,7 @@ pub enum Phase {
 
 struct Session {
     id: u64,
+    window: Option<std::sync::Arc<str>>,
     target: Target,
     destination: Option<Destination>,
     phase: Phase,
@@ -112,6 +115,7 @@ const LEVELS: usize = 512;
 pub(crate) struct Voice {
     session: Option<Session>,
     next: u64,
+    apple_locales: Vec<String>,
     /// Newest last.
     levels: VecDeque<f32>,
     status: HashMap<EnvironmentId, speech::SpeechStatus>,
@@ -148,15 +152,33 @@ pub(crate) fn refresh_microphones(app: &mut App) {
 
 pub(crate) fn register(app: &mut App) {
     app.insert(Voice::default());
+    if cfg!(target_os = "macos") {
+        apple::probe(app);
+    }
     app.fill(t3_core::Slot::Overlay("voice-setup"), setup::view);
-    app.on::<intent::Disconnected>(|app, _, gone| {
+    // Closing a pop-out can discard its whole tree without a final button unmount.
+    app.on_per_window::<intent::Navigate>(|app, _, intent::Navigate(route)| {
+        if matches!(route, t3_core::Route::Home)
+            && app.window().is_some()
+            && app
+                .get::<Voice>()
+                .session
+                .as_ref()
+                .is_some_and(|s| s.window.as_ref() == app.window())
+        {
+            end(app);
+        }
+    });
+    app.on::<intent::Disconnected>(|app, tx, gone| {
         app.get_mut::<Voice>().status.remove(&gone.0);
         let lost = app.get::<Voice>().session.as_ref().is_some_and(|session| {
             let to = session.destination.as_ref();
-            session.busy() && to.is_some_and(|to| *to.environment() == *gone.0)
+            session.busy() && to.and_then(Destination::environment) == Some(&*gone.0)
         });
         if lost {
             end(app);
+            let title = t(app, "Voice input stopped because the connection was lost.", &[]);
+            t3_ui::toast(app, tx, t3_ui::Toast::error(title));
         }
     });
 }
@@ -188,10 +210,13 @@ pub fn available(app: &App, owner: &str) -> bool {
         None => true,
         Some(None) => consent::raw_audio(app) == Some(true),
         Some(Some(to)) => {
-            let environment = to.environment();
-            let capability = match to {
-                Destination::Environment { .. } => "voiceTranscription",
-                Destination::Cloud { .. } => "cloudVoiceTranscription",
+            let Some(environment) = to.environment() else {
+                return !voice.apple_locales.is_empty();
+            };
+            let capability = if to.provider().is_some() {
+                "cloudVoiceTranscription"
+            } else {
+                "voiceTranscription"
             };
             let status = app.get::<Voice>().status.get(environment);
             app.environments.contains_key(environment)
@@ -229,7 +254,10 @@ pub fn recording_started_at(app: &App, owner: &str) -> Option<i64> {
 /// Where the sound goes, for a tooltip. `None` when it stays off or is attached to the message.
 pub fn destination_label(app: &App) -> Option<String> {
     let destination = consent::choice(app)??;
-    let machine = app.environments.get(destination.environment())?.label.clone();
+    let Some(environment) = destination.environment() else {
+        return Some(t(app, "Apple Speech", &[]));
+    };
+    let machine = app.environments.get(environment)?.label.clone();
     Some(match destination.provider() {
         Some(provider) => {
             let provider = cloud_label(provider);
@@ -278,5 +306,46 @@ pub fn stops_on_release(app: &App, held: Duration) -> bool {
         VoiceShortcutMode::Hold => true,
         VoiceShortcutMode::Auto => held >= Duration::from_millis(300),
         VoiceShortcutMode::Toggle => false,
+    }
+}
+
+/// Empty unless the Mac reports that it can transcribe on device.
+pub fn apple_locales(app: &App) -> &[String] {
+    &app.get::<Voice>().apple_locales
+}
+
+pub(crate) fn apple_language<'a>(locales: &[String], asked: &'a str) -> &'a str {
+    let language = |code: &str| code.split('-').next().unwrap_or_default().to_ascii_lowercase();
+    if locales.iter().any(|code| language(code) == language(asked)) { asked } else { "auto" }
+}
+
+/// Dictation and Drift share the same local engine. Never fall back to a server.
+pub fn transcribe_device(
+    app: &App,
+    samples: Vec<f32>,
+    asked: &str,
+    answer: impl FnOnce(&mut App, &mut Tx, Result<String, &'static str>) + Send + 'static,
+) {
+    let Some(handle) = app.handle.clone() else { return };
+    let language = apple_language(apple_locales(app), asked).to_owned();
+    std::thread::spawn(move || {
+        let result = apple::transcribe(&samples, &language);
+        handle.update(move |app: &mut App, tx| answer(app, tx, result));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_grant_has_no_server_and_keeps_supported_languages() {
+        let to: Destination = serde_json::from_str(r#"{"kind":"device"}"#).unwrap();
+        assert_eq!(to.environment(), None);
+        assert_eq!(to.provider(), None);
+        let locales = ["en-US".into(), "fr-FR".into()];
+        assert_eq!(apple_language(&locales, "en"), "en");
+        assert_eq!(apple_language(&locales, "fr-FR"), "fr-FR");
+        assert_eq!(apple_language(&locales, "ja"), "auto");
     }
 }

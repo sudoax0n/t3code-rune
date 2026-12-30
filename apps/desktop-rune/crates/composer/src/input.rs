@@ -5,7 +5,7 @@ use std::ops::Range;
 use rune::{Block, ClipboardContent, InputCause, Key, KeyEvent, Mark, MarkRange, Tx};
 use serde_json::{Value, json};
 use t3_composer_menus::{Accepted, Action, Kind, SideChat};
-use t3_core::{App, EnvironmentId, ThreadRef, intent};
+use t3_core::{App, EnvironmentId, ThreadRef};
 use t3_model_picker::StripUltrathink;
 use t3_prefs::client::{self, SendShortcut};
 use t3_prefs::keys;
@@ -45,7 +45,13 @@ pub(crate) fn replace(
     tx.animated();
 }
 
-pub(crate) fn add_context(app: &mut App, tx: &mut Tx, thread: &ThreadRef, label: &str, body: &str) {
+pub(crate) fn add_context(
+    app: &mut App,
+    tx: &mut Tx,
+    thread: &ThreadRef,
+    label: &str,
+    body: &str,
+) -> String {
     let id = format!("note_{}", new_id());
     let record = json!({
         "version": 1,
@@ -57,10 +63,21 @@ pub(crate) fn add_context(app: &mut App, tx: &mut Tx, thread: &ThreadRef, label:
     let link = tokens::context_link(label, "note", &id);
     let draft = app.get_mut::<Composer>().draft_mut(thread);
     draft.add_context(record);
-    let (start, end) = draft.edit.range();
+    // Adding a note from another pane must not overwrite selected text or an earlier chip.
+    let (_, start) = draft.edit.range();
+    if crate::draft::block_at(&draft.edit, start) == Block::Code {
+        // A link in a code block is literal text and its context would never be sent.
+        let end = draft.edit.text.len();
+        let doc = crate::markdown::parse(&format!("\n{link} "), draft.is_rich());
+        splice(&mut draft.edit, end..end, doc);
+        changed(app, tx, thread);
+        tx.animated();
+        return id;
+    }
     let joined = start > 0 && !draft.edit.text[..start].ends_with(char::is_whitespace);
     let space = if joined { " " } else { "" };
-    replace(app, tx, thread, start..end, &format!("{space}{link} "));
+    replace(app, tx, thread, start..start, &format!("{space}{link} "));
+    id
 }
 
 /// Runs after every change of the text, whoever made it.
@@ -69,6 +86,7 @@ pub(crate) fn changed(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
     composer.held.remove(thread);
     composer.finding.remove(thread);
     let draft = composer.draft_mut(thread);
+    draft.preview = None;
     draft.error = None;
     let text = draft.edit.text.to_string();
     let caret = draft.edit.range().1;
@@ -83,7 +101,6 @@ pub(crate) fn changed(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
         t3_composer_menus::set_context(app, thread, context);
     }
     t3_composer_menus::update(app, tx, thread, &text, caret, true);
-    app.emit(tx, crate::Edited(thread.clone()));
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -146,6 +163,7 @@ fn menu_context(app: &App, thread: &ThreadRef) -> t3_composer_menus::Context {
         project: project.map(|project| project.id.to_string()),
         provider: (!provider.is_empty()).then(|| provider.to_string()),
         attached: t3_attachments::count(app, thread) > 0,
+        secret: t3_requests::pasted::available(app, thread),
         fork: started && send::fork_point(app, thread).is_some(),
         clear: started && capability(app, &thread.environment, "freshContext"),
         compact: started,
@@ -217,8 +235,7 @@ fn accepted(app: &mut App, tx: &mut Tx, Accepted { thread, edit }: &Accepted) {
         Some(Action::Wrapped) => {
             app.emit(tx, t3_core::intent::Navigate(t3_core::Route::Page("wrapped")))
         }
-        // Not offered: `Context::secret` is never set.
-        Some(Action::Secret) => {}
+        Some(Action::Secret) => crate::secrets::open(app, tx, thread),
     }
 }
 
@@ -241,6 +258,9 @@ pub(crate) fn key(app: &mut App, tx: &mut Tx, thread: &ThreadRef, event: &KeyEve
         return true;
     }
     if suggestion::key(app, tx, thread, event) {
+        return true;
+    }
+    if event.key == Key::Escape && crate::chips::close(app, tx, thread) {
         return true;
     }
     if event.key == Key::Escape && reply::escape(app, tx, thread) {
@@ -332,22 +352,24 @@ pub(crate) fn paste(
         tx.animated();
         return true;
     }
-    let how = t3_attachments::Paste { text_chars, as_text };
+    // A long paste would otherwise become a text attachment and lose the records.
+    let rich = if as_text { None } else { t3_queue::clipboard::paste(content) };
+    let how = t3_attachments::Paste { text_chars, as_text: as_text || rich.is_some() };
     if t3_attachments::paste(app, tx, thread, content, how) {
         return true;
     }
     if content.text().is_empty() {
         return false;
     }
-    replace(app, tx, thread, start..end, content.text());
-    true
-}
-
-/// The file a chip names, when it names one.
-pub(crate) fn open_chip(app: &mut App, tx: &mut Tx, thread: &ThreadRef, source: &str) -> bool {
-    let Some(path) = tokens::file_path(source) else { return false };
-    let panel = intent::Panel::File { path, line: None };
-    app.emit(tx, intent::OpenPanel { thread: thread.clone(), panel });
+    if let Some((text, records)) = rich {
+        let draft = app.get_mut::<Composer>().draft_mut(thread);
+        for record in records {
+            draft.add_context(record);
+        }
+        replace(app, tx, thread, start..end, &text);
+    } else {
+        replace(app, tx, thread, start..end, content.text());
+    }
     true
 }
 

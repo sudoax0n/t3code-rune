@@ -1,10 +1,13 @@
 //! WKWebView, held in the empty view Rune keeps in place.
 
+mod certificate;
 mod delegate;
 mod panels;
+mod proxy;
+pub use proxy::proxy_supported;
 mod view;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
@@ -18,9 +21,11 @@ use objc2_app_kit::{
     NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSView,
 };
 use objc2_foundation::{
-    NSArray, NSDate, NSDictionary, NSError, NSKeyValueObservingOptions,
-    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSRect, NSSet, NSString, NSURL,
-    NSURLRequest, NSUUID, ns_string,
+    NSArray, NSBundle, NSDate, NSDictionary, NSError, NSHTTPCookie, NSHTTPCookieDomain,
+    NSHTTPCookieExpires, NSHTTPCookieName, NSHTTPCookiePath, NSHTTPCookieSameSiteLax,
+    NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict, NSHTTPCookieSecure, NSHTTPCookieValue,
+    NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSRect,
+    NSSet, NSString, NSURL, NSURLRequest, NSUUID, ns_string,
 };
 use objc2_web_kit::{
     WKContentRuleList, WKContentRuleListStore, WKContentWorld, WKFindConfiguration, WKFindResult,
@@ -34,7 +39,8 @@ use rune::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rune::{El, NativeView};
 
 use crate::{
-    Browser, Content, Emit, Event, Framed, Popup, Profile, Stored, WantsKey, origin, picked, rules,
+    Content, Cookie, CookieSameSite, Emit, Event, Framed, Popup, Profile, Stored, WantsKey, origin,
+    picked, rules,
 };
 use delegate::Delegate;
 use view::PageView;
@@ -48,6 +54,28 @@ const BROWSER_NAME: &str = "Version/18.0 Safari/605.1.15";
 
 pub fn supported() -> bool {
     MainThreadMarker::new().is_some()
+}
+
+/// Use Safari explicitly even when this app is the default browser. Keep the URL out of
+/// process arguments and let Launch Services report whether it opened.
+pub fn open_in_safari(url: &str, done: impl Fn(bool) + Send + Sync + 'static) {
+    use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+
+    let workspace = NSWorkspace::sharedWorkspace();
+    let safari = workspace.URLForApplicationWithBundleIdentifier(ns_string!("com.apple.Safari"));
+    let address = NSURL::URLWithString(&NSString::from_str(url));
+    let (Some(safari), Some(address)) = (safari, address) else {
+        return done(false);
+    };
+    let opened = RcBlock::new(move |_: *mut NSRunningApplication, error: *mut NSError| {
+        done(error.is_null());
+    });
+    workspace.openURLs_withApplicationAtURL_configuration_completionHandler(
+        &NSArray::from_slice(&[&*address]),
+        &safari,
+        &NSWorkspaceOpenConfiguration::configuration(),
+        Some(&opened),
+    );
 }
 
 /// What the page's callbacks share with it.
@@ -99,8 +127,7 @@ fn open_popup(
     url: &str,
 ) -> (Popup, Retained<WKWebView>) {
     let shared = Shared::new(false);
-    let content = Content::Browser(Browser { url: url.to_owned(), profile: Profile::default() });
-    let delegate = Delegate::new(mtm, Rc::clone(&shared), &content);
+    let delegate = Delegate::new(mtm, Rc::clone(&shared), None);
     delegate.opening(url);
     let page = Page::build(mtm, NSRect::ZERO, config, delegate, shared);
     let view = page.view.clone().into_super();
@@ -136,8 +163,8 @@ impl Page {
         let host = host(slot)?;
         let shared = Shared::new(matches!(content, Content::Framed(_)));
         shared.listen(emit);
-        let delegate = Delegate::new(mtm, Rc::clone(&shared), &content);
-        let config = configuration(mtm, &content, &delegate);
+        let delegate = Delegate::new(mtm, Rc::clone(&shared), Some(&content));
+        let config = configuration(mtm, &content, &delegate)?;
         let page = Self::build(mtm, host.bounds(), &config, delegate, shared);
         if page.shared.framed {
             clear_background(&page.view);
@@ -244,6 +271,11 @@ impl Page {
                 Some(&done),
             );
         }
+    }
+
+    pub fn retry(&self, url: &str, certificate: crate::Certificate) {
+        self.delegate.retry(certificate);
+        self.open(url);
     }
 
     pub fn open(&self, url: &str) {
@@ -395,15 +427,24 @@ impl Drop for Page {
     }
 }
 
+/// WebKit forgets a named world, and all its scripts stored, once nobody holds it. A browser page has
+/// no script or handler that does, so keep it here for state to last between two calls.
 fn our_world(mtm: MainThreadMarker) -> Retained<WKContentWorld> {
-    unsafe { WKContentWorld::worldWithName(ns_string!("t3"), mtm) }
+    thread_local! {
+        static WORLD: OnceCell<Retained<WKContentWorld>> = const { OnceCell::new() };
+    }
+    WORLD.with(|world| {
+        // SAFETY: plain call, on the main thread.
+        let make = || unsafe { WKContentWorld::worldWithName(ns_string!("t3"), mtm) };
+        world.get_or_init(make).clone()
+    })
 }
 
 fn configuration(
     mtm: MainThreadMarker,
     content: &Content,
     delegate: &Delegate,
-) -> Retained<WKWebViewConfiguration> {
+) -> Option<Retained<WKWebViewConfiguration>> {
     // SAFETY: plain setters, on the main thread, before the view exists.
     unsafe {
         let config = WKWebViewConfiguration::new(mtm);
@@ -440,16 +481,39 @@ fn configuration(
                 }
             }
             Content::Browser(browser) => {
-                config.setWebsiteDataStore(&data_store(mtm, &browser.profile));
+                let store = match &browser.proxy {
+                    Some(proxy) => proxy::store(mtm, proxy, &browser.profile)?,
+                    None => data_store(mtm, &browser.profile),
+                };
+                config.setWebsiteDataStore(&store);
                 config.setApplicationNameForUserAgent(Some(&NSString::from_str(BROWSER_NAME)));
+                // The packager adds this key only after checking the profile. Approved
+                // builds leave WebAuthn entirely to WebKit.
+                if NSBundle::mainBundle()
+                    .objectForInfoDictionaryKey(ns_string!("T3BrowserPasskeys"))
+                    .is_none()
+                {
+                    let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                        WKUserScript::alloc(mtm),
+                        &NSString::from_str(include_str!("passkeys.js")),
+                        WKUserScriptInjectionTime::AtDocumentStart,
+                        false,
+                    );
+                    config.userContentController().addUserScript(&script);
+                }
                 // Adds Inspect Element to the page's menu.
                 if preferences.respondsToSelector(sel!(_setDeveloperExtrasEnabled:)) {
                     let _: () = msg_send![&*preferences, _setDeveloperExtrasEnabled: true];
                 }
             }
         }
-        config
+        Some(config)
     }
+}
+
+/// Whether a named profile keeps a store of its own, which needs macOS 14.
+pub fn keeps_named_profiles() -> bool {
+    identifier(&Profile::Named("any".into())).is_some()
 }
 
 fn identifier(profile: &Profile) -> Option<Retained<NSUUID>> {
@@ -534,6 +598,101 @@ pub fn clear_profile(profile: &Profile, remove: bool, done: impl Fn(bool) + 'sta
     }
 }
 
+/// Writes imported cookies into a profile's jar. `done` is told how many were written, on the main
+/// thread. A profile that is only ever imported into gets its store made here, which the next page
+/// in that profile then shares.
+pub fn set_cookies(profile: &Profile, cookies: Vec<Cookie>, done: impl Fn(usize) + 'static) {
+    let Some(mtm) = MainThreadMarker::new() else { return done(0) };
+    // Never fall back to the default store or a temporary store on older macOS.
+    let Some(id) = identifier(profile) else { return done(0) };
+    let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&id, mtm) };
+    // SAFETY: plain call on a live data store, on the main thread.
+    let jar = unsafe { store.httpCookieStore() };
+
+    let built: Vec<Retained<NSHTTPCookie>> = cookies.iter().filter_map(make_cookie).collect();
+    let count = built.len();
+    if count == 0 {
+        return done(0);
+    }
+    // One by one: the call for a whole list only exists since macOS 26.
+    let left = Cell::new(count);
+    // WebKit throws away cookies it has not saved yet when the last hold on their store goes, so
+    // keep the store until they are written.
+    let finished = RcBlock::new(move || {
+        let _held = &store;
+        left.set(left.get() - 1);
+        if left.get() == 0 {
+            done(count);
+        }
+    });
+    for cookie in &built {
+        // SAFETY: a live cookie store and a live cookie, on the main thread.
+        unsafe { jar.setCookie_completionHandler(cookie, Some(&finished)) };
+    }
+}
+
+/// Builds an `NSHTTPCookie` from an imported one. `None` when the system rejects the properties, or
+/// would let a page's scripts read a cookie that its site keeps from them.
+fn make_cookie(cookie: &Cookie) -> Option<Retained<NSHTTPCookie>> {
+    let name = NSString::from_str(&cookie.name);
+    let value = NSString::from_str(&cookie.value);
+    let path = NSString::from_str(if cookie.path.is_empty() { "/" } else { &cookie.path });
+    // A host-only cookie takes the bare host as its domain, so it is not widened to subdomains.
+    let domain =
+        NSString::from_str(cookie.domain.as_deref().unwrap_or_else(|| host_of(&cookie.url)));
+    let truth = NSString::from_str("TRUE");
+    let expires = cookie.expiration.map(|secs| NSDate::dateWithTimeIntervalSince1970(secs as f64));
+
+    let mut keys: Vec<&NSString> = Vec::new();
+    let mut values: Vec<&AnyObject> = Vec::new();
+    // SAFETY: the property-key names are constants of the system's; the values live to the call.
+    unsafe {
+        keys.push(NSHTTPCookieName);
+        values.push(&*name);
+        keys.push(NSHTTPCookieValue);
+        values.push(&*value);
+        keys.push(NSHTTPCookiePath);
+        values.push(&*path);
+        keys.push(NSHTTPCookieDomain);
+        values.push(&*domain);
+        if cookie.secure {
+            keys.push(NSHTTPCookieSecure);
+            values.push(&*truth);
+        }
+        if cookie.http_only {
+            // The system has no constant for it. WebKit writes the same name for its own cookies.
+            keys.push(ns_string!("HttpOnly"));
+            values.push(&*truth);
+        }
+        if let Some(expires) = &expires {
+            keys.push(NSHTTPCookieExpires);
+            values.push(&**expires);
+        }
+        match cookie.same_site {
+            CookieSameSite::Lax => {
+                keys.push(NSHTTPCookieSameSitePolicy);
+                values.push(NSHTTPCookieSameSiteLax);
+            }
+            CookieSameSite::Strict => {
+                keys.push(NSHTTPCookieSameSitePolicy);
+                values.push(NSHTTPCookieSameSiteStrict);
+            }
+            _ => {}
+        }
+    }
+    let properties: Retained<NSDictionary<NSString, AnyObject>> =
+        NSDictionary::from_slices(&keys, &values);
+    // SAFETY: the dictionary holds only the property types the system expects.
+    let made = unsafe { NSHTTPCookie::cookieWithProperties(&properties) }?;
+    (made.isHTTPOnly() == cookie.http_only).then_some(made)
+}
+
+/// The bare host of a cookie's URL, used as a host-only cookie's domain.
+fn host_of(url: &str) -> &str {
+    let after = url.split_once("://").map_or(url, |(_, rest)| rest);
+    after.split(['/', '?', '#']).next().unwrap_or(after)
+}
+
 /// A profile's id is a UUID already, or a word that always gives the same one.
 fn uuid_for(id: &str) -> String {
     if NSUUID::from_string(&NSString::from_str(id)).is_some() {
@@ -600,4 +759,29 @@ fn png(image: &NSImage) -> Option<Vec<u8>> {
     let data =
         unsafe { bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &options)? };
     Some(data.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_imported_cookie_keeps_its_protections() {
+        for on in [true, false] {
+            let cookie = Cookie {
+                url: "https://example.test/".into(),
+                name: "sid".into(),
+                value: "made-up".into(),
+                domain: None,
+                path: "/".into(),
+                secure: on,
+                http_only: on,
+                expiration: Some(4_000_000_000),
+                same_site: CookieSameSite::Lax,
+            };
+            let made = make_cookie(&cookie).unwrap();
+            assert_eq!((made.isHTTPOnly(), made.isSecure()), (on, on));
+            assert_eq!(made.domain().to_string(), "example.test");
+        }
+    }
 }

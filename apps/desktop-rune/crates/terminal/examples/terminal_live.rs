@@ -391,7 +391,9 @@ fn basics(me: &mut Person) -> Result<(), Error> {
 }
 
 fn mouse(me: &mut Person) -> Result<(), Error> {
-    me.write("clear; echo src/app.ts:2 and src/none.ts; seq 1 200 | tail -5\n")?;
+    me.write(
+        "clear; echo src/app.ts:2 and src/none.ts https://example.com; seq 1 200 | tail -5\n",
+    )?;
     me.pause(0.5)?;
     let (x, y) = me.at(3.0, 0.5);
     me.window.runtime_mut().pointer_move(x, y);
@@ -405,6 +407,24 @@ fn mouse(me: &mut Person) -> Result<(), Error> {
     let opened =
         |me: &Person| me.window.state().get::<Heard>().0.iter().any(|it| it.contains("app.ts"));
     me.wait("Control and a click open a path", 5, opened)?;
+
+    t3_prefs::client::update(me.window.state_mut(), &mut Tx::default(), |settings| {
+        settings.browser_link_target = t3_prefs::client::BrowserLinkTarget::App;
+    });
+    let (x, y) = me.at(35.0, 0.5);
+    me.window.runtime_mut().physical_input(PhysicalInput::Modifiers(CTRL));
+    me.window.runtime_mut().pointer_move(x, y);
+    me.window.runtime_mut().pointer_down(x, y);
+    me.window.runtime_mut().pointer_up(x, y);
+    me.window.runtime_mut().physical_input(PhysicalInput::Modifiers(NONE));
+    me.wait("Control and a click open a web link in the thread browser", 5, |me| {
+        me.window
+            .state()
+            .get::<Heard>()
+            .0
+            .iter()
+            .any(|it| it.contains("Browser") && it.contains("https://example.com"))
+    })?;
 
     let (from, to) = (me.at(0.1, 1.5), me.at(2.9, 3.5));
     me.window.runtime_mut().pointer_down(from.0, from.1);

@@ -205,25 +205,43 @@ fn main() -> Result<(), Error> {
     run.button(&two, "Wake thread now")?;
     run.wait("the same place wakes it", is(&two, |it| it.snoozed_until.is_none()))?;
 
-    run.button(&two, "Settle")?;
+    run.button(&two, "Settle thread")?;
     run.wait("the settle button settles", is(&two, Thread::is_settled))?;
     run.button(&two, "Un-settle thread")?;
     run.wait("and brings it back", is(&two, |it| !it.is_settled()))?;
 
-    let id = home.clone();
-    handle.update(move |app: &mut App, tx| {
-        t3_prefs::server::update(app, tx, &id, |it| it.thread_groups_enabled = true);
-    });
-    let enabled = Instant::now();
-    while !t3_prefs::server::settings(&run.0.state, &home).thread_groups_enabled {
-        assert!(enabled.elapsed() < Duration::from_secs(10), "thread groups did not turn on");
-        run.frames(1);
-    }
+    assert!(
+        t3_prefs::server::settings(&run.0.state, &home).thread_groups_enabled,
+        "the bundled server should enable thread groups by default"
+    );
     run.menu(&threads[2], "Add to group…")?;
     run.0.ime(Ime::Commit("Release".into()));
     run.frames(3);
     run.key(Key::Enter, false);
     run.wait("a new group takes it", is(&threads[2], |it| it.group.is_some()))?;
+
+    let scratch = &threads[3];
+    let payload = serde_json::json!({"threadId": scratch.thread, "target": {"type": "scratch"}});
+    run.0.state.call(&home, "threads.moveWorkspace", payload, |_, _, result| {
+        result.expect("moves into a scratch folder");
+    });
+    run.wait("the thread has its own folder", is(scratch, |it| it.worktree_path.is_some()))?;
+    let scratch_path = run
+        .0
+        .state
+        .get::<Store>()
+        .thread(scratch)
+        .ok_or("missing scratch thread")?
+        .worktree_path
+        .clone();
+    run.menu(scratch, "Turn into project")?;
+    run.wait("the menu makes the folder a project", |store| {
+        let Some(row) = store.thread(scratch) else { return false };
+        row.worktree_path.is_none()
+            && store.project(&home, &row.project_id).is_some_and(|p| {
+                Some(&p.workspace_root) == scratch_path.as_ref() && p.title == row.title
+            })
+    })?;
 
     let three = threads[4].clone();
     run.menu(&three, "Archive")?;

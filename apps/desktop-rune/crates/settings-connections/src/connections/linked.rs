@@ -22,6 +22,8 @@ const WARN_DAYS: i64 = 5;
 #[derive(Default)]
 pub struct Links {
     by_id: HashMap<EnvironmentId, Result<Vec<Link>, String>>,
+    checking: HashMap<EnvironmentId, u64>,
+    generation: u64,
     /// Links being forgotten, by both ends.
     forgetting: HashSet<(EnvironmentId, String)>,
 }
@@ -131,13 +133,74 @@ pub fn is_linked(app: &App, host: &str, environment: &str) -> bool {
         .is_some_and(|links| links.iter().any(|link| link.environment == environment))
 }
 
+/// A pairing code can travel through a live full-access link on a machine we manage.
+#[derive(Clone)]
+pub(super) struct Route {
+    pub via: EnvironmentId,
+    pub target: EnvironmentId,
+    pub label: String,
+}
+
+pub(super) fn routes(app: &App, source: &str) -> Vec<Route> {
+    let mut routes = Vec::new();
+    let mut seen = HashSet::new();
+    let now = now_ms();
+    for host in hosts(app) {
+        if !host.may_link
+            || &*host.id == source
+            || !server::capability(app, &host.id, "linkPairingForLink")
+        {
+            continue;
+        }
+        let state = &app.get::<Connections>().links;
+        if state.checking.contains_key(&host.id) {
+            continue;
+        }
+        let Some(Ok(links)) = state.by_id.get(&host.id) else { continue };
+        for link in links {
+            if link.environment != source
+                && link.access == "full-access"
+                && matches!(link.health(now), Health::Reachable | Health::Expiring(_))
+                && seen.insert(link.environment.as_str())
+            {
+                routes.push(Route {
+                    via: host.id.clone(),
+                    target: link.environment.as_str().into(),
+                    label: link.label.clone(),
+                });
+            }
+        }
+    }
+    routes
+}
+
+/// Never renew an existing grant as a side effect of a batch or a reverse link.
+pub(super) fn unlinked(app: &App, host: &str, target: &str) -> bool {
+    let state = &app.get::<Connections>().links;
+    host != target
+        && !state.checking.contains_key(host)
+        && matches!(state.by_id.get(host), Some(Ok(links)) if !links.iter().any(|link| link.environment == target))
+}
+
 /// Asks again. The server tries every linked machine for this, so only when there is a reason to.
 pub fn refresh(app: &mut App, host: &EnvironmentId) {
     let id = host.clone();
+    let links = &mut state(app).links;
+    links.generation += 1;
+    let generation = links.generation;
+    links.checking.insert(id.clone(), generation);
     app.call(host, "peerLinks.list", json!({}), move |app, tx, result| {
-        let links = result.map_err(|error| error.to_string()).map(|reply| {
-            reply["links"].as_array().into_iter().flatten().filter_map(Link::read).collect()
-        });
+        if state(app).links.checking.get(&id) != Some(&generation) {
+            return;
+        }
+        state(app).links.checking.remove(&id);
+        // A partial list cannot tell us whether a new grant would replace a working one.
+        let links = result
+            .ok()
+            .and_then(|reply| {
+                reply["links"].as_array()?.iter().map(Link::read).collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| t(app, "The environment request failed.", &[]));
         state(app).links.by_id.insert(id, links);
         tx.animated();
     });

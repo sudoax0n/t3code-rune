@@ -149,6 +149,7 @@ fn tick(app: &mut App, env: &EnvironmentId) {
 }
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
+    updates::review::dialog(app);
     let window = cx.window_height();
     col()
         .key("providers-page")
@@ -215,22 +216,22 @@ fn providers(app: &App, env: &EnvironmentId, window: f32) -> El {
             .on_press(move |app, tx| add::open(app, tx, &to))
             .build(app)
     });
+    let width = rune::memo::layout_size("providers-card").map_or(WIDE, |size| size[0]);
     let title = rune::text(t!(app, "Providers")).font(font::BODY_MEDIUM).color(c.text_strong);
     let head = row()
         .key("providers")
         .w_full()
         .min_h(28.0)
-        .gap(6.0)
+        .gap(4.0)
         .items_center()
         .flex_wrap()
         .child(title)
         .children(plus)
         .child(el().grow(1.0))
-        .children(updates::update_all_button(app))
-        .child(updates::refresh_button(app, env));
+        .child(updates::review::button(app))
+        .child(updates::refresh_button(app, env, width < 440.0));
 
     let chosen = selected(app, env, &rows);
-    let width = rune::memo::layout_size("providers-card").map_or(WIDE, |size| size[0]);
     let wide = width >= WIDE;
     let list = || list::view(app, env, &rows, if wide { chosen.as_deref() } else { None });
     let row_now = chosen.as_ref().and_then(|id| rows.iter().find(|row| row.id == *id));
@@ -296,6 +297,6 @@ fn providers(app: &App, env: &EnvironmentId, window: f32) -> El {
     } else {
         list()
     };
-    let body = settings_card(app).key("providers-card").w_full().clip_rounded(12.0).child(body);
+    let body = settings_card(app).key("providers-card").child(body);
     col().key("providers-section").w_full().gap(10.0).child(head).child(body)
 }

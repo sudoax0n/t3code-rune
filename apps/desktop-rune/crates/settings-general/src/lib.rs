@@ -14,6 +14,7 @@
 mod drafts;
 mod frame;
 mod index;
+pub mod inheritance;
 mod jump;
 mod models;
 mod nav;
@@ -61,6 +62,7 @@ struct Settings {
 
 pub fn register(app: &mut App) {
     app.insert(Settings::default());
+    app.insert(inheritance::Files::default());
     scope::register(app);
     models::register(app);
     pages::register(app);

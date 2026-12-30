@@ -1,9 +1,10 @@
-//! A page over the chat while the panel does not show it. Follows
+//! A page or device over the chat while the panel does not show it. Follows
 //! `apps/web/src/components/preview/ThreadPreviewMiniPlayer.tsx` and `agentOpenedPreviews.ts`.
 
 use rune::{Color, Cursor, Cx, Drag, El, Phase, Tx, col, el, row};
 use t3_core::intent::{OpenPanel, Panel};
 use t3_core::{App, ThreadRef, motion};
+use t3_device::DeviceKey;
 use t3_prefs::{client, t};
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, icon};
 
@@ -30,13 +31,16 @@ pub struct Revealed {
 /// The person wants the page of this thread's panel over the chat, and the panel closed.
 pub struct FloatRequested(pub ThreadRef);
 
+pub struct DockDevice {
+    pub host: ThreadRef,
+    pub thread: ThreadRef,
+    pub target: t3_device::Target,
+}
+
 pub struct Float {
     /// Whose tab it is: the chat's own thread, or a side chat in its panel.
     pub thread: ThreadRef,
-    pub tab: TabId,
-    /// The tab was there, and this is the one that opened it.
-    known: bool,
-    opener: Option<TabId>,
+    content: Content,
     /// As the person left them. A small chat shows less without changing it.
     position: Option<[f32; 2]>,
     width: Option<f32>,
@@ -44,22 +48,60 @@ pub struct Float {
     grip: Option<Frame>,
 }
 
+enum Content {
+    Page { tab: TabId, known: bool, opener: Option<TabId> },
+    Device(DeviceKey),
+}
+
+impl Float {
+    pub fn page(&self) -> Option<&TabId> {
+        match &self.content {
+            Content::Page { tab, .. } => Some(tab),
+            Content::Device(_) => None,
+        }
+    }
+}
+
 /// Shows a tab of `thread` over the chat of `host`, where the one before it was.
 pub fn float(app: &mut App, tx: &mut Tx, host: &ThreadRef, thread: &ThreadRef, tab: &str) {
-    let floats = &mut browser_mut(app).floats;
-    let before = floats.remove(host);
-    let (position, width) = before.map_or((None, None), |it| (it.position, it.width));
-    let float = Float {
-        thread: thread.clone(),
-        tab: tab.into(),
-        known: false,
-        opener: None,
-        position,
-        width,
-        grip: None,
-    };
-    floats.insert(host.clone(), float);
+    let page = Content::Page { tab: tab.into(), known: false, opener: None };
+    replace(app, host, thread, page);
     state::sync(app, tx);
+}
+
+pub fn float_device(app: &mut App, tx: &mut Tx, host: &ThreadRef, thread: &ThreadRef) {
+    if let Some(key) = t3_device::active_key(app, thread) {
+        replace(app, host, thread, Content::Device(key));
+        t3_device::set_floating(app, thread, true);
+        tx.animated();
+    }
+}
+
+fn replace(app: &mut App, host: &ThreadRef, thread: &ThreadRef, content: Content) {
+    let before = browser_mut(app).floats.remove(host);
+    let mut next =
+        Float { thread: thread.clone(), content, position: None, width: None, grip: None };
+    if let Some(old) = before {
+        next.position = old.position;
+        if old.page().is_some() == next.page().is_some() {
+            next.width = old.width;
+        }
+        if old.page().is_none() && (old.thread != *thread || next.page().is_some()) {
+            t3_device::set_floating(app, &old.thread, false);
+        }
+    }
+    browser_mut(app).floats.insert(host.clone(), next);
+}
+
+/// Stop showing a device when it returns to its panel, or its session ends.
+pub fn hide_device(app: &mut App, tx: &mut Tx, thread: &ThreadRef, key: Option<&DeviceKey>) {
+    let host = browser(app).floats.iter().find_map(|(host, float)| {
+        let Content::Device(device) = &float.content else { return None };
+        (float.thread == *thread && key.is_none_or(|k| k == device)).then(|| host.clone())
+    });
+    if let Some(host) = host {
+        close(app, tx, &host);
+    }
 }
 
 /// Shows the page of the panel's tab over the chat of `host`, if it has one.
@@ -91,38 +133,62 @@ pub fn reveal(app: &mut App, tx: &mut Tx, thread: &ThreadRef, tabs: Vec<(TabId, 
 pub fn settle(browser: &mut Browser) {
     let Browser { threads, floats, .. } = browser;
     floats.retain(|_, float| {
+        let Content::Page { tab, known, opener } = &mut float.content else { return true };
         let Some(tabs) = threads.get(&float.thread).map(|entry| &entry.tabs) else { return true };
         let find = |tab: &TabId| tabs.visible().find(|session| session.tab_id == *tab);
-        let popup = tabs.active().filter(|tab| tab.opener_tab_id.as_ref() == Some(&float.tab));
-        let gone = float.known && find(&float.tab).is_none();
-        let opener = float.opener.as_ref().filter(|_| gone).and_then(find);
-        let Some(shown) = popup.or(opener).or_else(|| find(&float.tab)) else {
+        let popup = tabs.active().filter(|child| child.opener_tab_id.as_ref() == Some(tab));
+        let gone = *known && find(tab).is_none();
+        let parent = opener.as_ref().filter(|_| gone).and_then(find);
+        let Some(shown) = popup.or(parent).or_else(|| find(tab)) else {
             // One not listed yet is still to come.
-            return !float.known;
+            return !*known;
         };
-        float.tab = shown.tab_id.clone();
-        (float.known, float.opener) = (true, shown.opener_tab_id.clone());
+        *tab = shown.tab_id.clone();
+        (*known, *opener) = (true, shown.opener_tab_id.clone());
         true
     });
 }
 
 fn close(app: &mut App, tx: &mut Tx, host: &ThreadRef) {
-    browser_mut(app).floats.remove(host);
+    if let Some(Float { thread, content: Content::Device(_), .. }) =
+        browser_mut(app).floats.remove(host)
+    {
+        t3_device::set_floating(app, &thread, false);
+    }
     tx.animated();
 }
 
-/// Gives the page back to the panel, which opens for it.
+/// Gives the page or device back to the panel, which opens for it.
 pub fn dock(app: &mut App, tx: &mut Tx, host: &ThreadRef) {
-    let Some(Float { thread, tab, .. }) = browser_mut(app).floats.remove(host) else { return };
-    state::select_tab(app, tx, &thread, &tab);
-    app.emit(tx, OpenPanel { thread, panel: Panel::Browser { url: None } });
+    let Some(Float { thread, content, .. }) = browser_mut(app).floats.remove(host) else { return };
+    let panel = match content {
+        Content::Page { tab, .. } => {
+            state::select_tab(app, tx, &thread, &tab);
+            Panel::Browser { url: None }
+        }
+        Content::Device(key) => {
+            t3_device::set_floating(app, &thread, false);
+            if let Some(target) = t3_device::Target::find(app, &thread, &key) {
+                app.emit(tx, DockDevice { host: host.clone(), thread, target });
+            }
+            return;
+        }
+    };
+    app.emit(tx, OpenPanel { thread, panel });
 }
 
-/// Draws the page that floats over the chat of `host`. Fills the room it may move in.
+/// Draws the page or device that floats over the chat of `host`. Fills the room it may move in.
 pub fn view(app: &App, cx: &mut Cx<App>, host: &ThreadRef) -> El {
     let layer = el().key(LAYER).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     let Some(float) = browser(app).floats.get(host) else { return layer };
     let thread = &float.thread;
+    if let Content::Device(key) = &float.content {
+        let Some(room) = cx.layout_size(LAYER) else { return layer };
+        let Some((body, aspect)) = t3_device::floating(app, cx, thread, key) else { return layer };
+        let source = Source { width: aspect, height: 1.0, bar: 0.0 };
+        let frame = place(float.width, float.position, source, room, &hanging(cx));
+        return layer.child(player(app, host, body, frame, source, room, true));
+    }
     let (shown, hidden, source) = (host.clone(), host.clone(), thread.clone());
     let mut holder = el()
         .key(format!("browser-float-{}-{}-{}", host.environment, host.thread, thread.thread))
@@ -142,7 +208,8 @@ pub fn view(app: &App, cx: &mut Cx<App>, host: &ThreadRef) -> El {
         let bar_height = if bar.is_some() { pages::CONTROL_BAR } else { 0.0 };
         let source = Source { width: size.width, height: size.height, bar: bar_height };
         let frame = place(float.width, float.position, source, room, &hanging(cx));
-        holder = holder.child(player(app, host, float, bar, frame, source, room));
+        let body = col().w_full().h_full().child(pages::body(app, &float.thread)).children(bar);
+        holder = holder.child(player(app, host, body, frame, source, room, false));
     }
     layer.child(holder)
 }
@@ -171,23 +238,17 @@ fn hanging(cx: &Cx<App>) -> Vec<Frame> {
 fn player(
     app: &App,
     host: &ThreadRef,
-    float: &Float,
-    bar: Option<El>,
+    body: El,
     frame: Frame,
     source: Source,
     room: [f32; 2],
+    device: bool,
 ) -> El {
     let c = &app.colors;
     // A page in a web view gets the pointer wherever nothing is drawn over it.
-    let own = browser(app).tab().is_some_and(Session::is_own);
+    let own = !device && browser(app).tab().is_some_and(Session::is_own);
     let film = if own { c.canvas.alpha(0.01) } else { Color::TRANSPARENT };
-    let page = col()
-        .w_full()
-        .h_full()
-        .clip_rounded(RADIUS)
-        .fill(c.canvas)
-        .child(pages::body(app, &float.thread))
-        .children(bar);
+    let page = col().w_full().h_full().clip_rounded(RADIUS).fill(c.canvas).child(body);
     let edges = EDGES.iter().map(|(edge, cursor)| {
         let host = host.clone();
         handle(*edge, frame).fill(film).cursor(*cursor).on_drag(
@@ -205,18 +266,20 @@ fn player(
         .size(frame.width, frame.height)
         .hit()
         .role("region")
-        .label(t(app, "Floating browser preview", &[]))
+        .label(t(
+            app,
+            if device { "Floating device preview" } else { "Floating browser preview" },
+            &[],
+        ))
         .transition(motion::popup(1.0, 0.0));
     // Drawn again on top, as the page covers it in the corners.
     let border = el()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .radius(RADIUS)
         .border(1.0, c.overlay_border);
-    t3_ui::surface(app, frame_el, RADIUS)
-        .child(page)
-        .child(border)
-        .children(edges)
-        .child(controls(app, host, frame, room).fill(film))
+    t3_ui::surface(app, frame_el, RADIUS).child(page).child(border).children(edges).child(
+        controls(app, host, frame, room, !device && browser(app).recording.is_some()).fill(film),
+    )
 }
 
 fn pull(
@@ -263,7 +326,7 @@ fn handle([across, down]: Edge, frame: Frame) -> El {
 }
 
 /// A dot in the corner to drag by. The pointer over it brings the buttons, and a grip in its place.
-fn controls(app: &App, host: &ThreadRef, frame: Frame, room: [f32; 2]) -> El {
+fn controls(app: &App, host: &ThreadRef, frame: Frame, room: [f32; 2], recording: bool) -> El {
     let c = &app.colors;
     let button =
         |icon, label: &str, tip: &str, key: &str, act: fn(&mut App, &mut Tx, &ThreadRef)| {
@@ -276,7 +339,6 @@ fn controls(app: &App, host: &ThreadRef, frame: Frame, room: [f32; 2]) -> El {
                 .on_press(move |app, tx| act(app, tx, &host))
                 .build(app)
         };
-    let recording = browser(app).recording.is_some();
     let dot = el()
         .key("dot")
         .pin(None, Some(4.0), Some(4.0), None)
@@ -287,10 +349,18 @@ fn controls(app: &App, host: &ThreadRef, frame: Frame, room: [f32; 2]) -> El {
         .group_opacity(1.0, 0.0);
     let panel = "Open preview in right panel";
     let shut = "Close floating preview";
+    let (pop, tip) = if crate::picture::showing(app) {
+        ("Close popped-out preview", "Close separate window")
+    } else {
+        ("Pop preview into separate window", "Pop into separate window")
+    };
     let buttons = row().key("buttons").h(32.0).padding(3.0).gap(2.0).items_center();
     let buttons = t3_ui::surface(app, buttons, 8.0)
         .group_opacity(0.0, 1.0)
         .child(button(Icon::PanelRight, panel, "Open in right panel", "browser-float-dock", dock))
+        .child(button(Icon::SquareArrowOutUpRight, pop, tip, "browser-float-pop", |app, tx, _| {
+            crate::picture::toggle(app, tx)
+        }))
         .child(button(Icon::X, shut, shut, "browser-float-close", close))
         .child(icon(Icon::GripVertical, 14.0).color(c.text_muted));
     let host = host.clone();
@@ -323,9 +393,7 @@ mod tests {
         };
         let float = |tab: &str| Float {
             thread: thread("side"),
-            tab: tab.into(),
-            known: false,
-            opener: None,
+            content: Content::Page { tab: tab.into(), known: false, opener: None },
             position: None,
             width: None,
             grip: None,
@@ -333,7 +401,7 @@ mod tests {
         browser.floats.insert(thread("main"), float("page"));
         let shown = |browser: &mut Browser| {
             settle(browser);
-            browser.floats.get(&thread("main")).map(|float| float.tab.to_string())
+            browser.floats.get(&thread("main")).and_then(Float::page).map(ToString::to_string)
         };
         browser.threads.entry(thread("side")).or_default();
         assert_eq!(shown(&mut browser).as_deref(), Some("page"), "it is still to come");

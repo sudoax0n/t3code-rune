@@ -1,11 +1,11 @@
 //! The line under an answer: when it came, and what can be done with it.
 
 use rune::{El, row, text};
-use t3_core::intent::AddContext;
 use t3_core::{App, ThreadRef};
 use t3_prefs::{now_ms, t, tr};
 use t3_settings_system::read_aloud;
 use t3_store::{Item, Status, Store};
+#[cfg(test)]
 use t3_timeline_user::select::excerpt;
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, font, motion};
 
@@ -54,7 +54,8 @@ pub fn footer(app: &App, thread: &ThreadRef, of: &Row, item: &Item, shown: Shown
     });
     let run = item.run_id.as_ref().and_then(|run| detail?.run(run));
     let agent = app.get::<Store>().thread(thread);
-    let read_only = agent.is_some_and(|it| it.is_provider_subagent());
+    let read_only = app.get::<Store>().is_peer_thread(thread)
+        || agent.is_some_and(|it| it.is_provider_subagent());
     let embedded_agent = t3_core::ChatPane::of(app, thread) == t3_core::ChatPane::Side
         && agent.is_some_and(|it| it.is_subagent());
     let fork = run
@@ -69,9 +70,14 @@ pub fn footer(app: &App, thread: &ThreadRef, of: &Row, item: &Item, shown: Shown
         let (thread, id) = (thread.clone(), item.id.clone());
         action(Icon::Reply, "Reply to this response", "reply")
             .on_press(move |app, tx| {
-                let body = text_of(app, &thread, &id);
-                let label = excerpt(&body);
-                app.emit(tx, AddContext { thread: thread.clone(), label, body });
+                let Some(item) = app.get::<Store>().detail(&thread).and_then(|it| it.item(&id))
+                else {
+                    return;
+                };
+                let t3_store::ItemBody::AssistantMessage(message) = &item.body else { return };
+                let record =
+                    t3_bots::response_record(&thread, &id, &message.message_id, &message.text);
+                t3_composer::reply_to(app, tx, &thread, record);
             })
             .build(app)
     });

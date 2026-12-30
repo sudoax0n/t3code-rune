@@ -19,6 +19,29 @@ pub fn pane(app: &App, cx: &mut Cx<App>, owner: &ThreadRef, child: &ThreadRef) -
             .on_press(move |app, tx| app.emit(tx, Navigate(Route::Thread(target.clone()))));
         return t3_ui::Empty::new(t(app, "Split view is open", &[])).action(open).build(app);
     }
+    conversation(app, cx, Some(owner), child, None)
+}
+
+pub fn workflow(
+    app: &App,
+    cx: &mut Cx<App>,
+    server: &t3_core::EnvironmentId,
+    child: &ThreadRef,
+) -> El {
+    if Split::thread(app).is_some() {
+        return t3_ui::Empty::new(t(app, "Split view is open", &[])).compact().build(app);
+    }
+    let via = (!app.environments.contains_key(&child.environment)).then_some(server);
+    conversation(app, cx, None, child, via)
+}
+
+fn conversation(
+    app: &App,
+    cx: &mut Cx<App>,
+    owner: Option<&ThreadRef>,
+    child: &ThreadRef,
+    via: Option<&t3_core::EnvironmentId>,
+) -> El {
     let store = app.get::<Store>();
     let detail = store.detail(child);
     let thread = store
@@ -31,12 +54,22 @@ pub fn pane(app: &App, cx: &mut Cx<App>, owner: &ThreadRef, child: &ThreadRef) -
     } else if ChatPane::Side.thread(app) != Some(child) {
         el()
     } else if detail.is_some_and(|d| d.is_loaded()) {
-        let chat = col()
-            .w_full()
-            .h_full()
-            .child(t3_timeline::embedded(app, cx, child))
-            .child(t3_composer::embedded(app, cx, child));
-        t3_composer::drop_target(app, child, chat)
+        if via.is_some() {
+            let read_only = t(app, "Connect to this machine to send messages.", &[]);
+            col().w_full().h_full().child(t3_timeline::embedded(app, cx, child)).child(
+                row()
+                    .w_full()
+                    .padding(12.0)
+                    .child(text(read_only).font(font::SMALL).color(app.colors.text_muted).wrap()),
+            )
+        } else {
+            let chat = col()
+                .w_full()
+                .h_full()
+                .child(t3_timeline::embedded(app, cx, child))
+                .child(t3_composer::embedded(app, cx, child));
+            t3_composer::drop_target(app, child, chat)
+        }
     } else if detail.is_some_and(|d| matches!(d.state, DetailState::Failed(_))) {
         t3_timeline::embedded(app, cx, child)
     } else if thread.is_none()
@@ -47,13 +80,19 @@ pub fn pane(app: &App, cx: &mut Cx<App>, owner: &ThreadRef, child: &ThreadRef) -
     } else {
         col().w_full().h_full().center().child(t3_ui::busy(app, t(app, "Loading…", &[])))
     };
-    let mut body =
-        col().key(format!("panel-thread-{}-{popped}", storage_key(child))).w_full().h_full();
+    let host = via.cloned();
+    let mut body = col()
+        .key(format!("panel-thread-{}-{popped}-{host:?}", storage_key(child)))
+        .w_full()
+        .h_full();
     if !popped {
         let (opened, closed) = (child.clone(), child.clone());
         body = body
             .on_mount(move |app: &mut App, tx: &mut Tx| {
                 t3_timeline::open_side(app, tx, &opened);
+                if let Some(via) = &host {
+                    t3_store::read_via(app, &opened, via);
+                }
                 tx.instant();
             })
             .on_unmount(move |app: &mut App, _: &mut Tx| {
@@ -66,8 +105,8 @@ pub fn pane(app: &App, cx: &mut Cx<App>, owner: &ThreadRef, child: &ThreadRef) -
             .focusable(true)
             .w_full()
             .h_full()
-            .child(header(app, owner, child, thread))
-            .child(el().w_full().h(1.0).fill(app.colors.hairline))
+            .children(owner.map(|owner| header(app, owner, child, thread)))
+            .children(owner.map(|_| el().w_full().h(1.0).fill(app.colors.hairline)))
             .child(col().w_full().grow(1.0).min_h(0.0).child(content)),
     )
 }

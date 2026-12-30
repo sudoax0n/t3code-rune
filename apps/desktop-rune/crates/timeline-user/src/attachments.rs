@@ -85,8 +85,7 @@ pub(crate) fn small_gallery(note: &Note, items: &[Media]) -> El {
 
 /// A picture on its own keeps its shape: at most as tall as a collage, and never enlarged.
 fn alone(app: &App, item: &Media) -> [f32; 2] {
-    let picture = media::image(app, &item.source, Some(TALL * 2.0));
-    let Some([w, h]) = picture.natural_size() else { return [TALL, TALL] };
+    let Some([w, h]) = media::natural_size(app, &item.source) else { return [TALL, TALL] };
     let height = h.clamp(24.0, TALL);
     [(w * height / h.max(1.0)).clamp(24.0, 420.0), height]
 }

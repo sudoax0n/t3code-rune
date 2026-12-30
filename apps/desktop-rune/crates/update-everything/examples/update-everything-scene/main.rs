@@ -1,6 +1,7 @@
 //! The update line, its dialog and a whole run over stand-in servers in this process:
 //! `cargo run -p t3-update-everything --example update-everything-scene -- --realtime --at 3 --snap out.png`.
-//! `--script` presses its buttons. `APP=ready` or `downloading` has a new version of this app,
+//! `--script` presses its buttons. `APP=available`, `ready` or `downloading` offers this app,
+//! `VERSION` sets its version and `NOTES` names a Markdown file with its release notes.
 //! `ONLY=app` leaves out what else could be updated, `FAIL=1` has the first update of one server
 //! fail, `AWAY` is how many seconds a server takes to restart and `HOME_DIR` keeps what this app
 //! saves, to start it twice. `WIDTH` and `SIDEBAR` set the sizes.
@@ -133,12 +134,17 @@ fn setup(app: &mut App) {
             let id = label.to_lowercase().replace(' ', "-");
             t3_backend::add_connector(app, tx, &id, label, Box::new(Paired(label, url.clone())));
         }
-        match given("APP").as_deref() {
-            Some("ready") => t3_desktop::pretend_update(app, tx, UpdateStatus::Ready, "0.4.0", 100),
-            Some("downloading") => {
-                t3_desktop::pretend_update(app, tx, UpdateStatus::Downloading, "0.4.0", 40);
-            }
-            _ => {}
+        let (status, percent) = match given("APP").as_deref() {
+            Some("available") => (UpdateStatus::Available, 0),
+            Some("ready") => (UpdateStatus::Ready, 100),
+            Some("downloading") => (UpdateStatus::Downloading, 40),
+            _ => return,
+        };
+        let version = given("VERSION").unwrap_or_else(|| "0.4.0".into());
+        t3_desktop::pretend_update(app, tx, status, &version, percent);
+        if let Some(path) = given("NOTES") {
+            app.get_mut::<t3_desktop::Updates>().notes =
+                Some(std::fs::read_to_string(path).unwrap());
         }
     });
 }

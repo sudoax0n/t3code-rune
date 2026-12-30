@@ -126,7 +126,7 @@ pub(crate) fn ask_edit(app: &mut App, tx: &mut Tx, thread: &ThreadRef, id: &str,
         },
         restorable: detail.thread.worktree_path.is_some() && &*checkpoint.status == "ready",
         checkpoint,
-        failure: detail.thread.rollback_failure.clone(),
+        failure: detail.thread.rollback_failure.as_deref().cloned(),
     };
     app.get_mut::<Edits>().asked = Some(edit);
     t3_ui::open(app, tx, DIALOG);
@@ -267,8 +267,12 @@ pub(crate) fn settle(app: &mut App, tx: &mut Tx, changed: Option<&ThreadRef>) {
     let Some(detail) = app.get::<Store>().detail(&edit.thread) else { return };
     // Rolled-back runs leave the timeline but can still be in the item cache.
     let gone = detail.is_loaded() && detail.index_of(&edit.item).is_none();
-    let failure =
-        detail.thread.rollback_failure.clone().filter(|it| Some(it) != edit.failure.as_ref());
+    let failure = detail
+        .thread
+        .rollback_failure
+        .as_deref()
+        .cloned()
+        .filter(|it| Some(it) != edit.failure.as_ref());
     if !gone && failure.is_none() {
         return;
     }

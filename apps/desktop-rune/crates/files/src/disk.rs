@@ -92,7 +92,7 @@ pub fn duplicate(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// `name` in `folder`, or `name copy`, `name copy 2` and so on when it is taken.
-fn free_name(folder: &Path, name: &str, is_folder: bool) -> PathBuf {
+pub fn free_name(folder: &Path, name: &str, is_folder: bool) -> PathBuf {
     let (stem, extension) = if is_folder { (name, "") } else { split_extension(name) };
     let copies = (1..).map(|count| match count {
         1 => format!("{stem} copy{extension}"),

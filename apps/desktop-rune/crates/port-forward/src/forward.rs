@@ -29,9 +29,16 @@ const HALF_CLOSED_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else
 const CLIENT: usize = 0;
 const TUNNEL: usize = 1;
 
+type Handshake = dyn Fn(&TcpStream) -> Result<Option<u16>> + Send + Sync;
+
+enum Destination {
+    Port(u16),
+    Browser(Box<Handshake>),
+}
+
 struct Shared {
     access: Arc<Access>,
-    remote: u16,
+    destination: Destination,
     stopped: AtomicBool,
     open: Mutex<Vec<Weak<Connection>>>,
 }
@@ -52,12 +59,25 @@ pub struct Listener {
 impl Listener {
     /// Listens on the same port when it is free here, else on another.
     pub fn start(access: Arc<Access>, remote: u16) -> Result<Self> {
-        let listener = bind(remote)?;
+        Self::listen(access, bind(remote)?, Destination::Port(remote))
+    }
+
+    pub fn browser(access: Arc<Access>, handshake: Box<Handshake>) -> Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        Self::listen(access, listener, Destination::Browser(handshake))
+    }
+
+    fn listen(
+        access: Arc<Access>,
+        listener: TcpListener,
+        destination: Destination,
+    ) -> Result<Self> {
         listener.set_nonblocking(true)?;
         let local = listener.local_addr()?.port();
         let poller = Arc::new(Poller::new()?);
         let open = Mutex::default();
-        let shared = Arc::new(Shared { access, remote, stopped: AtomicBool::new(false), open });
+        let shared =
+            Arc::new(Shared { access, destination, stopped: AtomicBool::new(false), open });
         let (theirs, waker) = (Arc::clone(&shared), Arc::clone(&poller));
         let thread = std::thread::Builder::new()
             .name("t3-port-forward".into())
@@ -149,10 +169,22 @@ fn serve(client: TcpStream, shared: &Arc<Shared>) -> Result<()> {
 }
 
 fn connect(Connection { client, poller }: &Connection, shared: &Shared) -> Result<()> {
-    if !owner::is_mine(client) {
-        return Ok(());
+    let remote = match &shared.destination {
+        Destination::Port(port) if owner::is_mine(client) => *port,
+        Destination::Port(_) => return Ok(()),
+        Destination::Browser(handshake) => {
+            let Some(port) = handshake(client)? else { return Ok(()) };
+            port
+        }
+    };
+    let opened = shared.access.dial(remote, &shared.stopped);
+    if matches!(shared.destination, Destination::Browser(_)) {
+        // SOCKS must only report success after the other machine has connected.
+        let reply = if opened.is_ok() { 0 } else { 5 };
+        let mut reply_to = client;
+        reply_to.write_all(&[5, reply, 0, 1, 0, 0, 0, 0, 0, 0])?;
     }
-    let Ok(mut tunnel) = shared.access.dial(shared.remote, &shared.stopped) else { return Ok(()) };
+    let Ok(mut tunnel) = opened else { return Ok(()) };
     client.set_nodelay(true)?;
     client.set_nonblocking(true)?;
     let stream = tcp(&tunnel)?;

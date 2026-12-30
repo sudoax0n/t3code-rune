@@ -1,7 +1,8 @@
-//! Tabs the person opens on this computer's own server, where the app can show the page itself in
-//! the system's web view. The server and its agents never hear of them.
+//! Tabs in the system web view. For a thread on another machine only that machine's
+//! browser partition can reach its localhost through the preview tunnel.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use rune::{El, TextEdit, Tx, el, row};
 use serde_json::Value;
@@ -26,6 +27,7 @@ const FIND: &str = "browser-find";
 pub struct WebTabs {
     live: Live,
     views: HashMap<TabId, View>,
+    proxies: HashMap<EnvironmentId, (t3_port_forward::BrowserProxy, t3_web_view::Proxy)>,
     shown: Option<TabId>,
     /// The window the panel is in. A web view is part of the window it was made in.
     window: Option<WindowKey>,
@@ -39,11 +41,21 @@ struct View {
     window: Option<WindowKey>,
     /// What it said last. After a page that did not open, this is the one before it.
     last: State,
+    /// Only close the server tab after this page actually loads.
+    moving: Option<Session>,
+    opening: Option<Instant>,
 }
 
 impl View {
     fn new(page: WebView, window: Option<WindowKey>) -> Self {
-        Self { page, window, screenshots: HashSet::new(), last: State::default() }
+        Self {
+            page,
+            window,
+            screenshots: HashSet::new(),
+            last: State::default(),
+            moving: None,
+            opening: None,
+        }
     }
 }
 
@@ -64,6 +76,7 @@ impl Default for WebTabs {
         Self {
             live: Live::new(MOST_RUNNING),
             views: HashMap::new(),
+            proxies: HashMap::new(),
             shown: None,
             window: None,
             find: Find::default(),
@@ -72,14 +85,93 @@ impl Default for WebTabs {
     }
 }
 
-/// Whether a page can open here: its `localhost` is then the one the thread's work runs on.
+fn primary(app: &App, environment: &str) -> bool {
+    let own = t3_backend::connection(app, t3_backend::LOCAL);
+    own.is_some_and(|own| own.environment.as_deref() == Some(environment))
+        || (environment == t3_backend::LOCAL
+            && browser(app).web.own_for_scenes.as_deref() == Some(environment))
+}
+
+fn local(app: &App, environment: &str) -> bool {
+    browser(app).web.own_for_scenes.as_deref() == Some(environment) || primary(app, environment)
+}
+
+pub fn can_move(app: &App, environment: &str) -> bool {
+    !primary(app, environment) && usable(app, environment)
+}
+
+fn remote(app: &App, environment: &str) -> bool {
+    t3_web_view::proxy_supported() && t3_port_forward::can_forward(app, environment)
+}
+
 pub fn usable(app: &App, environment: &str) -> bool {
-    let is_own = || {
-        let own = t3_backend::connection(app, t3_backend::LOCAL);
-        own.is_some_and(|own| own.environment.as_deref() == Some(environment))
+    t3_web_view::supported() && (local(app, environment) || remote(app, environment))
+}
+
+/// Each environment gets its own listener. Nothing in the system proxy settings changes.
+fn proxy(app: &mut App, environment: &EnvironmentId) -> Option<t3_web_view::Proxy> {
+    if !remote(app, environment) {
+        return None;
+    }
+    if let Some((_, proxy)) = browser(app).web.proxies.get(environment) {
+        return Some(proxy.clone());
+    }
+    let password = t3_backend::random_hex::<24>();
+    let handshake = t3_web_view::proxy_handshake(app, password.clone());
+    let listener = t3_port_forward::browser_proxy(app, environment, handshake)?;
+    let proxy =
+        t3_web_view::Proxy { port: listener.port(), password, environment: environment.clone() };
+    browser_mut(app).web.proxies.insert(environment.clone(), (listener, proxy.clone()));
+    Some(proxy)
+}
+
+pub fn routes_changed(app: &mut App, tx: &mut Tx) {
+    let unavailable: Vec<_> =
+        browser(app).web.proxies.keys().filter(|id| !remote(app, id)).cloned().collect();
+    for id in unavailable {
+        let state = browser_mut(app);
+        // Close the sockets as soon as access is lost. A retained tab can open again later.
+        if let Some((_, proxy)) = state.web.proxies.remove(&id) {
+            proxy.forget();
+        }
+        for (thread, entry) in &state.threads {
+            if thread.environment == id {
+                for tab in entry.tabs.visible().filter(|tab| tab.is_own()) {
+                    state.web.live.end(&tab.tab_id);
+                    state.web.views.remove(&tab.tab_id);
+                }
+            }
+        }
+    }
+    if browser(app).tab().is_some_and(Session::is_own) {
+        state::sync(app, tx);
+    }
+}
+
+/// Keep the source if the destination cannot load, or the source moves in the meantime.
+pub fn move_here(app: &mut App, tx: &mut Tx) {
+    let Some((thread, source)) = browser(app).shown.clone().zip(browser(app).tab().cloned()) else {
+        return;
     };
-    let for_scene = browser(app).web.own_for_scenes.as_deref() == Some(environment);
-    t3_web_view::supported() && (for_scene || is_own())
+    let Some(url) = source.url().and_then(|url| crate::address::normalize(url).ok()) else {
+        return;
+    };
+    if !source.on_server() || !can_move(app, &thread.environment) {
+        return;
+    }
+    let tab = t3_store::new_id();
+    let like = Session {
+        profile_id: source.profile_id.clone(),
+        viewport: source.viewport.clone(),
+        color_scheme: source.color_scheme.clone(),
+        zoom_factor: source.zoom_factor,
+        ..Session::default()
+    };
+    add(app, &thread, tab.clone(), &url, Some(like));
+    state::sync(app, tx);
+    if let Some(view) = browser_mut(app).web.views.get_mut(&tab) {
+        view.moving = Some(source);
+    }
 }
 
 /// Opens a new tab, which takes after the one a page opened it from.
@@ -131,9 +223,22 @@ fn add(app: &mut App, thread: &ThreadRef, tab: TabId, url: &str, opener: Option<
 
 /// Forgets the page of a closed tab.
 pub fn end(app: &mut App, tab: &str) {
-    let web = &mut browser_mut(app).web;
-    web.live.end(tab);
-    web.views.remove(tab);
+    let state = browser_mut(app);
+    state.web.live.end(tab);
+    state.web.views.remove(tab);
+    release_unused(state);
+}
+
+fn release_unused(state: &mut state::Browser) {
+    state.web.proxies.retain(|environment, (_, proxy)| {
+        let used = state.threads.iter().any(|(thread, entry)| {
+            &thread.environment == environment && entry.tabs.visible().any(Session::is_own)
+        });
+        if !used {
+            proxy.forget();
+        }
+        used
+    });
 }
 
 /// The panel came on screen in the window whose turn it is.
@@ -146,12 +251,30 @@ pub fn is_shown_in_this_window(app: &App) -> bool {
     browser(app).web.window.as_ref() == app.window()
 }
 
+impl WebTabs {
+    pub fn release_picture(&mut self, tab: &TabId) {
+        if self.shown.as_ref() != Some(tab) {
+            self.live.leave(tab);
+        }
+    }
+}
+
+pub fn page<'a>(app: &'a App, tab: &TabId) -> Option<&'a WebView> {
+    browser(app).web.views.get(tab).map(|view| &view.page)
+}
+
 /// The page on screen, when it is one of these.
 pub fn shown(app: &App) -> Option<&WebView> {
     let tab = browser(app).tab().filter(|tab| tab.is_own())?;
     let web = &browser(app).web;
     let view = web.views.get(&tab.tab_id)?;
     (view.window == web.window).then_some(&view.page)
+}
+
+pub fn stop_recording_input(app: &App, tab: &TabId, request: TabId) {
+    if let Some(view) = browser(app).web.views.get(tab) {
+        view.page.stop_recording_input(request);
+    }
 }
 
 /// Starts the page of the tab on screen, unless it runs already.
@@ -163,7 +286,9 @@ pub fn settle(app: &mut App) {
     let next = wanted.as_ref().map(|(tab, _)| tab);
     if state.web.shown.as_ref() != next {
         if let Some(old) = state.web.shown.take() {
-            state.web.live.leave(&old);
+            if !crate::picture::holds(state, &old) {
+                state.web.live.leave(&old);
+            }
             if let Some(view) = state.web.views.get_mut(&old) {
                 view.screenshots.clear();
             }
@@ -183,12 +308,46 @@ pub fn settle(app: &mut App) {
     if browser(app).web.views.get(&tab).is_some_and(|view| view.window == window) {
         return;
     }
-    let content = Content::Browser(t3_web_view::Browser { url, profile });
+    let proxy = if local(app, &thread.environment) {
+        None
+    } else {
+        // Failure must never silently send the page to this computer's localhost.
+        let Some(proxy) = proxy(app, &thread.environment) else { return };
+        Some(proxy)
+    };
+    let remote = proxy.is_some();
+    let content = Content::Browser(t3_web_view::Browser { url, profile, proxy });
     let hears = hears(&thread, &tab);
     let page = app.within(window.as_ref(), |app| WebView::new(app, content, hears));
     if let Some(page) = page {
-        browser_mut(app).web.views.insert(tab, View::new(page, window));
+        let mut view = View::new(page, window);
+        if remote {
+            let started = Instant::now();
+            view.opening = Some(started);
+            let id = tab.clone();
+            t3_ui::after(app, state::MOVE_TIMEOUT, move |app, tx| {
+                expire(app, tx, &thread, &id, started);
+            });
+        }
+        browser_mut(app).web.views.insert(tab, view);
     }
+}
+
+fn expire(app: &mut App, tx: &mut Tx, thread: &ThreadRef, tab: &TabId, started: Instant) {
+    let state = browser_mut(app);
+    let Some(view) = state.web.views.get(tab) else { return };
+    if view.opening != Some(started) {
+        return;
+    }
+    let url = state
+        .threads
+        .get(thread)
+        .and_then(|entry| entry.tabs.get(tab))
+        .and_then(Session::url)
+        .unwrap_or_default()
+        .to_owned();
+    view.page.stop();
+    hear(app, tx, thread, tab, Event::Failed { url, message: "The request timed out.".into() });
 }
 
 fn profile(app: &App, id: Option<&str>) -> Profile {
@@ -205,14 +364,154 @@ pub fn clear_profile(
     tx: &mut Tx,
     id: &str,
     remove: bool,
-    done: impl Fn(bool) + 'static,
+    done: impl Fn(bool) + Send + 'static,
 ) {
     let profile = profile(app, Some(id));
     if remove && app.try_get::<state::Browser>().is_some() {
         close_profile(browser_mut(app), id);
         state::sync(app, tx);
     }
+    #[cfg(windows)]
     t3_web_view::clear_profile(&profile, remove, done);
+    #[cfg(target_os = "macos")]
+    {
+        let Some(handle) = app.handle.clone() else { return done(false) };
+        t3_web_view::forget_certificates(profile.clone(), move |ok| {
+            handle.update(move |_: &mut App, _: &mut Tx| {
+                if ok {
+                    t3_web_view::clear_profile(&profile, remove, done);
+                } else {
+                    done(false);
+                }
+            });
+        });
+    }
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn named_destination(profiles: &[client::BrowserProfile], id: &str) -> bool {
+    if matches!(id, "" | "default" | "incognito") {
+        return false;
+    }
+    let mut matches = profiles.iter().filter(|profile| profile.id == id);
+    matches.next().is_some_and(|profile| profile.kind == client::BrowserProfileKind::Persistent)
+        && matches.next().is_none()
+}
+
+/// An unknown local policy or a missing profile must never fall back to the default store.
+#[cfg(any(target_os = "macos", windows))]
+pub fn can_import(app: &App, id: &str) -> bool {
+    if !named_destination(&client::settings(app).browser_profiles, id)
+        || !t3_web_view::keeps_named_profiles()
+    {
+        return false;
+    }
+    let Some(local) =
+        t3_backend::connections(app).find(|c| c.kind == t3_backend::ConnectionKind::Local)
+    else {
+        return false;
+    };
+    let Some(env) = local.environment.as_deref() else { return false };
+    if !app.environments.contains_key(env) {
+        return false;
+    }
+    let Some(config) = t3_prefs::server::config(app, env) else { return false };
+    import_allowed(config.get("managedPolicy"))
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn import_allowed(policy: Option<&Value>) -> bool {
+    let Some(policy) = policy else { return true };
+    let Some(policy) = policy.as_object() else { return false };
+    let Some(limits) = policy.get("limits") else { return true };
+    let Some(limits) = limits.as_object() else { return false };
+    limits.get("browserCookieImport").is_none_or(|allowed| allowed == true)
+}
+
+/// The browsers installed on this computer that can be imported from, with their profiles.
+pub fn import_sources() -> Vec<t3_browser_import::Source> {
+    t3_browser_import::installed_sources()
+}
+
+/// What an import wrote into a profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub imported: usize,
+    pub skipped: usize,
+}
+
+/// Reads a source browser's cookies on a background thread (the Keychain prompt and SQLite read can
+/// block), then writes them into the profile's jar on the UI thread. `done` hears the outcome.
+#[cfg(any(target_os = "macos", windows))]
+pub fn import_cookies(
+    app: &mut App,
+    tx: &mut Tx,
+    profile_id: &str,
+    source_id: &str,
+    source_profile_dir: &str,
+    done: impl Fn(&mut App, &mut Tx, Result<ImportSummary, t3_browser_import::ImportError>)
+    + Send
+    + Sync
+    + 'static,
+) {
+    use t3_browser_import::ImportError::DestinationUnavailable;
+    let Some(handle) = app.handle.clone().filter(|_| can_import(app, profile_id)) else {
+        return done(app, tx, Err(DestinationUnavailable));
+    };
+    let window = app.window().cloned();
+    let profile_id = profile_id.to_owned();
+    let source_id = source_id.to_owned();
+    let source_dir = source_profile_dir.to_owned();
+    let done = std::sync::Arc::new(done);
+    std::thread::spawn(move || {
+        let outcome = t3_browser_import::import(&source_id, &source_dir);
+        let inject_handle = handle.clone();
+        handle.update(move |app: &mut App, tx: &mut Tx| {
+            // A system prompt can outlive the initiating window or a change in policy.
+            let open = app.within(window.as_ref(), |app| app.window() == window.as_ref());
+            if !open || !can_import(app, &profile_id) {
+                return (*done)(app, tx, Err(DestinationUnavailable));
+            }
+            let profile = Profile::Named(profile_id);
+            let read = match outcome {
+                Ok(read) => read,
+                Err(error) => return (*done)(app, tx, Err(error)),
+            };
+            let total = read.undecryptable + read.cookies.len();
+            let cookies: Vec<t3_web_view::Cookie> =
+                read.cookies.into_iter().map(to_web_cookie).collect();
+            let done = std::sync::Arc::clone(&done);
+            t3_web_view::set_cookies(&profile, cookies, move |imported| {
+                let done = std::sync::Arc::clone(&done);
+                inject_handle.update(move |app: &mut App, tx: &mut Tx| {
+                    let skipped = total.saturating_sub(imported);
+                    (*done)(app, tx, Ok(ImportSummary { imported, skipped }));
+                });
+            });
+        });
+    });
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn to_web_cookie(cookie: t3_browser_import::ImportedCookie) -> t3_web_view::Cookie {
+    use t3_browser_import::SameSite;
+    use t3_web_view::CookieSameSite;
+    t3_web_view::Cookie {
+        url: cookie.url,
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain,
+        path: cookie.path,
+        secure: cookie.secure,
+        http_only: cookie.http_only,
+        expiration: cookie.expiration,
+        same_site: match cookie.same_site {
+            SameSite::Unspecified => CookieSameSite::Unspecified,
+            SameSite::NoRestriction => CookieSameSite::NoRestriction,
+            SameSite::Lax => CookieSameSite::Lax,
+            SameSite::Strict => CookieSameSite::Strict,
+        },
+    }
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -230,6 +529,7 @@ fn close_profile(browser: &mut state::Browser, id: &str) {
             browser.web.views.remove(&tab);
         }
     }
+    release_unused(browser);
 }
 
 fn hear(app: &mut App, tx: &mut Tx, thread: &ThreadRef, tab: &TabId, event: Event) {
@@ -254,12 +554,32 @@ fn hear(app: &mut App, tx: &mut Tx, thread: &ThreadRef, tab: &TabId, event: Even
             }
             state::sync(app, tx);
         }
+        Event::Loaded => {
+            view.opening = None;
+            // On Windows a failed navigation can report loading=false before the error.
+            if let Some(source) = view.moving.take()
+                && state::browser(app).shown.as_ref() == Some(thread)
+                && state::browser(app).tab().is_some_and(|active| active.tab_id == *tab)
+                && state::browser(app).thread().and_then(|entry| entry.tabs.get(&source.tab_id))
+                    == Some(&source)
+            {
+                state::close(app, tx, &source.tab_id);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        Event::Untrusted { url, certificate } => {
+            check_certificate(app, thread.clone(), tab.clone(), url, certificate, false);
+        }
         Event::Failed { url, message } => {
+            view.opening = None;
+            view.moving = None;
             session.nav_status = failure(url, message);
             settle_history(session, &view.last);
             state::sync(app, tx);
         }
         Event::Crashed => {
+            view.opening = None;
+            view.moving = None;
             session.nav_status = failure(view.last.url.clone(), "The page stopped working".into());
             state::sync(app, tx);
         }
@@ -287,9 +607,25 @@ fn hear(app: &mut App, tx: &mut Tx, thread: &ThreadRef, tab: &TabId, event: Even
         Event::DownloadFailed(name) => {
             state::failed(app, tx, "Could not download file", &name);
         }
+        Event::Picture(request, png) if request.starts_with("recording-") => {
+            if let Some(recording) = &mut browser.recording {
+                recording.picture(&request, png);
+            }
+            tx.live_only();
+        }
+        Event::Picked(request, input) if request.starts_with("recording-") => {
+            if let (Some(recording), Some(input)) = (&browser.recording, input) {
+                recording.input(&request, &input);
+            }
+            tx.live_only();
+        }
         Event::Found(found) => {
             let find = &mut browser.web.find;
             find.found = (!find.query.text.is_empty()).then_some(found);
+        }
+        Event::Picture(request, png) if request.starts_with("preview-") => {
+            crate::picture::received(app, &request, png);
+            tx.live_only();
         }
         Event::Picture(request, png) => {
             if browser.shown.as_ref() != Some(thread) || browser.web.shown.as_ref() != Some(tab) {
@@ -317,7 +653,6 @@ fn hear(app: &mut App, tx: &mut Tx, thread: &ThreadRef, tab: &TabId, event: Even
         }
         Event::Selection(..)
         | Event::Message(_)
-        | Event::Loaded
         | Event::Gone(_)
         | Event::Escape
         | Event::Hovered(_) => tx.live_only(),
@@ -427,7 +762,121 @@ pub fn go_through_history(app: &mut App, tx: &mut Tx, delta: i32) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn current_certificate_tab(
+    app: &App,
+    thread: &ThreadRef,
+    tab: &TabId,
+    url: &str,
+    certificate: &t3_web_view::Certificate,
+) -> bool {
+    browser(app).shown.as_ref() == Some(thread)
+        && browser(app).tab().is_some_and(|session| {
+            session.tab_id == *tab
+                && session.url() == Some(url)
+                && certificate.matches(&profile(app, session.profile_id.as_deref()), url)
+        })
+        && is_shown_in_this_window(app)
+        && shown(app).is_some()
+}
+
+#[cfg(target_os = "macos")]
+fn check_certificate(
+    app: &App,
+    thread: ThreadRef,
+    tab: TabId,
+    url: String,
+    certificate: t3_web_view::Certificate,
+    remember: bool,
+) {
+    let Some(handle) = app.handle.clone() else { return };
+    let window = app.window().cloned();
+    // The Keychain can ask for a password. WebKit already cancelled the original load.
+    std::thread::spawn(move || {
+        let result =
+            if remember { certificate.remember().map(|()| true) } else { certificate.approved() };
+        handle.update(move |app: &mut App, tx: &mut Tx| {
+            app.within(window.as_ref(), |app| {
+                if !current_certificate_tab(app, &thread, &tab, &url, &certificate) {
+                    return;
+                }
+                let Some(page) = shown(app) else { return };
+                match result {
+                    Ok(true) => page.retry(&url, certificate),
+                    Ok(false) => offer_certificate(app, tx, thread, tab, url, certificate),
+                    Err(_) => {
+                        let error =
+                            t(app, "Could not access certificate approvals in Keychain.", &[]);
+                        if let Some(session) = tab_mut(app) {
+                            session.nav_status = failure(url, error);
+                            state::sync(app, tx);
+                        }
+                    }
+                }
+            });
+        });
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn offer_certificate(
+    app: &mut App,
+    tx: &mut Tx,
+    thread: ThreadRef,
+    tab: TabId,
+    url: String,
+    certificate: t3_web_view::Certificate,
+) {
+    let reason = t(app, "No trusted authority issued this certificate.", &[]);
+    if let Some(session) = tab_mut(app) {
+        session.nav_status = failure(url.clone(), reason.clone());
+        state::sync(app, tx);
+    }
+    if t3_ui::is_confirming(app) {
+        return;
+    }
+    let title = t(app, "Untrusted certificate", &[]);
+    let fingerprint = certificate
+        .fingerprint()
+        .as_bytes()
+        .chunks(8)
+        .filter_map(|bytes| std::str::from_utf8(bytes).ok())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let words = t(
+        app,
+        "Trust it only if you know it belongs to this site. Clearing this browser profile’s cookies forgets it.",
+        &[],
+    );
+    let body =
+        format!("{}\n{}\n\nSHA-256\n{}\n\n{}", certificate.origin(), reason, fingerprint, words);
+    let question = t3_ui::Confirm::new(title)
+        .unasked()
+        .body(body)
+        .action(t(app, "Trust and Remember", &[]))
+        .cancel_label(t(app, "Cancel", &[]))
+        .on_confirm(move |app, _| {
+            if current_certificate_tab(app, &thread, &tab, &url, &certificate) {
+                check_certificate(
+                    app,
+                    thread.clone(),
+                    tab.clone(),
+                    url.clone(),
+                    certificate.clone(),
+                    true,
+                );
+            }
+        });
+    t3_ui::confirm(app, tx, question);
+}
+
 pub fn go(app: &mut App, url: &str) {
+    // Navigating elsewhere during a move does not complete the original transfer.
+    let web = &mut browser_mut(app).web;
+    if let Some(view) = web.shown.as_ref().and_then(|id| web.views.get_mut(id)) {
+        view.moving = None;
+        view.opening = None;
+    }
     if let Some(page) = shown(app) {
         page.open(url);
         page.focus();
@@ -451,7 +900,27 @@ pub fn reload(app: &mut App, fresh: bool) {
 /// Does what `preview.adjust` does on the server, if the tab on screen is one of these.
 pub fn adjust(app: &mut App, change: &Value) -> bool {
     match change["clear"].as_str().zip(shown(app)) {
-        Some(("cookies", page)) => page.clear(Stored::Cookies),
+        Some(("cookies", page)) => {
+            #[cfg(target_os = "macos")]
+            if let (Some(tab), Some(handle)) = (browser(app).tab(), app.handle.clone()) {
+                t3_web_view::forget_certificates(
+                    profile(app, tab.profile_id.as_deref()),
+                    move |ok| {
+                        if !ok {
+                            handle.update(|app: &mut App, tx: &mut Tx| {
+                                let error = t(
+                                    app,
+                                    "Could not clear certificate approvals in Keychain.",
+                                    &[],
+                                );
+                                t3_ui::toast(app, tx, t3_ui::Toast::error(error));
+                            });
+                        }
+                    },
+                );
+            }
+            page.clear(Stored::Cookies);
+        }
         Some((_, page)) => page.clear(Stored::Cache),
         None => {}
     }
@@ -541,6 +1010,53 @@ mod tests {
 
     #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
+    fn moving_needs_a_route_and_a_failed_load_keeps_the_source() {
+        let mut app = App::default();
+        let host =
+            rune::App::new(rune::AppSpec::new("test", (320.0, 240.0), App::default, |_, _| el()));
+        app.handle = Some(host.handle());
+        app.insert(state::Browser::default());
+        t3_web_view::pretend();
+        let thread = ThreadRef { environment: "elsewhere".into(), thread: "one".into() };
+        let url = "http://localhost:3000/start";
+        let server = Session {
+            tab_id: "server-tab".into(),
+            runtime: Some("server".into()),
+            nav_status: Nav::Success { url: url.into(), title: "Shop".into() },
+            zoom_factor: Some(1.25),
+            ..Session::default()
+        };
+        let state = browser_mut(&mut app);
+        state.shown = Some(thread.clone());
+        let tabs = &mut state.threads.entry(thread.clone()).or_default().tabs;
+        tabs.answered(&serde_json::json!(server), true);
+        let mut tx = Tx::default();
+        move_here(&mut app, &mut tx);
+        assert_eq!(browser(&app).tab(), Some(&server));
+        assert!(shown(&app).is_none());
+
+        crate::scene::own(&mut app, thread.environment.clone());
+        move_here(&mut app, &mut tx);
+        let destination = browser(&app).tab().unwrap();
+        assert!(destination.is_own());
+        assert_eq!(destination.zoom_factor, server.zoom_factor);
+        assert_eq!(shown(&app).unwrap().asked(), [format!("open {url}")]);
+        let id = destination.tab_id.clone();
+        let started = Instant::now();
+        browser_mut(&mut app).web.views.get_mut(&id).unwrap().opening = Some(started);
+        expire(&mut app, &mut tx, &thread, &id, started - std::time::Duration::from_secs(1));
+        assert!(browser(&app).web.views[&id].moving.is_some());
+        expire(&mut app, &mut tx, &thread, &id, started);
+        assert!(matches!(&browser(&app).tab().unwrap().nav_status,
+            Nav::LoadFailed { description, .. } if description == "The request timed out"));
+        hear(&mut app, &mut tx, &thread, &id, Event::Loaded);
+        let state = browser(&app);
+        assert!(state.web.views[&id].moving.is_none());
+        assert!(state.thread().unwrap().tabs.visible().any(|tab| tab == &server));
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
     fn a_late_picture_cannot_fill_a_new_annotation_or_follow_a_thread_switch() {
         let mut app = App::default();
         let host =
@@ -549,6 +1065,7 @@ mod tests {
         app.insert(state::Browser::default());
         t3_web_view::pretend();
         let thread = ThreadRef { environment: "local".into(), thread: "one".into() };
+        crate::scene::own(&mut app, thread.environment.clone());
         let tab: TabId = "page".into();
         let browser = browser_mut(&mut app);
         browser.shown = Some(thread.clone());
@@ -587,6 +1104,7 @@ mod tests {
         app.insert(state::Browser::default());
         t3_web_view::pretend();
         let thread = ThreadRef { environment: "local".into(), thread: "one".into() };
+        crate::scene::own(&mut app, thread.environment.clone());
         let (page, mut tx): (TabId, _) = ("page".into(), Tx::default());
         browser_mut(&mut app).shown = Some(thread.clone());
         let own = |tab: &TabId, profile: &str| Session {
@@ -607,6 +1125,34 @@ mod tests {
         hear(&mut app, &mut tx, &thread, &popup.tab_id, Event::Closed);
         assert_eq!(browser(&app).tab().map(|tab| &tab.tab_id), Some(&page));
         assert!(!browser(&app).web.views.contains_key(&popup.tab_id));
+    }
+
+    #[test]
+    fn policy_blocks_disabled_or_malformed_import_permissions() {
+        use serde_json::json;
+        assert!(import_allowed(None));
+        assert!(import_allowed(Some(&json!({"limits": {}}))));
+        assert!(import_allowed(Some(&json!({"limits": {"browserCookieImport": true}}))));
+        for denied in [json!(false), json!("true"), Value::Null] {
+            assert!(!import_allowed(Some(&json!({"limits": {"browserCookieImport": denied}}))));
+        }
+        assert!(!import_allowed(Some(&json!({"limits": []}))));
+        assert!(!import_allowed(Some(&Value::Null)));
+    }
+
+    #[test]
+    fn import_requires_one_existing_named_persistent_profile() {
+        use client::{BrowserProfile, BrowserProfileKind};
+        let mut work = BrowserProfile { id: "work".into(), ..Default::default() };
+        assert!(named_destination(std::slice::from_ref(&work), "work"));
+        assert!(!named_destination(&[], "work"));
+        assert!(!named_destination(&[work.clone(), work.clone()], "work"));
+        work.kind = BrowserProfileKind::Incognito;
+        assert!(!named_destination(&[work], "work"));
+        for id in ["", "default", "incognito"] {
+            let reserved = BrowserProfile { id: id.into(), ..Default::default() };
+            assert!(!named_destination(&[reserved], id));
+        }
     }
 
     #[test]

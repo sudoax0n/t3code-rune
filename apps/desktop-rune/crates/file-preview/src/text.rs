@@ -3,7 +3,6 @@
 
 use std::ops::Range;
 
-const COMMENT_LIMIT: usize = 16_000;
 const EXCERPT_LIMIT: usize = 32_000;
 
 /// The text with one kind of line break, as the editor needs it.
@@ -102,7 +101,7 @@ pub fn review_comment(
     code: &str,
     comment: &str,
 ) -> String {
-    let comment = clip(comment.trim(), COMMENT_LIMIT);
+    let comment = comment.trim();
     let code = clip(code, EXCERPT_LIMIT);
     let title = if comment.is_empty() { "File excerpt" } else { "File comment" };
     let path = escape(path);

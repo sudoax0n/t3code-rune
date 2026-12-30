@@ -96,6 +96,9 @@ pub fn closing(app: &mut App, tx: &mut Tx, owner: &ThreadRef, change: impl FnOnc
     update(app, tx, owner, change);
     let stays =
         |surface: &Surface| tabs(app, owner).is_some_and(|tabs| tabs.surfaces.contains(surface));
+    if before.open && before.active().is_some_and(|active| !stays(active)) {
+        crate::focus_active(app, tx, owner);
+    }
     let mut closed: Vec<Surface> =
         before.surfaces.iter().filter(|surface| !stays(surface)).cloned().collect();
     // The tab that was in front is the first to come back.

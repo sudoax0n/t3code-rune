@@ -102,12 +102,16 @@ pub fn mark(app: &App, content_key: &str) -> Option<El> {
     let mark = settings.mark?;
     let [left, top, ..] = rune::memo::layout(content_key)?;
     let [x, y, width, height] = rune::memo::layout(mark.target)?;
-    let edge = 3.0;
+    // The search field has its own border. Rows leave room around the highlight.
+    let (edge, radius) = match mark.target {
+        "keybindings-search" => (0.0, 8.0),
+        _ => (3.0, 10.0),
+    };
     Some(
         el().key(format!("settings-mark-{}", mark.run))
             .absolute(x - left + edge, y - top + edge)
             .size(width - edge * 2.0, height - edge * 2.0)
-            .radius(10.0)
+            .radius(radius)
             .fill(app.colors.focus.alpha(0.10))
             .border(1.0, app.colors.focus.alpha(0.6))
             .transition(Transition::opacity().springs(motion::PANEL))

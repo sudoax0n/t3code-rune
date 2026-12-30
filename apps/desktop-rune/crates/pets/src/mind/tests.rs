@@ -6,6 +6,7 @@ const AREA: Area = Area { left: 0.0, top: 0.0, right: 1920.0, bottom: 1040.0 };
 fn quiet() -> Snapshot {
     Snapshot {
         key: "mochi".into(),
+        thread: "chat".into(),
         name: "Mochi".into(),
         art: Art::blank("cat"),
         state: "idle".into(),
@@ -13,6 +14,7 @@ fn quiet() -> Snapshot {
         flourish: false,
         celebrating: false,
         unread: 0,
+        watching: false,
         chat: Chat::default(),
         visitor: None,
         scale: 1.0,
@@ -50,6 +52,19 @@ fn run(mind: &mut Mind, end: f64) -> Vec<f64> {
         woke.push(due);
     }
     woke
+}
+
+#[test]
+fn watching_follows_the_window_without_roaming_or_stealing_a_drag() {
+    let mut pet = mind(Snapshot { watching: true, ..quiet() });
+    pet.place([200.0, 650.0]);
+    pet.follow_window(1450.0, 0.0);
+    assert!(pet.walk.is_some());
+    run(&mut pet, 90.0);
+    assert_eq!(pet.anchor, [1450.0 - pet.size(), 650.0]);
+    pet.dragging = true;
+    pet.follow_window(300.0, 91.0);
+    assert!(pet.walk.is_none());
 }
 
 #[test]
@@ -149,4 +164,14 @@ fn a_visitor_comes_once_a_call_and_leaves_when_it_ends() {
     assert_eq!(phase(&pet), None);
     pet.show(talking, 19.0);
     assert_eq!(phase(&pet), None);
+}
+
+#[test]
+fn changing_the_chat_discards_its_bubbles_and_pending_hold() {
+    let mut pet = mind(Snapshot { bubbles: vec![message("old", true)], ..quiet() });
+    pet.start(Timer::Hold, 0.4);
+    pet.show(Snapshot { thread: "other".into(), ..quiet() }, 0.1);
+    run(&mut pet, 1.0);
+    assert_eq!(says(&pet), None);
+    assert!(!pet.take_actions().contains(&Action::Talk));
 }

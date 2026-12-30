@@ -25,14 +25,14 @@ use crate::model::Bot;
 use crate::{clock, copy};
 
 pub const DIALOG: &str = "bot-settings";
-const DELETE: &str = "bot-delete";
+pub(super) const DELETE: &str = "bot-delete";
 const MOST_RUNS: u32 = 1000;
 const QUIET: (&str, &str) = ("22:00", "08:00");
 const FAILED: &str = "Could not save it";
 
 #[derive(Default)]
 pub struct Editing {
-    at: Option<BotRef>,
+    pub(super) at: Option<BotRef>,
     name: TextEdit,
     instructions: TextEdit,
     anti_jobs: TextEdit,

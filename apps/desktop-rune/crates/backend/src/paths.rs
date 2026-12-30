@@ -49,6 +49,11 @@ impl Home {
         Ok(self)
     }
 
+    /// Whether both are one folder on disk, links included.
+    pub fn is_same(&self, other: &Self) -> bool {
+        resolve(&self.base) == resolve(&other.base)
+    }
+
     pub fn logs(&self) -> PathBuf {
         self.state.join("logs")
     }

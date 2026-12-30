@@ -263,3 +263,159 @@ fn only_the_user_can_read_the_files_and_ids_cannot_leave_the_folder() {
     let path = disk.thread_path(&odd);
     assert_eq!(path, folder.0.join("%2e%2e/threads/%2e%2e%2f%41%2fb.json"));
 }
+
+#[test]
+#[ignore = "performance measurement"]
+fn bench_saved_sidebar() {
+    let folder = Folder::new();
+    let disk = folder.disk();
+    let path = disk.list_path("local");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut writer = std::io::BufWriter::new(fs::File::create(&path).unwrap());
+    use std::io::Write;
+    writer.write_all(br#"{"version":1,"environment":"local","name":"Local","event":{"kind":"snapshot","snapshot":{"snapshotSequence":1,"projects":[],"threads":["#).unwrap();
+    for i in 0..10_000 {
+        if i > 0 {
+            writer.write_all(b",").unwrap();
+        }
+        let thread = Thread {
+            id: format!("thread-{i}").into(),
+            title: format!("Reading the notes {i}"),
+            project_id: "demo".into(),
+            ..Thread::default()
+        };
+        let mut row = serde_json::to_value(thread).unwrap();
+        row.as_object_mut().unwrap().retain(|_, value| !value.is_null());
+        serde_json::to_writer(&mut writer, &row).unwrap();
+    }
+    writer.write_all(b"]}}}").unwrap();
+    drop(writer);
+    let start = std::time::Instant::now();
+    let mut shell = Shell::default();
+    shell.apply([disk.lists().next().unwrap().event]);
+    eprintln!("{} bytes/thread, restored in {:?}", size_of::<Thread>(), start.elapsed());
+    assert_eq!(shell.threads().len(), 10_000);
+}
+
+#[test]
+fn pending_changes_survive_restart_and_undo_without_a_server() {
+    let folder = Folder::new();
+    let (_, _, shown) = filled(&folder);
+    let (mut app, mut tx) = restarted(&folder, &shown.long);
+    let issue = ThreadRef { environment: shown.long.environment.clone(), thread: "issue".into() };
+    let plan = ThreadRef { environment: shown.long.environment.clone(), thread: "plan".into() };
+    let until = Timestamp(Timestamp::now().0 + 600_000);
+    settle(&mut app, &mut tx, &issue, |_, _, result| result.unwrap());
+    snooze(&mut app, &mut tx, &plan, until, |_, _, result| result.unwrap());
+    let (mut app, mut tx) = restarted(&folder, &shown.long);
+    let store = app.get::<Store>();
+    let row = store.thread(&issue).unwrap();
+    assert!(row.pending_triage && row.is_settled());
+    let row = store.thread(&plan).unwrap();
+    assert!(row.pending_triage);
+    assert_eq!(row.snoozed_until, Some(until));
+    unsettle(&mut app, &mut tx, &issue, |_, _, result| result.unwrap());
+    unsnooze(&mut app, &mut tx, &plan, |_, _, result| result.unwrap());
+    let (app, _) = restarted(&folder, &shown.long);
+    for target in [&issue, &plan] {
+        let row = app.get::<Store>().thread(target).unwrap();
+        assert!(!row.pending_triage);
+        assert!(!row.is_settled());
+        assert!(row.snoozed_until.is_none());
+    }
+}
+
+#[test]
+fn a_new_run_on_the_host_supersedes_a_saved_settle() {
+    let folder = Folder::new();
+    let (_, _, shown) = filled(&folder);
+    let (mut app, mut tx) = restarted(&folder, &shown.long);
+    let target = ThreadRef { environment: shown.long.environment.clone(), thread: "issue".into() };
+    settle(&mut app, &mut tx, &target, |_, _, result| result.unwrap());
+    let shell = app.get_mut::<Store>().environments.get_mut(&target.environment).unwrap();
+    let thread = json!({"id":"issue","projectId":"field-notes","latestRunId":"new-run"});
+    let list = json!({"kind":"snapshot","snapshot":{"snapshotSequence":12,"projects":[],"threads":[thread]}});
+    shell.apply(ShellEvent::read(list));
+    shell.apply([ShellEvent::Synchronized]);
+    crate::commands::triage::replay(&mut app, &mut tx, &target.environment);
+    let row = app.get::<Store>().thread(&target).unwrap();
+    assert!(!row.pending_triage && !row.is_settled());
+    assert_eq!(row.latest_run_id.as_deref(), Some("new-run"));
+    let (app, _) = restarted(&folder, &shown.long);
+    assert!(!app.get::<Store>().thread(&target).unwrap().pending_triage);
+}
+
+#[test]
+fn failed_write_keeps_the_previous_snooze() {
+    let folder = Folder::new();
+    let (_, _, shown) = filled(&folder);
+    let (mut app, mut tx) = restarted(&folder, &shown.long);
+    let target = ThreadRef { environment: shown.long.environment.clone(), thread: "plan".into() };
+    let until = Timestamp(Timestamp::now().0 + 600_000);
+    snooze(&mut app, &mut tx, &target, until, |_, _, result| result.unwrap());
+    // Make the next atomic replacement fail, including under a privileged test runner.
+    fs::create_dir(folder.0.join("pending.tmp")).unwrap();
+    settle(&mut app, &mut tx, &target, |_, _, result| assert!(result.is_err()));
+    let (next, _) = restarted(&folder, &shown.long);
+    for state in [&app, &next] {
+        let row = state.get::<Store>().thread(&target).unwrap();
+        assert!(row.pending_triage && !row.is_settled());
+        assert_eq!(row.snoozed_until, Some(until));
+    }
+}
+
+#[test]
+fn replay_waits_for_sync_and_rechecks_the_thread_before_sending() {
+    let folder = Folder::new();
+    let (mut app, mut tx, shown) = filled(&folder);
+    let target = ThreadRef { environment: shown.long.environment, thread: "issue".into() };
+    settle(&mut app, &mut tx, &target, |_, _, result| result.unwrap());
+    let pending = || {
+        serde_json::from_slice::<Value>(&fs::read(folder.0.join("pending.json")).unwrap()).unwrap()
+    };
+    let command = Id::from(pending()[0]["command"].as_str().unwrap());
+    let check = |app: &App| crate::commands::triage::check_replay(app, &command);
+    assert_eq!(check(&app), Err(RpcError::Interrupted));
+    let shell = app.get_mut::<Store>().environments.get_mut(&target.environment).unwrap();
+    shell.apply([ShellEvent::Synchronized]);
+    assert_eq!(check(&app), Ok(()));
+
+    // No socket is attached. An interrupted retry must keep the same command ID.
+    crate::commands::triage::replay(&mut app, &mut tx, &target.environment);
+    assert_eq!(pending()[0]["attempted"], true);
+    assert_eq!(pending()[0]["command"], &*command);
+    assert!(app.get::<Store>().thread(&target).unwrap().pending_triage);
+
+    // A newer pin just ahead of the replay has succeeded, but its row is still in transit.
+    let shell = app.get_mut::<Store>().environments.get_mut(&target.environment).unwrap();
+    let pin = next_revision();
+    shell.show(pin, target.thread.clone(), |row, now, _| row.pinned_at = Some(now));
+    shell.settled(pin, Some(shell.sequence() + 1));
+    assert!(matches!(check(&app), Err(RpcError::Failed(_))));
+    crate::live::disconnected(&mut app, &target.environment);
+    assert_eq!(check(&app), Err(RpcError::Interrupted));
+
+    let shell = app.get_mut::<Store>().environments.get_mut(&target.environment).unwrap();
+    let snapshot = shell.to_saved().into_event();
+    shell.apply([snapshot, ShellEvent::Cursor(shell.sequence() + 1)]);
+    assert_eq!(check(&app), Err(RpcError::Interrupted));
+    fixtures::patch(&mut app, &mut tx, "issue", json!({"projectId": "replacement"}));
+    let shell = app.get_mut::<Store>().environments.get_mut(&target.environment).unwrap();
+    shell.apply([ShellEvent::Synchronized]);
+    assert!(matches!(check(&app), Err(RpcError::Failed(_))));
+    crate::commands::triage::replay(&mut app, &mut tx, &target.environment);
+    assert!(!app.get::<Store>().thread(&target).unwrap().pending_triage);
+}
+
+#[test]
+fn unreadable_outbox_is_not_overwritten_by_the_next_change() {
+    let folder = Folder::new();
+    let (_, _, shown) = filled(&folder);
+    let file = folder.0.join("pending.json");
+    fs::write(&file, b"[{").unwrap();
+    let (mut app, mut tx) = restarted(&folder, &shown.long);
+    let target = ThreadRef { environment: shown.long.environment, thread: "issue".into() };
+    settle(&mut app, &mut tx, &target, |_, _, result| assert!(result.is_err()));
+    assert_eq!(fs::read(file).unwrap(), b"[{");
+    assert!(!app.get::<Store>().thread(&target).unwrap().pending_triage);
+}

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use rune::{El, SharedWindowSpec, Tx, WindowHandle, col, el, row};
 use t3_core::intent::Navigate;
 use t3_core::{App, Route, ThreadRef, View, WindowKey};
+use t3_desktop::thread_title;
 use t3_prefs::{client, keys, t};
 use t3_store::{ShellChanged, Store, Timestamp, quiet, visit};
 use t3_ui::{Button, ButtonKind, ButtonSize, Empty, Icon, MenuItem, Toast, toast};
@@ -44,6 +45,15 @@ pub fn register(app: &mut App, view: View) {
     keys::only_when(app, COMMAND, |app, tx| {
         let Route::Thread(thread) = &app.route else { return false };
         !tx.key_repeat() && can_pop_out(app, thread)
+    });
+    app.on_per_window::<client::ClientSettingsChanged>(|app, tx, change| {
+        if change.before.screen_reader_window_title
+            != client::settings(app).screen_reader_window_title
+            && let (Some(key), Route::Thread(thread)) = (app.window(), &app.route)
+            && tx.window_key() == Some(key.as_ref())
+        {
+            tx.set_title(thread_title(app, thread));
+        }
     });
     app.on_per_window::<ShellChanged>(|app, tx, ShellChanged(environment)| {
         follow(app, tx, environment);
@@ -96,7 +106,7 @@ pub fn open(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
     let popouts = app.get_mut::<Popouts>();
     popouts.opened += 1;
     let (view, key) = (popouts.view, format!("thread-{}", popouts.opened));
-    let title = title(app, thread);
+    let title = thread_title(app, thread);
     let spec = SharedWindowSpec::new(key.clone(), title, SIZE, view)
         .min_size(MIN_SIZE)
         .font_smoothing(t3_ui::font::smoothing(client::settings(app).font_smoothing))
@@ -139,11 +149,6 @@ fn closed(app: &mut App, tx: &mut Tx, key: &str) {
     app.remove_window(tx, key);
 }
 
-fn title(app: &App, thread: &ThreadRef) -> String {
-    let title = app.get::<Store>().thread(thread).map(|it| it.title.trim());
-    title.filter(|title| !title.is_empty()).unwrap_or("T3 Code Rune").to_owned()
-}
-
 /// Keeps a pop-out's name and its thread's visits up to date, and closes it when its thread is
 /// deleted or archived.
 fn follow(app: &mut App, tx: &mut Tx, environment: &str) {
@@ -165,7 +170,7 @@ fn follow(app: &mut App, tx: &mut Tx, environment: &str) {
     }
     // News can also arrive in a turn of the main window, which has a name of its own.
     if tx.window_key() == Some(&*key) {
-        tx.set_title(title(app, &thread));
+        tx.set_title(thread_title(app, &thread));
     }
 }
 

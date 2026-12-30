@@ -30,6 +30,13 @@ pub(crate) fn register(app: &mut App) {
         focused(app, tx).is_some_and(|thread| send::launches(app, &thread))
     });
 
+    for command in ["composer.increaseEffort", "composer.decreaseEffort"] {
+        keys::only_when(app, command, |app, tx| {
+            focused(app, tx).is_some_and(|thread| {
+                !t3_queue::is_editing(app, &thread) && !crate::asks(app, &thread)
+            })
+        });
+    }
     app.command("composer.focus", |app, tx| {
         if let Some(thread) = focused(app, tx) {
             crate::focus(app, tx, &thread);
@@ -66,6 +73,7 @@ pub(crate) fn register(app: &mut App) {
 
     let composer = t3_queue::Composer {
         current,
+        workspace_missing: crate::workspace::blocked,
         draft,
         clear,
         restore,

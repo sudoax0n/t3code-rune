@@ -5,16 +5,18 @@ edition = "2024"
 publish = false
 
 [dependencies]
-# Decoding is only for the waveform; playback goes through the system's player.
-rune = { workspace = true, features = ["audio-decode"] }
+# Audio decoding is only for the waveform. Playback goes through the system's player.
+rune = { workspace = true, features = ["audio-decode", "avif", "heif"] }
 rune-kit = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 t3-branch = { path = "../branch" }
 t3-core = { path = "../core" }
+t3-composer = { path = "../composer" }
 t3-cloud = { path = "../cloud" }
 t3-store = { path = "../store" }
 t3-ui = { path = "../ui" }
+t3-web-view = { path = "../web-view" }
 t3-prefs = { path = "../prefs" }
 t3-settings-appearance = { path = "../settings-appearance" }
 t3-markdown = { path = "../markdown" }
@@ -22,6 +24,7 @@ t3-documents = { path = "../documents" }
 t3-files = { path = "../files" }
 t3-thread-find = { path = "../thread-find" }
 flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["tiff"] }
 rusqlite = { version = "0.44", features = ["bundled", "serialize"] }
 sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
@@ -33,3 +36,8 @@ zip = { version = "9", default-features = false, features = [
 
 [dev-dependencies]
 t3-rpc = { path = "../rpc" }
+t3-composer-menus = { path = "../composer-menus" }
+t3-model-picker = { path = "../model-picker" }
+t3-queue = { path = "../queue" }
+t3-attachments = { path = "../attachments" }
+t3-requests = { path = "../requests" }

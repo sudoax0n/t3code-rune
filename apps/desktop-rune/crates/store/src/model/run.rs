@@ -170,11 +170,13 @@ records! {
         /// `not_loaded`, `idle`, `active`, `archived`, `closed` or `error`.
         pub status: Id,
         pub context_usage: Option<ContextUsage>,
+        pub updated_at: Option<Timestamp>,
         pub goal: Option<Goal>,
     }
 
     pub struct ContextUsage {
         pub used_tokens: u64,
+        pub prompt_cache_ttl_ms: Option<i64>,
         pub max_tokens: Option<u64>,
         pub total_processed_tokens: Option<u64>,
         pub input_tokens: Option<u64>,

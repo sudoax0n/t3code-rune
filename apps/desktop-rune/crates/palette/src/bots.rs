@@ -4,7 +4,6 @@ use rune::Tx;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use t3_core::{App, EnvironmentId, Route, StreamEvent, Subscription, ThreadRef, intent::Navigate};
-use t3_prefs::server;
 use t3_store::Id;
 
 use crate::new_thread::{default_model, failed};
@@ -27,7 +26,7 @@ pub fn follow(app: &mut App) {
     let wanted: Vec<EnvironmentId> = app
         .environments
         .keys()
-        .filter(|id| !palette(app).bots.contains_key(*id) && server::settings(app, id).bots_enabled)
+        .filter(|id| !palette(app).bots.contains_key(*id) && t3_bots::enabled(app, id))
         .cloned()
         .collect();
     for environment in wanted {

@@ -3,6 +3,7 @@
 use rune::{El, Tx, col, row, text};
 use t3_core::{App, EnvironmentId};
 use t3_prefs::{Arg, server, t};
+use t3_settings_connections::bots;
 use t3_ui::{Button, ButtonKind, ButtonSize, font};
 
 use crate::copy;
@@ -10,7 +11,7 @@ use crate::copy;
 /// Connected machines with bots on, this one first.
 pub fn ready(app: &App) -> Vec<EnvironmentId> {
     let primary = server::primary_environment(app);
-    let on = app.environments.keys().filter(|it| server::settings(app, it).bots_enabled);
+    let on = app.environments.keys().filter(|it| bots::enabled(app, it));
     let mut ready: Vec<_> = on.cloned().collect();
     ready.sort_by_key(|it| (Some(it) != primary.as_ref(), copy::machine_name(app, it)));
     ready
@@ -18,8 +19,7 @@ pub fn ready(app: &App) -> Vec<EnvironmentId> {
 
 /// Whether a machine could have bots but has them off.
 pub fn is_off(app: &App, environment: &str) -> bool {
-    server::has_setting(app, environment, "botsEnabled")
-        && !server::settings(app, environment).bots_enabled
+    bots::can_configure(app, environment) && !server::settings(app, environment).bots_enabled
 }
 
 /// Machines with bots off, each with the way to turn them on.

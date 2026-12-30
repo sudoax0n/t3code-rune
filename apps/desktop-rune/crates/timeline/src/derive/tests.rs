@@ -487,3 +487,30 @@ fn bot_notes_stand_where_they_were_posted_and_before_what_goes_on_now() {
     let keys: Vec<_> = placed.iter().map(|row| &*row.key).collect();
     assert_eq!(keys, ["first", "bot-note:tag", "second", "bot-note:late", "working"]);
 }
+
+#[test]
+#[ignore = "performance measurement"]
+fn bench_agent_replies() {
+    let mut it = Script::default();
+    for i in 0..2000 {
+        it.run(&format!("r{i}"), Status::Completed)
+            .ask(&format!("q{i}"))
+            .item(
+                &format!("agent{i}"),
+                "subagent",
+                "completed",
+                json!({"subagentId":format!("x{i}"),"childThreadId":format!("child{i}")}),
+            )
+            .say(&format!("a{i}"), "I will report back.");
+    }
+    for i in 0..2000 {
+        it.run(&format!("wake{i}"), Status::Completed)
+            .item(&format!("news{i}"), "notification", "completed",
+                json!({"source":{"kind":"subagent","childThreadId":format!("child{i}")},"outcome":"completed"}))
+            .say(&format!("reply{i}"), "It is done.");
+    }
+    let start = std::time::Instant::now();
+    let rows = it.rows();
+    eprintln!("{} rows in {:?}", rows.len(), start.elapsed());
+    assert_eq!(rows.iter().filter(|row| matches!(row.kind, RowKind::User { .. })).count(), 2000);
+}

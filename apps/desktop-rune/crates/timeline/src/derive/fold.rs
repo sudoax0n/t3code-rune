@@ -48,22 +48,15 @@ pub fn turns<'a>(entries: &[Entry<'a>]) -> Vec<Turn<'a>> {
     let mut boundary: Option<(usize, Timestamp)> = None;
     // The turn that entries without a run belong to.
     let mut current: Option<usize> = None;
-    let agent_turn = |turns: &[Turn], entry: &Entry| {
-        let ("subagent" | "delegated_task", Some(child)) = entry.notification()? else {
-            return None;
-        };
-        turns.iter().rposition(|turn| {
-            turn.entries.iter().any(|at| {
-                matches!(&entries[*at].item.body, ItemBody::Subagent(agent)
-                    if agent.child_thread_id.as_deref() == Some(child))
-            })
-        })
-    };
+    let mut by_child: HashMap<&str, usize> = HashMap::new();
     for (at, entry) in entries.iter().enumerate() {
         if entry.starts_response() {
             let run = entry.run();
             let own = run.is_none_or(|run| !by_run.contains_key(&**run));
-            if own && let Some(turn) = agent_turn(&turns, entry) {
+            if own
+                && let Some(("subagent" | "delegated_task", Some(child))) = entry.notification()
+                && let Some(&turn) = by_child.get(child)
+            {
                 if let Some(run) = run {
                     by_run.insert(run, turn);
                     turns[turn].runs.push(run);
@@ -85,7 +78,9 @@ pub fn turns<'a>(entries: &[Entry<'a>]) -> Vec<Turn<'a>> {
             let turn = entry.run().and_then(|run| by_run.get(&**run)).copied().or(current);
             if let Some(turn) = turn.map(|turn| &mut turns[turn]) {
                 let start = turn.entries.len();
-                turn.steers.retain(|(before, _)| *before != start);
+                if turn.steers.last().is_some_and(|(before, _)| *before == start) {
+                    turn.steers.pop();
+                }
                 turn.steers.push((start, at));
             }
             continue;
@@ -122,6 +117,13 @@ pub fn turns<'a>(entries: &[Entry<'a>]) -> Vec<Turn<'a>> {
             }
             turn
         });
+        if let ItemBody::Subagent(agent) = &entry.item.body
+            && let Some(child) = agent.child_thread_id.as_deref()
+        {
+            // Late entries can belong to earlier turns. Prefer the newest matching turn.
+            let newest = by_child.entry(child).or_insert(turn);
+            *newest = (*newest).max(turn);
+        }
         current = Some(turn);
         turns[turn].entries.push(at);
     }
@@ -145,10 +147,17 @@ impl Turn<'_> {
 
     /// Replies that stay in view besides the last.
     pub fn retained(&self, entries: &[Entry]) -> HashSet<usize> {
-        let mut steps = Vec::with_capacity(self.entries.len() + self.steers.len());
+        let mut steps =
+            Vec::with_capacity(self.entries.len() + self.steers.len() + self.wakes.len());
+        let mut steers = self.steers.iter().peekable();
+        let mut wakes = self.wakes.iter().peekable();
         for position in 0..=self.entries.len() {
-            steps.extend(self.steers.iter().filter(|(at, _)| *at == position).map(|_| Step::Steer));
-            steps.extend(self.wakes.iter().filter(|at| **at == position).map(|_| Step::Wake));
+            if steers.next_if(|(at, _)| *at == position).is_some() {
+                steps.push(Step::Steer);
+            }
+            while wakes.next_if(|at| **at == position).is_some() {
+                steps.push(Step::Wake);
+            }
             if let Some(at) = self.entries.get(position) {
                 steps.push(Step::Entry(*at, &entries[*at]));
             }

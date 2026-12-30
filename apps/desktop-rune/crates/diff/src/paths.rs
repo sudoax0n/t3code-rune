@@ -113,7 +113,21 @@ pub fn is_image(path: &str) -> bool {
     let extension = path.rsplit_once('.').map_or("", |(_, end)| end).to_ascii_lowercase();
     matches!(
         extension.as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico" | "heic" | "heif"
+        "apng"
+            | "avif"
+            | "bmp"
+            | "gif"
+            | "heic"
+            | "heif"
+            | "ico"
+            | "jfif"
+            | "jpeg"
+            | "jpg"
+            | "png"
+            | "svg"
+            | "tif"
+            | "tiff"
+            | "webp"
     )
 }
 

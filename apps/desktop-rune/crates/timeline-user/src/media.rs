@@ -1,16 +1,21 @@
 //! Pictures and other files from a server or this machine, fetched and decoded off the UI thread
-//! and kept while they are in use.
+//! and kept while they are in use. What a server sent stays on disk, so a thread that opens again
+//! does not download its pictures again.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use rune::image::{Image, ImageError};
+use rune::image::{
+    CacheKey, CachedMeta, ConditionalRequest, FetchResponse, Image, ImageError, PersistentCache,
+    PersistentCacheConfig, cache_key_scoped,
+};
 use rune::{ImageCache, ImageId, ImageLimits, MediaSource, Player, Tx, Waker};
 use serde_json::{Value, json};
+use t3_core::intent::PictureSent;
 use t3_core::{App, EnvironmentId, RpcError, ThreadRef};
 use t3_store::Attachment;
 
@@ -68,6 +73,28 @@ impl Source {
     pub fn file(path: impl Into<PathBuf>) -> Self {
         Self::File(path.into().into())
     }
+
+    /// Its name on disk, for what never changes on the server.
+    fn fixed_key(&self) -> Option<CacheKey> {
+        let Self::Asset(environment, resource) = self else { return None };
+        let asked: Value = serde_json::from_str(resource).ok()?;
+        match asked["_tag"].as_str()? {
+            "attachment" => Some(attachment_key(environment, asked["attachmentId"].as_str()?)),
+            "tool-output-image" | "bot-pet-sheet" => Some(cache_key_scoped(environment, resource)),
+            _ => None,
+        }
+    }
+
+    /// Its name on disk, for a file that can change. The server names each `revision` of it.
+    fn revision_key(&self, revision: &str) -> Option<CacheKey> {
+        let Self::Asset(environment, resource) = self else { return None };
+        Some(cache_key_scoped(environment, &format!("{resource} {revision}")))
+    }
+}
+
+/// The server may tell a sent file's name or type differently, so only its id counts.
+fn attachment_key(environment: &EnvironmentId, id: &str) -> CacheKey {
+    cache_key_scoped(environment, &format!("attachment {id}"))
 }
 
 #[derive(Clone)]
@@ -98,8 +125,13 @@ pub(crate) struct Loads {
 #[derive(Default)]
 struct Loaded {
     cache: Option<ImageCache>,
-    /// The cache's names for sources. Counted rather than hashed, so two never meet.
+    /// The cache's names for sources that are not kept on disk. Counted rather than hashed, so two
+    /// never meet.
     names: HashMap<Source, u64>,
+    /// Pictures from the composer, until they are on disk.
+    sent: HashMap<CacheKey, Arc<[u8]>>,
+    /// Sources that were looked for on disk and have to come from their server.
+    unsaved: HashSet<Source>,
     addresses: HashMap<Source, Address>,
     images: HashMap<(Source, u32), Held>,
     posters: HashMap<Source, (Player, Instant)>,
@@ -108,12 +140,45 @@ struct Loaded {
 struct Held {
     image: Image,
     used: Instant,
+    /// Only the disk was asked for it.
+    disk_only: bool,
+}
+
+impl Held {
+    fn new(image: Image) -> Self {
+        Self { image, used: Instant::now(), disk_only: false }
+    }
+}
+
+impl Loaded {
+    fn cache(&mut self, waker: Waker) -> &ImageCache {
+        self.cache.get_or_insert_with(|| {
+            let cache = ImageCache::new(waker);
+            let config = PersistentCacheConfig::new().with_max_bytes(SAVED_BYTES);
+            // Without a disk to write to, pictures are downloaded each time.
+            let saved = private_folder().ok();
+            match saved.and_then(|folder| PersistentCache::open_dir(folder, config).ok()) {
+                Some(saved) => cache.with_persistent_cache(saved),
+                None => cache,
+            }
+        })
+    }
+}
+
+/// Where pictures are kept, closed to other users of this machine like the saved threads.
+fn private_folder() -> std::io::Result<PathBuf> {
+    let folder = t3_prefs::state_dir().join("chat-pictures");
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(&folder)?;
+    Ok(folder)
 }
 
 #[derive(Clone)]
 enum Address {
     Asking,
-    At { url: String, until: i64, size: Option<[f32; 2]> },
+    At { url: String, until: i64, size: Option<[f32; 2]>, revision: Option<String> },
     Failed(String),
 }
 
@@ -125,6 +190,7 @@ pub(crate) enum Place {
 }
 
 const KEPT_BYTES: usize = 48 * 1024 * 1024;
+const SAVED_BYTES: u64 = 256 * 1024 * 1024;
 /// Pictures drawn this recently stay whatever they weigh, or a full screen of them would reload
 /// on every frame.
 const IN_USE: Duration = Duration::from_secs(10);
@@ -165,43 +231,116 @@ pub(crate) fn reconnected(app: &App, environment: &str) {
 pub fn image(app: &App, source: &Source, side: Option<f32>) -> Picture {
     let media = app.get::<Loads>();
     let slot = (source.clone(), side.map_or(0, |side| side.ceil() as u32));
-    let held = media.loaded.borrow_mut().images.get_mut(&slot).map(|held| {
-        held.used = Instant::now();
-        held.image.clone()
-    });
-    if let Some(image) = held {
-        return match image.error() {
-            Some(error) => Picture::Failed(error.0.clone()),
-            None if image.is_ready() => Picture::Ready(image),
-            None => Picture::Loading(size_of(app, source)),
-        };
+    if let Some(known) = held(app, &slot) {
+        return known;
     }
-    let place = match place(app, source) {
-        Ok(Some(place)) => place,
-        Ok(None) => return Picture::Loading(None),
-        Err(reason) => return Picture::Failed(reason),
-    };
     let Some(waker) = waker(app) else { return Picture::Loading(None) };
-    let mut loaded = media.loaded.borrow_mut();
-    let count = loaded.names.len() as u64;
-    let name = *loaded.names.entry(source.clone()).or_insert(count);
-    let mut id: ImageId = [0; 32];
-    id[..8].copy_from_slice(&name.to_le_bytes());
-    let cache = loaded.cache.get_or_insert_with(|| ImageCache::new(waker));
-    let load = move |most: usize| read(&place, most).map(Arc::from).map_err(ImageError);
-    let image = match side {
-        Some(side) => cache.fetch_keyed_scaled(id, side.ceil(), SHARPNESS, load),
-        None => cache.fetch_keyed_with_limits(
-            id,
-            ImageLimits::new().with_stream_animations_over(4 << 20),
-            load,
-        ),
+    let fixed = source.fixed_key();
+    let on_disk = fixed.filter(|_| !media.loaded.borrow().unsaved.contains(source));
+    let (key, place) = match on_disk {
+        Some(key) => (Some(key), None),
+        None => match place(app, source) {
+            Ok(Some(place)) => (fixed.or_else(|| revision_key(app, source)), Some(place)),
+            Ok(None) => return Picture::Loading(None),
+            Err(reason) => return Picture::Failed(reason),
+        },
     };
-    let ready = image.is_ready();
-    loaded.images.insert(slot, Held { image: image.clone(), used: Instant::now() });
+    let mut loaded = media.loaded.borrow_mut();
+    let disk_only = place.is_none();
+    let sent = key.and_then(|key| loaded.sent.get(&key).cloned());
+    let load = move |most: usize| match (sent, place) {
+        (Some(bytes), _) => Ok(bytes),
+        (None, Some(place)) => read(&place, most).map(Arc::from).map_err(ImageError),
+        (None, None) => Err(ImageError("not on disk".into())),
+    };
+    let limits = ImageLimits::new().with_stream_animations_over(4 << 20);
+    let image = if let Some(key) = key {
+        // The key names these exact bytes, so what is on disk never goes stale.
+        let load = move |asked: ConditionalRequest| {
+            let bytes = load(asked.max_bytes)?;
+            Ok(FetchResponse::Fresh {
+                bytes,
+                etag: None,
+                last_modified: None,
+                cache_control: None,
+                content_type: None,
+            })
+        };
+        let cache = loaded.cache(waker);
+        match side {
+            Some(side) => cache.fetch_persistent_scaled(key, side.ceil(), SHARPNESS, load),
+            None => cache.fetch_persistent_with_limits(key, limits, load),
+        }
+    } else {
+        let count = loaded.names.len() as u64;
+        let name = *loaded.names.entry(source.clone()).or_insert(count);
+        let mut id: ImageId = [0; 32];
+        id[..8].copy_from_slice(&name.to_le_bytes());
+        let cache = loaded.cache(waker);
+        match side {
+            Some(side) => cache.fetch_keyed_scaled(id, side.ceil(), SHARPNESS, load),
+            None => cache.fetch_keyed_with_limits(id, limits, load),
+        }
+    };
+    loaded.images.insert(slot.clone(), Held { disk_only, ..Held::new(image) });
     trim(&mut loaded.images);
     drop(loaded);
-    if ready { Picture::Ready(image) } else { Picture::Loading(size_of(app, source)) }
+    held(app, &slot).unwrap_or(Picture::Loading(None))
+}
+
+/// A picture that was asked for before. None too when the disk did not have it.
+fn held(app: &App, slot: &(Source, u32)) -> Option<Picture> {
+    let mut loaded = app.get::<Loads>().loaded.borrow_mut();
+    let held = loaded.images.get_mut(slot)?;
+    held.used = Instant::now();
+    let error = held.image.error().map(|error| error.0.clone());
+    if error.is_some() && held.disk_only {
+        loaded.images.remove(slot);
+        loaded.unsaved.insert(slot.0.clone());
+        return None;
+    }
+    if let Some(error) = error {
+        return Some(Picture::Failed(error));
+    }
+    if held.image.is_ready() {
+        let image = held.image.clone();
+        loaded.unsaved.remove(&slot.0);
+        return Some(Picture::Ready(image));
+    }
+    drop(loaded);
+    Some(Picture::Loading(size_of(app, &slot.0)))
+}
+
+/// Width and height as it was made, once any version of it or the server has told. Loads nothing.
+pub fn natural_size(app: &App, source: &Source) -> Option<[f32; 2]> {
+    let loaded = any_loaded(app, source).and_then(|image| image.intrinsic_size());
+    loaded.or_else(|| size_of(app, source))
+}
+
+/// Keeps a picture the person sent, so showing it in the message does not download it.
+pub(crate) fn sent(app: &App, picture: &PictureSent) {
+    let Some(waker) = waker(app) else { return };
+    let key = attachment_key(&picture.environment, &picture.id);
+    let bytes = Arc::clone(&picture.bytes);
+    let mut loaded = app.get::<Loads>().loaded.borrow_mut();
+    let Some(saved) = loaded.cache(waker).persistent_cache().cloned() else { return };
+    loaded.sent.insert(key, Arc::clone(&bytes));
+    drop(loaded);
+    let save = move || {
+        let about = CachedMeta::from_headers(None, None, None, None, None)?;
+        saved.put(key, &bytes, about).ok()
+    };
+    away(app, save, move |app, _, _| {
+        app.get::<Loads>().loaded.borrow_mut().sent.remove(&key);
+    });
+}
+
+/// Deletes the pictures on disk, which are not told apart by the machine they came from.
+pub(crate) fn forget(app: &App) {
+    let Some(waker) = waker(app) else { return };
+    let saved = app.get::<Loads>().loaded.borrow_mut().cache(waker).persistent_cache().cloned();
+    let Some(saved) = saved else { return };
+    away(app, move || saved.clear().ok(), |_, _, _| {});
 }
 
 /// The sharpest version already here, for the moment before the whole picture is.
@@ -216,8 +355,7 @@ pub(crate) fn any_loaded(app: &App, source: &Source) -> Option<Image> {
 /// Keeps a picture another feature has already loaded, so showing it whole does not load it again.
 pub(crate) fn keep(app: &App, source: &Source, image: Image) {
     let slot = (source.clone(), 0);
-    let held = Held { image, used: Instant::now() };
-    app.get::<Loads>().loaded.borrow_mut().images.entry(slot).or_insert(held);
+    app.get::<Loads>().loaded.borrow_mut().images.entry(slot).or_insert(Held::new(image));
 }
 
 /// Only the viewer requests originals. Keep the smaller timeline thumbnails for the return flight.
@@ -302,6 +440,13 @@ fn size_of(app: &App, source: &Source) -> Option<[f32; 2]> {
     }
 }
 
+fn revision_key(app: &App, source: &Source) -> Option<CacheKey> {
+    match app.get::<Loads>().loaded.borrow().addresses.get(source)? {
+        Address::At { revision, .. } => source.revision_key(revision.as_deref()?),
+        _ => None,
+    }
+}
+
 /// Where to fetch `source` right now. `Ok(None)` while the server is being asked.
 fn place(app: &App, source: &Source) -> Result<Option<Place>, String> {
     let (environment, resource) = match source {
@@ -347,6 +492,7 @@ fn ask(
             url: format!("{}{path}", base.trim_end_matches('/')),
             until: answer["expiresAt"].as_f64().unwrap_or_default() as i64,
             size: side("width").zip(side("height")).map(|(width, height)| [width, height]),
+            revision: answer["fileRevision"].as_str().map(str::to_owned),
         })
     };
     app.call(
@@ -402,8 +548,7 @@ pub(crate) fn whole(
             Ok(bytes) => bytes,
             Err(why) => return then(app, tx, Err(why)),
         };
-        let cache = &mut app.get::<Loads>().loaded.borrow_mut().cache;
-        let image = cache.get_or_insert_with(|| ImageCache::new(waker)).load(bytes);
+        let image = app.get::<Loads>().loaded.borrow_mut().cache(waker).load(bytes);
         let decode = move || match image.wait() {
             Ok(_) => Ok(image),
             Err(error) => Err(error.0.clone()),
@@ -438,6 +583,16 @@ pub(crate) fn is_written_out(url: &str) -> bool {
     url.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("data:"))
 }
 
+/// Shared, so the pictures of a thread do not each open a connection of their own.
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .build()
+        .into()
+});
+
 fn read(place: &Place, most: usize) -> Fetched {
     let (url, token) = match place {
         Place::File(path) => return std::fs::read(path).map_err(|error| error.to_string()),
@@ -447,13 +602,7 @@ fn read(place: &Place, most: usize) -> Fetched {
         }
         Place::Web { url, token } => (url, token),
     };
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_response(Some(Duration::from_secs(30)))
-        .build()
-        .into();
-    let mut request = agent.get(url);
+    let mut request = AGENT.get(url);
     if let Some(token) = token {
         request = request.header("Authorization", format!("Bearer {token}"));
     }
@@ -485,7 +634,7 @@ mod tests {
         let cache = ImageCache::new(Arc::new(|| {}));
         let thumbnail = cache.rgba(1, 1, vec![255; 4]);
         let original = cache.rgba(2, 2, vec![255; 16]);
-        let held = Held { image: thumbnail.clone(), used: Instant::now() };
+        let held = Held::new(thumbnail.clone());
         app.get::<Loads>().loaded.borrow_mut().images.insert((src.clone(), 1), held);
         keep(&app, &src, original.clone());
         assert_eq!(any_loaded(&app, &src).unwrap().id(), original.id());

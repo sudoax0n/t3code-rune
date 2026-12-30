@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use rune::{Cx, El, Key, TextEdit, Tx, col, el, row};
 use t3_core::intent::AddContext;
-use t3_core::{App, motion};
+use t3_core::{App, ThreadRef, motion};
 use t3_prefs::{t, t_in};
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, after, text_area};
 
@@ -17,7 +17,11 @@ const REST: Duration = Duration::from_millis(180);
 const TOOLBAR: [f32; 2] = [186.0, 38.0];
 const FORM: [f32; 2] = [340.0, 128.0];
 
+#[derive(Default)]
 pub struct Commenting {
+    pub owner: Option<ThreadRef>,
+    /// If the lines disappear while typing, keep the original quote with the draft.
+    pub detached: Option<String>,
     /// First and last line, counted from 1.
     pub lines: (u32, u32),
     /// The comment being written. None while only the buttons show.
@@ -49,7 +53,7 @@ fn quiet(app: &mut App, key: &FileKey) {
         let (anchor, focus) = text.edit.range();
         let selection = anchor.min(focus)..anchor.max(focus);
         let lines = text::selected_lines(&text.edit.text, selection);
-        text.commenting = lines.map(|lines| Commenting { lines, draft: None });
+        text.commenting = lines.map(|lines| Commenting { lines, ..Default::default() });
         tx.animated();
     });
 }
@@ -71,20 +75,35 @@ pub fn scrolled(app: &mut App, key: &FileKey) {
 /// Selects whole lines, counted from 0, as the pointer moves along their numbers.
 pub fn select_lines(app: &mut App, key: &FileKey, anchor: usize, line: usize) {
     let Some(text) = app.get_mut::<Files>().text_mut(key) else { return };
+    if text.commenting.as_ref().is_some_and(|it| it.draft.is_some()) {
+        return;
+    }
     let lines = (anchor.min(line) as u32 + 1, anchor.max(line) as u32 + 1);
     let bytes = text::line_bytes(&text.edit.text, lines.0, lines.1);
     text.edit.set_selection(bytes.start, bytes.end);
     text.moves += 1;
-    text.commenting = can_quote(key).then_some(Commenting { lines, draft: None });
+    text.commenting = can_quote(key).then_some(Commenting { lines, ..Default::default() });
 }
 
 fn form_key(key: &FileKey) -> String {
     format!("{}:comment", key.id())
 }
 
-pub fn comment(app: &mut App, tx: &mut Tx, key: &FileKey) {
-    let Some(text) = app.get_mut::<Files>().text_mut(key) else { return };
+pub fn comment(app: &mut App, tx: &mut Tx, thread: &ThreadRef, key: &FileKey) {
+    let Some(file) = app.get_mut::<Files>().file_mut(key) else { return };
+    let crate::Content::Text(text) = &mut file.content else { return };
     if let Some(commenting) = &mut text.commenting {
+        if commenting.draft.is_some() {
+            return;
+        }
+        // A read started before this form opened must not discard what the person types.
+        if file.loading {
+            file.request += 1;
+            file.loading = false;
+            file.stale = true;
+        }
+        text.comments.track(&text.edit);
+        commenting.owner = Some(thread.clone());
         commenting.draft = Some(TextEdit::new(""));
         tx.focus_when_shown(form_key(key), false);
         tx.animated();
@@ -104,25 +123,49 @@ pub fn dismiss(app: &mut App, tx: &mut Tx, key: &FileKey) -> bool {
 }
 
 /// Attaches the lines, with the comment if there is one, to the next message.
-fn send(app: &mut App, tx: &mut Tx, key: &FileKey) {
+fn send(app: &mut App, tx: &mut Tx, thread: &ThreadRef, key: &FileKey) {
     let files = app.get::<Files>();
-    let Some((file, text)) = files.file(key).zip(files.text(key)) else { return };
+    let Some(text) = files.text(key) else { return };
     let Some(commenting) = &text.commenting else { return };
+    if commenting.owner.as_ref().is_some_and(|owner| owner != thread) {
+        return;
+    }
     let comment = commenting.draft.as_ref().map_or("", |draft| draft.text.as_str());
     let lines = commenting.lines;
-    let code = &text.edit.text[text::line_bytes(&text.edit.text, lines.0, lines.1)];
+    let bytes = text::line_bytes(&text.edit.text, lines.0, lines.1);
+    let detached = commenting.detached.is_some();
+    let code = commenting.detached.as_deref().unwrap_or(&text.edit.text[bytes.clone()]);
     let language = editor::language(key).unwrap_or_default();
     let context = AddContext {
-        thread: file.thread.clone(),
+        thread: thread.clone(),
         label: format!("{} {}", key.name(), text::range_label(lines)),
         body: text::review_comment(&key.path, lines, language, code, comment),
     };
+    let body = comment.trim().to_owned();
     dismiss(app, tx, key);
-    app.emit(tx, context);
+    if body.is_empty() {
+        app.emit(tx, context);
+        return;
+    }
+    let id = t3_composer::notes::add(app, tx, thread, &context.label, &context.body);
+    if !detached && let Some(text) = app.get_mut::<Files>().text_mut(key) {
+        text.edit.set_caret(bytes.end);
+        text.comments
+            .add(&text.edit, crate::comments::Comment { thread: thread.clone(), id, bytes, body });
+    }
 }
 
-pub fn overlay(app: &App, cx: &mut Cx<App>, key: &FileKey, text: &TextFile) -> Option<El> {
+pub fn overlay(
+    app: &App,
+    cx: &mut Cx<App>,
+    thread: &ThreadRef,
+    key: &FileKey,
+    text: &TextFile,
+) -> Option<El> {
     let commenting = text.commenting.as_ref()?;
+    if commenting.owner.as_ref().is_some_and(|owner| owner != thread) {
+        return None;
+    }
     let [left, top, width, height] = cx.layout(&editor::body_key(key))?;
     let size = if commenting.draft.is_some() { FORM } else { TOOLBAR };
     let bytes = text::line_bytes(&text.edit.text, commenting.lines.0, commenting.lines.1);
@@ -141,8 +184,8 @@ pub fn overlay(app: &App, cx: &mut Cx<App>, key: &FileKey, text: &TextFile) -> O
     let y = y.clamp(4.0, (height - size[1] - 4.0).max(4.0));
     let x = (text_left - left).max(8.0).min((width - size[0] - 8.0).max(8.0));
     let card = match &commenting.draft {
-        Some(draft) => form(app, key, draft, size[0].min(width - 16.0)),
-        None => toolbar(app, key),
+        Some(draft) => form(app, thread, key, draft, size[0].min(width - 16.0)),
+        None => toolbar(app, thread, key),
     };
     let anchor = if below { 0.0 } else { 1.0 };
     Some(card.absolute(x, y).transition(motion::popup(0.0, anchor)))
@@ -152,7 +195,8 @@ fn surface(app: &App, content: El) -> El {
     content.fill(app.colors.overlay).border(1.0, app.colors.overlay_border).radius(12.0)
 }
 
-fn toolbar(app: &App, key: &FileKey) -> El {
+fn toolbar(app: &App, thread: &ThreadRef, key: &FileKey) -> El {
+    let (thread, owner) = (thread.clone(), thread.clone());
     let (quote, comment_on) = (key.clone(), key.clone());
     let button = |icon, label: String| {
         Button::new(label).lead(icon).kind(ButtonKind::Ghost).size(ButtonSize::Sm)
@@ -160,13 +204,13 @@ fn toolbar(app: &App, key: &FileKey) -> El {
     let quote =
         button(Icon::Quote, t_in(app, "verb, quotes selected code into the prompt", "Quote", &[]))
             .key("quote")
-            .on_press(move |app, tx| send(app, tx, &quote));
+            .on_press(move |app, tx| send(app, tx, &thread, &quote));
     let comment = button(
         Icon::MessageCircle,
         t_in(app, "verb, adds a comment on selected code", "Comment", &[]),
     )
     .key("comment")
-    .on_press(move |app, tx| comment(app, tx, &comment_on));
+    .on_press(move |app, tx| comment(app, tx, &owner, &comment_on));
     let quote = quote.build(app).label(t(app, "Quote selection in composer", &[]));
     let comment = comment.build(app).label(t(app, "Comment on selection", &[]));
     let buttons = row().gap(2.0).padding(4.0).child(quote).child(comment);
@@ -177,7 +221,8 @@ fn toolbar(app: &App, key: &FileKey) -> El {
     ))
 }
 
-fn form(app: &App, key: &FileKey, draft: &TextEdit, width: f32) -> El {
+fn form(app: &App, thread: &ThreadRef, key: &FileKey, draft: &TextEdit, width: f32) -> El {
+    let (enter, press) = (thread.clone(), thread.clone());
     let (lens, keys) = (key.clone(), key.clone());
     let (cancel, submit) = (key.clone(), key.clone());
     let label = t(app, "Comment on selection", &[]);
@@ -190,7 +235,7 @@ fn form(app: &App, key: &FileKey, draft: &TextEdit, width: f32) -> El {
         .on_key_preview(move |app: &mut App, event, tx: &mut Tx| match event.key {
             Key::Escape => dismiss(app, tx, &keys),
             Key::Enter if event.mods.primary() => {
-                send(app, tx, &keys);
+                send(app, tx, &enter, &keys);
                 true
             }
             _ => false,
@@ -209,7 +254,7 @@ fn form(app: &App, key: &FileKey, draft: &TextEdit, width: f32) -> El {
         .primary()
         .size(ButtonSize::Xs)
         .disabled(draft.text.trim().is_empty())
-        .on_press(move |app, tx| send(app, tx, &submit));
+        .on_press(move |app, tx| send(app, tx, &press, &submit));
     let buttons = row()
         .w_full()
         .gap(6.0)

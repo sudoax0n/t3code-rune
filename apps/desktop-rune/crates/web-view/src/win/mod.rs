@@ -9,6 +9,8 @@ mod host;
 mod input;
 mod pick;
 mod popup;
+mod proxy;
+pub use proxy::{client_pid, owns};
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -27,7 +29,8 @@ use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, CapturePreviewCompletedHandler,
     ClearBrowsingDataCompletedHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2CompositionControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler, take_pwstr,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    ExecuteScriptCompletedHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{E_FAIL, HWND, RECT};
 use windows::Win32::Graphics::DirectComposition::IDCompositionDevice;
@@ -39,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
 use windows::core::{HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Result};
 
 use crate::framed::{FramedPage, browser_arguments};
-use crate::{Content, Emit, Event, Profile, Stored, WantsKey};
+use crate::{Content, Cookie, CookieSameSite, Emit, Event, Profile, Stored, WantsKey};
 pub use popup::forget_popup;
 
 /// The first runtime with everything asked of it here. It updates itself, so older ones are rare.
@@ -97,6 +100,7 @@ struct Home {
     window: HWND,
     profile: Option<String>,
     private: bool,
+    proxy: Option<crate::Proxy>,
 }
 
 /// What the page's callbacks share with it.
@@ -352,6 +356,10 @@ impl Page {
             Content::Framed(_) => (Some(name_for_one()), true),
             Content::Browser(browser) => profile_name(&browser.profile),
         };
+        let proxy = match &content {
+            Content::Browser(browser) => browser.proxy.clone(),
+            Content::Framed(_) => None,
+        };
         let shared = Rc::new_cyclic(|shared| {
             let framed = match &content {
                 Content::Framed(framed) => {
@@ -361,7 +369,12 @@ impl Page {
                 Content::Browser(_) => None,
             };
             let blur = Rc::new(move || handle.update(|_: &mut App, tx| tx.blur()));
-            Shared::new(slot.clone(), Home { window, profile, private }, blur, framed)
+            Shared::new(
+                slot.clone(),
+                Home { window, profile, private: private || proxy.is_some(), proxy },
+                blur,
+                framed,
+            )
         });
         shared.listen(emit);
         if is_framed && shared.framed.is_none() {
@@ -646,32 +659,49 @@ fn start_com() {
     STARTED.with(|()| {});
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Partition {
+    Local,
+    Framed,
+    Remote(crate::Proxy),
+}
+
+pub fn forget_proxy(proxy: &crate::Proxy) {
+    RUNNING.with_borrow_mut(|running| {
+        running.remove(&Partition::Remote(proxy.clone()));
+    });
+}
+
 thread_local! {
     /// The browser's own pages and the framed ones run in browsers apart, since the rules are for a
     /// whole browser.
-    static RUNNING: RefCell<[Option<ICoreWebView2Environment>; 2]> = RefCell::default();
+    static RUNNING: RefCell<std::collections::HashMap<Partition, ICoreWebView2Environment>> = RefCell::default();
 }
 
 /// Its browser has ended, so the next web view gets another.
 fn forget_environment(ended: &ICoreWebView2Environment) {
     RUNNING.with_borrow_mut(|running| {
-        for kept in running {
-            kept.take_if(|kept| *kept == *ended);
-        }
+        running.retain(|_, kept| *kept != *ended);
     });
 }
 
-fn environment(framed: bool, then: impl FnOnce(Result<ICoreWebView2Environment>) + 'static) {
-    let which = usize::from(framed);
-    if let Some(running) = RUNNING.with_borrow(|running| running[which].clone()) {
+fn environment(which: Partition, then: impl FnOnce(Result<ICoreWebView2Environment>) + 'static) {
+    if let Some(running) = RUNNING.with_borrow(|running| running.get(&which).cloned()) {
         return then(Ok(running));
     }
-    let arguments = framed.then(browser_arguments);
+    let arguments = match &which {
+        Partition::Local => None,
+        Partition::Framed => Some(browser_arguments()),
+        Partition::Remote(proxy) => Some(Some(crate::framed::relay_arguments(proxy.port))),
+    };
     if arguments == Some(None) {
         return then(Err(E_FAIL.into()));
     }
-    let folder: PathBuf =
-        t3_prefs::state_dir().join(if framed { "web-view-frames" } else { "web-view" });
+    let folder: PathBuf = t3_prefs::state_dir().join(match &which {
+        Partition::Local => "web-view".to_owned(),
+        Partition::Framed => "web-view-frames".to_owned(),
+        Partition::Remote(proxy) => format!("web-view-remote-{}", hashed(&proxy.environment)),
+    });
     let options = CoreWebView2EnvironmentOptions::default();
     // SAFETY: nobody else has the options yet.
     unsafe {
@@ -696,7 +726,9 @@ fn environment(framed: bool, then: impl FnOnce(Result<ICoreWebView2Environment>)
         CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, it| {
             let made = result.and_then(|()| it.ok_or_else(|| E_FAIL.into()));
             if let Ok(made) = &made {
-                RUNNING.with_borrow_mut(|running| running[which] = Some(made.clone()));
+                RUNNING.with_borrow_mut(|running| {
+                    running.insert(which.clone(), made.clone());
+                });
             }
             answer(made);
             Ok(())
@@ -712,7 +744,12 @@ fn environment(framed: bool, then: impl FnOnce(Result<ICoreWebView2Environment>)
 }
 
 fn make(framed: bool, home: Home, then: impl FnOnce(Result<View>) + 'static) {
-    environment(framed, move |environment| match environment {
+    let partition = match &home.proxy {
+        Some(proxy) => Partition::Remote(proxy.clone()),
+        None if framed => Partition::Framed,
+        None => Partition::Local,
+    };
+    environment(partition, move |environment| match environment {
         Ok(environment) => make_in(environment, home, then),
         Err(error) => then(Err(error)),
     });
@@ -763,6 +800,55 @@ fn make_in(
     if let Err(error) = ask() {
         failed(Err(error));
     }
+}
+
+/// Makes a web view that never shows, as only a web view leads to its profile. It cannot be one of
+/// [`make`]'s: Windows refuses to compose into a message window.
+fn make_hidden(
+    profile: &Profile,
+    then: impl FnOnce(Result<(ICoreWebView2Controller, ICoreWebView2)>) + 'static,
+) {
+    let (name, private) = profile_name(profile);
+    environment(Partition::Local, move |environment| {
+        let environment = match environment {
+            Ok(environment) => environment,
+            Err(error) => return then(Err(error)),
+        };
+        let then = Rc::new(Cell::new(Some(then)));
+        let answer = {
+            let (then, environment) = (Rc::clone(&then), environment.clone());
+            move |made: Result<(ICoreWebView2Controller, ICoreWebView2)>| {
+                if made.is_err() {
+                    forget_environment(&environment);
+                }
+                if let Some(then) = then.take() {
+                    then(made);
+                }
+            }
+        };
+        let failed = answer.clone();
+        let done =
+            CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, it| {
+                answer(result.and_then(|()| {
+                    let controller = it.ok_or(E_FAIL)?;
+                    let web = unsafe { controller.CoreWebView2()? };
+                    Ok((controller, web))
+                }));
+                Ok(())
+            }));
+        let ask = || unsafe {
+            let environment: ICoreWebView2Environment10 = environment.cast()?;
+            let options = environment.CreateCoreWebView2ControllerOptions()?;
+            if let Some(name) = name {
+                options.SetProfileName(&HSTRING::from(name))?;
+            }
+            options.SetIsInPrivateModeEnabled(private)?;
+            environment.CreateCoreWebView2ControllerWithOptions(HWND_MESSAGE, &options, &done)
+        };
+        if let Err(error) = ask() {
+            failed(Err(error));
+        }
+    });
 }
 
 /// Nothing a framed page keeps is there for another.
@@ -831,25 +917,81 @@ pub fn clear_profile(profile: &Profile, remove: bool, done: impl Fn(bool) + 'sta
         return done(true);
     }
     start_com();
-    let (name, private) = profile_name(profile);
-    let remove = remove && name.is_some() && !private;
-    // Only a web view leads to its profile, so this makes one that never shows.
-    make(false, Home { window: HWND_MESSAGE, profile: name, private }, move |view| {
-        let found = view.and_then(|view| {
-            let profile = unsafe { view.web.cast::<ICoreWebView2_13>()?.Profile()? };
-            Ok((view, profile))
+    let remove = remove && matches!(profile, Profile::Named(_));
+    make_hidden(profile, move |view| {
+        let found = view.and_then(|(controller, web)| {
+            let profile = unsafe { web.cast::<ICoreWebView2_13>()?.Profile()? };
+            Ok((controller, profile))
         });
-        let Ok((view, profile)) = found else { return done(false) };
+        let Ok((controller, profile)) = found else { return done(false) };
         if remove {
             // Its web views close with it.
             let removed = profile.cast::<ICoreWebView2Profile8>();
             return done(removed.and_then(|it| unsafe { it.Delete() }).is_ok());
         }
         clear(&profile, None, move |cleared| {
-            let _ = unsafe { view.controller.Close() };
+            let _ = unsafe { controller.Close() };
             done(cleared);
         });
     });
+}
+
+/// Writes imported cookies into a profile's jar. Like [`clear_profile`], this makes a web view that
+/// never shows, because only a web view leads to a profile's cookie manager. `done` is told how many
+/// cookies were written.
+pub fn set_cookies(profile: &Profile, cookies: Vec<Cookie>, done: impl Fn(usize) + 'static) {
+    if !supported() || !matches!(profile, Profile::Named(_)) {
+        return done(0);
+    }
+    start_com();
+    make_hidden(profile, move |view| {
+        let Ok((controller, web)) = view else { return done(0) };
+        let written = write_cookies(&web, &cookies);
+        let _ = unsafe { controller.Close() };
+        done(written);
+    });
+}
+
+fn write_cookies(web: &ICoreWebView2, cookies: &[Cookie]) -> usize {
+    let manager = unsafe { web.cast::<ICoreWebView2_2>().and_then(|web| web.CookieManager()) };
+    let Ok(manager) = manager else { return 0 };
+    cookies.iter().filter(|cookie| add_cookie(&manager, cookie).is_ok()).count()
+}
+
+fn add_cookie(manager: &ICoreWebView2CookieManager, cookie: &Cookie) -> Result<()> {
+    // A host-only cookie takes the bare host as its domain, so it is not widened to subdomains.
+    let domain = cookie.domain.clone().unwrap_or_else(|| host_of(&cookie.url).to_owned());
+    let path = if cookie.path.is_empty() { "/" } else { &cookie.path };
+    unsafe {
+        let made = manager.CreateCookie(
+            &HSTRING::from(&cookie.name),
+            &HSTRING::from(&cookie.value),
+            &HSTRING::from(&domain),
+            &HSTRING::from(path),
+        )?;
+        made.SetIsSecure(cookie.secure)?;
+        made.SetIsHttpOnly(cookie.http_only)?;
+        if let Some(secs) = cookie.expiration {
+            made.SetExpires(secs as f64)?;
+        }
+        made.SetSameSite(same_site_kind(cookie.same_site))?;
+        manager.AddOrUpdateCookie(&made)
+    }
+}
+
+fn same_site_kind(same_site: CookieSameSite) -> COREWEBVIEW2_COOKIE_SAME_SITE_KIND {
+    match same_site {
+        CookieSameSite::NoRestriction => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
+        CookieSameSite::Strict => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+        // Chromium defaults an unspecified cookie to Lax.
+        CookieSameSite::Lax | CookieSameSite::Unspecified => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+    }
+}
+
+/// The bare host of a cookie's URL, used as a host-only cookie's domain.
+fn host_of(url: &str) -> &str {
+    let after = url.split_once("://").map_or(url, |(_, rest)| rest);
+    after.split(['/', '?', '#']).next().unwrap_or(after)
 }
 
 fn devtools(view: &View, method: &str, params: &Value) {

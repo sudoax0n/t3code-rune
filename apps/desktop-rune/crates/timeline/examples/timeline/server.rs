@@ -40,7 +40,9 @@ pub fn start(thread: &str) -> String {
         while let Ok(message) = socket.read() {
             let Message::Text(frame) = message else { continue };
             let request: Value = serde_json::from_str(&frame).expect("JSON");
-            if request["payload"]["threadId"] == *thread {
+            if request["tag"] == "orchestration.subscribeThread"
+                && request["payload"]["threadId"] == *thread
+            {
                 follow(&mut socket, &request, &thread);
                 return;
             }

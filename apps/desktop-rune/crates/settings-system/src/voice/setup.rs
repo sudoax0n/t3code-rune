@@ -33,6 +33,10 @@ pub struct Setup {
 }
 
 impl Setup {
+    pub(super) fn forget(&mut self, owner: &str) {
+        self.target.take_if(|target| target.owner == owner);
+    }
+
     pub fn downloading(&self) -> bool {
         self.downloading
     }

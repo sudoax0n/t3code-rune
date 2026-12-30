@@ -6,7 +6,7 @@ pub use rune_kit::{ComboboxOption, SelectOption};
 use t3_core::App;
 
 use crate::field::FieldSize;
-use crate::menu::grow_from_trigger;
+use crate::menu::fade_popups;
 use crate::state::{Ui, show};
 
 type OptionLead = Box<dyn Fn(&ComboboxOption) -> Option<El>>;
@@ -157,7 +157,7 @@ impl Select {
         }
         show(app, Vec::new(), |layer| {
             let trigger = select.build(&app.kit, layer);
-            grow_from_trigger(layer);
+            fade_popups(layer);
             let trigger = trigger.h(height).radius(8.0);
             if inline { trigger } else { trigger.px(inset) }
         })
@@ -317,7 +317,7 @@ impl SearchSelect {
         }
         show(app, Vec::new(), |layer| {
             let trigger = select.build(&app.kit, layer);
-            grow_from_trigger(layer);
+            fade_popups(layer);
             trigger
         })
     }

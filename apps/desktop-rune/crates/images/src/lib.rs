@@ -1,17 +1,20 @@
-//! Pictures of people and projects. They load away from the window, are kept small in memory and
-//! on disk, and fade in over the initials that stand in for them.
+//! Pictures of people and projects, and of the image files in a project. They load away from the
+//! window, are kept small in memory and on disk, and fade in over what stands in for them.
 //!
 //! Drawing one asks for it. A row inside `rune::memo` needs [`revision`] in its version, or it
 //! keeps the initials after the picture has arrived.
 
 mod files;
 
+mod icon_data;
+pub mod icon_picker;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use rune::{AppHandle, El, Image, ImageCache, Pixels, Tx, el};
+use rune::{AppHandle, El, Image, ImageCache, Pixels, SurfaceFit, Tx, el, row};
 use serde_json::json;
 use t3_core::intent::Connected;
 use t3_core::{App, EnvironmentId};
@@ -32,6 +35,8 @@ enum Source {
     Person(String),
     /// The icon found in a project's folder, or the file picked for it.
     Project { environment: EnvironmentId, root: String, path: Option<String> },
+    /// An image file in a project's folder. Not kept on disk.
+    File { environment: EnvironmentId, root: String, path: String },
 }
 
 #[derive(Default)]
@@ -112,7 +117,10 @@ pub fn register(app: &mut App) {
         let images = app.get::<Images>();
         let mut entries = images.entries.borrow_mut();
         // What could not be read before may be there now, and icons may have changed.
-        entries.retain(|_, entry| !entry.settled || entry.picture.is_some());
+        // Files are asked for again when they are next drawn.
+        entries.retain(|source, entry| {
+            !matches!(source, Source::File { .. }) && (!entry.settled || entry.picture.is_some())
+        });
         let here = |source: &&Source| {
             matches!(source, Source::Project { environment, .. } if environment == id)
         };
@@ -120,7 +128,7 @@ pub fn register(app: &mut App) {
         drop(entries);
         images.revision.set(images.revision.get() + 1);
         for source in again {
-            find_icon(app, source);
+            find(app, source);
         }
     });
 }
@@ -162,6 +170,30 @@ pub fn group<'a>(
     fading(size, is_picture, t3_ui::project_icon(app, title, mark.as_ref(), size))
 }
 
+/// An image file in a project's folder, or `fallback` while there is no picture of it.
+pub fn file(
+    app: &App,
+    environment: &EnvironmentId,
+    root: &str,
+    path: &str,
+    size: f32,
+    fallback: El,
+) -> El {
+    let source = Source::File {
+        environment: environment.clone(),
+        root: root.to_owned(),
+        path: path.to_owned(),
+    };
+    let picture = app.try_get::<Images>().and_then(|images| images.get(source).0);
+    let face = match &picture {
+        Some(picture) => {
+            el().size(size, size).radius(size * 0.125).pixels_fit(picture, SurfaceFit::Fit)
+        }
+        None => row().size(size, size).center().child(fallback),
+    };
+    fading(size, picture.is_some(), face)
+}
+
 /// The mark, and whether a picture may still come.
 fn look(app: &App, environment: &EnvironmentId, project: &Project) -> (Option<ProjectMark>, bool) {
     if let Some(mark) = project.project_icon.as_ref().and_then(picked) {
@@ -192,16 +224,31 @@ fn fading(size: f32, is_picture: bool, face: El) -> El {
     el().size(size, size).child(face.absolute(0.0, 0.0).key(key))
 }
 
-/// Asks the project's server which icon it has now, and reads it when it is another one.
-fn find_icon(app: &App, source: Source) {
-    let Source::Project { environment, root, path } = &source else { return };
+/// Asks the project's server where the picture is now, and reads it when it is another one.
+fn find(app: &App, source: Source) {
+    let (environment, resource) = match &source {
+        Source::Person(_) => return,
+        Source::Project { environment, root, path } => {
+            let mut resource = json!({ "_tag": "project-favicon", "cwd": root });
+            if let Some(path) = path {
+                resource["path"] = json!(path);
+            }
+            (environment, resource)
+        }
+        Source::File { environment, root, path } => {
+            // As a download, since the server has no preview of an .icns file.
+            let resource = json!({
+                "_tag": "draft-workspace-file",
+                "cwd": root,
+                "path": path,
+                "disposition": "attachment",
+            });
+            (environment, resource)
+        }
+    };
     let Some(base) = app.environments.get(environment).map(|it| it.http_base.clone()) else {
         return;
     };
-    let mut resource = json!({ "_tag": "project-favicon", "cwd": root });
-    if let Some(path) = path {
-        resource["path"] = json!(path);
-    }
     let environment = environment.clone();
     app.call(&environment, "assets.createUrl", json!({ "resource": resource }), {
         move |app, tx, answer| {
@@ -215,7 +262,8 @@ fn find_icon(app: &App, source: Source) {
             let version = files::hash(name);
             let images = app.get::<Images>();
             let entry = images.entries.borrow().get(&source).map(|entry| entry.version);
-            if entry == Some(version) {
+            // A file keeps its address when it changes.
+            if entry == Some(version) && !matches!(source, Source::File { .. }) {
                 return settle(app, tx, &source, None);
             }
             let address = format!("{}{address}", base.trim_end_matches('/'));
@@ -243,7 +291,8 @@ fn show(app: &mut App, tx: &mut Tx, source: &Source, loaded: Option<Loaded>) {
     let Some(Loaded { width, height, rgba, version }) = loaded else { return };
     let images = app.get::<Images>();
     let mut entries = images.entries.borrow_mut();
-    let entry = entries.entry(source.clone()).or_default();
+    // Forgotten while it was on its way, so it may be out of date. Drawing it asks again.
+    let Some(entry) = entries.get_mut(source) else { return };
     entry.picture = Some(images.cache.rgba(width, height, rgba));
     entry.version = version;
     images.revision.set(images.revision.get() + 1);

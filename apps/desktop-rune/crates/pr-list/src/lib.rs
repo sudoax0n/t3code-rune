@@ -13,12 +13,14 @@ mod merge;
 mod model;
 mod order;
 mod page;
+mod peek;
 mod prefs;
 mod query;
 mod read;
 mod row;
 mod state;
 mod states;
+mod tabs;
 mod views;
 
 use rune::Tx;
@@ -32,6 +34,8 @@ pub const PAGE: &str = "pull-requests";
 pub fn register(app: &mut App) {
     let list = state::PrList::load(app);
     app.insert(list);
+    app.insert_per_window::<peek::Peek>();
+    app.insert(t3_markdown::PullRequestPage(actions::follow));
     app.fill(Slot::Page(PAGE), page::view);
     t3_ui::keep_fresh(app, Route::Page(PAGE), load::refresh_quietly);
     t3_images::register(app);
@@ -57,4 +61,9 @@ pub fn register(app: &mut App) {
 pub fn open(app: &mut App, tx: &mut Tx, environment: &EnvironmentId, url: &str) {
     app.emit(tx, Navigate(Route::Page(PAGE)));
     actions::select(app, tx, environment, url);
+}
+
+/// The detail beside the list, including when it fills a narrow window.
+pub fn selected_url(app: &App) -> Option<&str> {
+    Some(&app.try_get::<state::PrList>()?.tabs.active()?.url)
 }

@@ -124,6 +124,11 @@ pub fn link_state<'a>(app: &'a App, environment: &str) -> Option<&'a LinkState> 
     link(app, environment)?.state.data.as_ref()
 }
 
+/// A failed refresh leaves the previous address cached. Do not offer it to another app.
+pub fn link_state_error(app: &App, environment: &str) -> Option<String> {
+    Some(link(app, environment)?.state.error.as_ref()?.text(app))
+}
+
 pub fn link_error(app: &App, environment: &str) -> Option<String> {
     let link = link(app, environment)?;
     let error = link.error.as_ref().or(link.state.error.as_ref())?;

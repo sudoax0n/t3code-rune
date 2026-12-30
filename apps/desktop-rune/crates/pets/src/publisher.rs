@@ -1,12 +1,14 @@
 //! Works out what the desktop pet shows and keeps its window told. Port of
 //! `apps/web/src/components/bots/desktopPets/DesktopPetsPublisher.tsx`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use rune::Tx;
 use t3_core::App;
+use t3_prefs::client::ReadAloudProvider;
 use t3_prefs::{client, server, t, tr, ui_state};
+use t3_settings_system::read_aloud;
 use t3_store::{Store, Timestamp};
 
 use crate::bots::{self, Entry};
@@ -30,7 +32,11 @@ pub struct Publisher {
     memories: Option<HashMap<String, Memory>>,
     /// Names of bots seen since launch, so one that went away can still be named.
     names: HashMap<String, String>,
-    pub brief: Option<String>,
+    brief: Option<String>,
+    /// Do not read a dismissed or interrupted brief again on a refresh or pet switch.
+    read_briefs: HashSet<(String, String)>,
+    checking: Option<(String, Timestamp)>,
+    system_voice: Option<rune_speech::Speech>,
     pub dismissed_call: Option<String>,
     /// Stays known after the answer clears it, so the reply can show who helped.
     last_call: Option<(String, Calling)>,
@@ -61,6 +67,20 @@ struct Line {
     read: bool,
 }
 
+pub fn can_watch(app: &App) -> bool {
+    app.get::<Publisher>().overlay.as_ref().is_some_and(overlay::Handle::can_watch)
+}
+
+pub fn shows_watch(app: &App, key: &str) -> bool {
+    app.get::<Publisher>().shown.as_ref().is_some_and(|shown| shown.key == key && shown.watching)
+}
+
+pub fn follow_window(app: &App, center: [i32; 2], right: i32) {
+    if let Some(overlay) = &app.get::<Publisher>().overlay {
+        overlay.follow_window(center, right);
+    }
+}
+
 /// The bot the desktop shows: the chosen one, else the first on this computer's server.
 pub fn master(app: &App, bots: &[Entry]) -> Option<Entry> {
     let chosen = client::settings(app).desktop_pet_key.as_deref();
@@ -68,6 +88,13 @@ pub fn master(app: &App, bots: &[Entry]) -> Option<Entry> {
     let is_home = |entry: &&Entry| Some(&entry.environment) == home.as_ref();
     let chosen = bots.iter().find(|entry| Some(entry.key().as_str()) == chosen);
     chosen.or_else(|| bots.iter().find(is_home)).or(bots.first()).cloned()
+}
+
+/// The main window may already have switched while the overlay was sending an action.
+pub fn current(app: &App, key: &str, thread: &str) -> bool {
+    client::settings(app).desktop_pets_enabled
+        && master(app, &bots::entries(app))
+            .is_some_and(|entry| entry.key() == key && &*entry.bot.thread_id == thread)
 }
 
 /// A bot's name, with its machine when there are bots on several.
@@ -88,21 +115,39 @@ pub fn refresh(app: &mut App, tx: &mut Tx) {
     // The app's own window shows none of this; whoever changed something it shows says so.
     let bots = bots::entries(app);
     let master = client::settings(app).desktop_pets_enabled.then(|| master(app, &bots)).flatten();
+    crate::screen::sync(app, master.as_ref());
     let Some(master) = master else {
+        stop_speaking(app);
+        talk::reset(app);
         let publisher = app.get_mut::<Publisher>();
+        publisher.brief = None;
+        publisher.checking = None;
         publisher.shown = None;
         publisher.timer += 1;
         if let Some(overlay) = publisher.overlay.take() {
             overlay.close();
+            visibility_changed(app, tx);
         }
         return;
     };
+    if app
+        .get::<Publisher>()
+        .shown
+        .as_ref()
+        .is_some_and(|shown| shown.key != master.key() || shown.thread != master.bot.thread_id)
+    {
+        stop_speaking(app);
+        talk::reset(app);
+    }
     bots::follow_cards(app, &master);
     let now = Timestamp(tx.unix_ms());
     let Some((snapshot, again)) = snapshot(app, &bots, &master, now) else { return };
     look_again(app, now, again);
     if app.get::<Publisher>().shown.as_ref() == Some(&snapshot) {
         return;
+    }
+    if let Some(line) = snapshot.bubbles.iter().find(|it| it.kind.is_message()) {
+        speak(app, tx, &snapshot.key, line);
     }
     let (words, colors) = (tr(app), app.colors);
     app.get_mut::<Publisher>().shown = Some(snapshot.clone());
@@ -113,6 +158,12 @@ pub fn refresh(app: &mut App, tx: &mut Tx) {
             app.get_mut::<Publisher>().overlay = overlay;
         }
     }
+}
+
+/// Read the current window: a late availability event can belong to one already put away.
+pub fn visibility_changed(app: &mut App, tx: &mut Tx) {
+    let visible = app.get::<Publisher>().overlay.as_ref().is_some_and(overlay::Handle::visible);
+    app.emit(tx, t3_core::intent::DesktopPetVisible(visible));
 }
 
 /// Refreshes when the clock alone changes what the pet shows.
@@ -397,11 +448,26 @@ fn snapshot(
     let seen: Option<String> = ui_state::get(app, BRIEF_SEEN);
     let brief =
         speech::unseen_brief(&bot.recent_runs, own.latest_run.as_deref(), seen.as_deref(), now);
+    let publisher = app.get_mut::<Publisher>();
+    let ready = brief.as_ref().filter(|it| it.ready && own.line.is_some());
+    let show = match ready {
+        Some(it) => publisher.present(&it.run, now, rune::system_idle_time, &mut changes),
+        None => {
+            publisher.checking = None;
+            false
+        }
+    };
+    publisher.brief = ready.filter(|_| show).map(|it| it.run.clone());
     let talk = app.get::<Talk>();
-    // A brief still being written holds back what it will replace.
-    if let Some(line) = own.line.as_ref().filter(|_| brief.as_ref().is_none_or(|it| it.ready)) {
+    if let Some(line) = own.line.as_ref().filter(|_| brief.is_none() || show) {
         let asked = talk.asked.as_ref().filter(|asked| asked.key == key);
-        let asked = asked.filter(|asked| asked.after != Some(line.at));
+        let asked = asked.filter(|asked| {
+            asked.after < Some(line.at)
+                && bot
+                    .last_reply
+                    .as_ref()
+                    .is_some_and(|it| matches!(it.answers.as_deref(), None | Some("pet")))
+        });
         let helped = asked.zip(last_call.as_ref());
         let helped = helped.is_some_and(|(asked, call)| call.since.0 >= asked.at.0 - 1_000);
         let kind = match brief {
@@ -417,12 +483,14 @@ fn snapshot(
     let card = cards.into_iter().flatten().find(|card| card.answered_at.is_none());
     let snapshot = Snapshot {
         name: bot.name.clone(),
+        thread: bot.thread_id.clone(),
         art,
         state: over.unwrap_or(&own.presence.state).to_owned(),
         status: over.unwrap_or(own.presence.status).to_owned(),
         flourish: over.is_none() && own.presence.flourish,
         celebrating: over.is_none() && own.presence.celebrating,
         unread: own.presence.unread,
+        watching: crate::screen::watching(app),
         chat: Chat {
             text: question.and_then(|notice| notice.detail.clone()).or_else(|| own.said.clone()),
             card: card.map(|card| Card {
@@ -443,7 +511,6 @@ fn snapshot(
         language: tr(app).code(),
         key,
     };
-    app.get_mut::<Publisher>().brief = brief.map(|brief| brief.run);
     Some((snapshot, changes.into_iter().filter(|at| *at > now).min()))
 }
 
@@ -454,9 +521,114 @@ pub fn brief_seen(app: &mut App) {
     }
 }
 
-/// The newest line of the bot shown now, which a question just asked did not cause.
-pub fn newest_line(app: &App, key: &str) -> Option<Timestamp> {
-    let shown = app.get::<Publisher>().shown.as_ref().filter(|shown| shown.key == key)?;
-    let line = shown.bubbles.iter().find(|bubble| bubble.kind.is_message())?;
-    Timestamp::parse(&line.id)
+impl Publisher {
+    /// On Linux the first idle reading starts a background probe and returns the cached value.
+    fn present(
+        &mut self,
+        run: &str,
+        now: Timestamp,
+        idle: fn() -> Option<Duration>,
+        changes: &mut Vec<Timestamp>,
+    ) -> bool {
+        if self.brief.as_deref() == Some(run) {
+            return true;
+        }
+        let idle = idle();
+        if cfg!(target_os = "linux") {
+            let next = match &self.checking {
+                Some((id, next)) if id == run => *next,
+                _ => now.plus(750),
+            };
+            if next > now {
+                self.checking = Some((run.to_owned(), next));
+                changes.push(next);
+                return false;
+            }
+            self.checking = None;
+        }
+        if idle.is_some_and(|time| time >= Duration::from_secs(120)) {
+            changes.push(now.plus(20_000));
+            return false;
+        }
+        true
+    }
 }
+
+const PET_READING: &str = "desktop-pet";
+
+fn speak(app: &mut App, tx: &mut Tx, key: &str, line: &Bubble) {
+    let text = match line.kind {
+        Kind::Brief => {
+            let publisher = app.get_mut::<Publisher>();
+            let Some(run) = publisher.brief.clone() else { return };
+            if !publisher.read_briefs.insert((key.to_owned(), run))
+                || !client::settings(app).pets_speak_brief
+            {
+                return;
+            }
+            line.text.clone()
+        }
+        Kind::Message { answers: true, .. } => {
+            let Some(asked) = &mut app.get_mut::<Talk>().asked else { return };
+            if !std::mem::take(&mut asked.spoken) || !client::settings(app).pets_speak_replies {
+                return;
+            }
+            speech::first_paragraph(&line.text)
+        }
+        _ => return,
+    };
+    let provider = client::settings(app).read_aloud.provider;
+    if read_aloud::enabled(app) {
+        stop_speaking(app);
+        read_aloud::say(app, tx, PET_READING, &text);
+    } else if provider == ReadAloudProvider::System
+        || (provider == ReadAloudProvider::Off && line.kind == Kind::Brief)
+    {
+        let handle = app.handle.clone();
+        let voice =
+            app.get_mut::<Publisher>().system_voice.get_or_insert_with(rune_speech::Speech::new);
+        if let Some(handle) = handle {
+            voice.set_waker(std::sync::Arc::new(move || {
+                handle.update_if(|app, _| {
+                    release_finished_voice(app);
+                    false
+                });
+            }));
+        }
+        voice.speak(text, &rune_speech::SpeechOptions::default());
+    }
+}
+
+fn release_finished_voice(app: &mut App) {
+    let voice = &mut app.get_mut::<Publisher>().system_voice;
+    if let Some(current) = voice {
+        let _ = current.take_events();
+        if !current.is_active() {
+            *voice = None;
+        }
+    }
+}
+
+/// The first click silences the pet. A reading started in a chat belongs to that chat.
+pub fn stop_speaking(app: &mut App) -> bool {
+    if read_aloud::is_saying(app, PET_READING) {
+        read_aloud::stop(app);
+        return true;
+    }
+    if let Some(voice) = &app.get::<Publisher>().system_voice
+        && voice.is_active()
+    {
+        voice.stop();
+        return true;
+    }
+    false
+}
+
+pub fn click(app: &App) {
+    if let Some(overlay) = &app.get::<Publisher>().overlay {
+        overlay.click();
+    }
+}
+
+#[cfg(test)]
+mod tests;

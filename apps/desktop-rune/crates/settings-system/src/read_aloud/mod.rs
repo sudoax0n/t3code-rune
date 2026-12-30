@@ -7,15 +7,19 @@
 
 mod passage;
 mod player;
+mod position;
 mod spoken;
+pub(crate) mod system;
+pub use position::Position;
 
 use std::collections::HashMap;
-use std::sync::mpsc::Sender;
+use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rune::{El, Live, Tx, el, row, text};
 use serde_json::json;
-use t3_core::{App, ThreadRef};
+use t3_core::{App, ThreadRef, intent::RevealItem};
 use t3_prefs::client::{self, ReadAloudProvider};
 use t3_prefs::t;
 use t3_ui::{Button, ButtonKind, ButtonSize, FieldSize, Icon, Select, Toast, font, toast};
@@ -29,12 +33,28 @@ pub const SPEEDS: [f64; 4] = [0.75, 1.0, 1.25, 1.5];
 /// How tall each bar of the waveform stands at full loudness, against the tallest.
 const BARS: [f32; 5] = [0.5, 0.8, 1.0, 0.8, 0.5];
 
+/// Ask the visible timeline to keep this reply's spoken word in view.
+#[derive(Clone)]
+pub struct Follow {
+    pub thread: ThreadRef,
+    pub item: Arc<str>,
+}
+
+pub(crate) enum Start {
+    Byte(usize),
+    Selection(Passage),
+}
+
 struct Reading {
-    message: String,
+    // The preview in settings has no thread or timeline item.
+    target: Option<Follow>,
+    position: Option<Position>,
+    words: Vec<Range<usize>>,
+    follow: bool,
     status: Status,
     waveform: Waveform,
     /// Dropping it stops the reading.
-    controls: Sender<Control>,
+    controls: player::Controls,
 }
 
 #[derive(Default)]
@@ -52,26 +72,85 @@ pub(crate) fn register(app: &mut App) {
 /// Whether a voice is set up, so replies can offer a button.
 pub fn enabled(app: &App) -> bool {
     let settings = &client::settings(app).read_aloud;
-    let on = !matches!(settings.provider, ReadAloudProvider::Off | ReadAloudProvider::System);
-    on && settings.environment_id.is_some()
+    match settings.provider {
+        ReadAloudProvider::Off => false,
+        ReadAloudProvider::System => system::available(),
+        _ => settings.environment_id.is_some(),
+    }
 }
 
 fn reading(app: &App) -> Option<&Reading> {
     app.try_get::<Reader>()?.reading.as_ref()
 }
 
-/// What is happening with this message, or `None` when it is not being read.
-pub fn status(app: &App, message: &str) -> Option<Status> {
-    reading(app).filter(|reading| reading.message == message).map(|reading| reading.status)
-}
-
-/// What every message of a thread starts with here.
-fn of_thread(thread: &ThreadRef) -> String {
-    format!("{}/{}:", thread.environment, thread.thread)
+pub(crate) fn preview_status(app: &App) -> Option<Status> {
+    reading(app).filter(|reading| reading.target.is_none()).map(|reading| reading.status)
 }
 
 fn reads_thread(app: &App, thread: &ThreadRef) -> bool {
-    reading(app).is_some_and(|reading| reading.message.starts_with(&of_thread(thread)))
+    reading(app)
+        .and_then(|reading| reading.target.as_ref())
+        .is_some_and(|target| &target.thread == thread)
+}
+
+fn for_item<'a>(app: &'a App, thread: &ThreadRef, item: &str) -> Option<&'a Reading> {
+    reading(app).filter(|reading| {
+        reading
+            .target
+            .as_ref()
+            .is_some_and(|target| &target.thread == thread && &*target.item == item)
+    })
+}
+
+pub fn position<'a>(app: &'a App, thread: &ThreadRef, item: &str) -> Option<&'a Position> {
+    for_item(app, thread, item)?.position.as_ref()
+}
+
+/// Reuse the worker's source map when the listener clicks a word.
+pub fn word_ranges(app: &App, thread: &ThreadRef, item: &str) -> Vec<Range<usize>> {
+    for_item(app, thread, item).map(|reading| reading.words.clone()).unwrap_or_default()
+}
+
+pub fn seek(
+    app: &mut App,
+    tx: &mut Tx,
+    thread: &ThreadRef,
+    item: &str,
+    markdown: &str,
+    from: usize,
+) {
+    if for_item(app, thread, item).is_some() {
+        read_from(
+            app,
+            tx,
+            Some(Follow { thread: thread.clone(), item: item.into() }),
+            markdown,
+            Start::Byte(from),
+        );
+    }
+}
+
+/// Leave the viewport alone once the listener scrolls away.
+pub fn watch_scroll(app: &App, thread: &ThreadRef, viewport: El) -> El {
+    if !reads_thread(app, thread) || !reading(app).is_some_and(|reading| reading.follow) {
+        return viewport;
+    }
+    let thread = thread.clone();
+    viewport.on_wheel(move |app: &mut App, _: rune::WheelEvent, _: &mut Tx| {
+        if reads_thread(app, &thread)
+            && let Some(reading) = &mut app.get_mut::<Reader>().reading
+        {
+            reading.follow = false;
+        }
+        false
+    })
+}
+
+fn jump(app: &mut App, tx: &mut Tx) {
+    let Some(reading) = &mut app.get_mut::<Reader>().reading else { return };
+    let Some(Follow { thread, item }) = reading.target.clone() else { return };
+    reading.follow = true;
+    app.emit(tx, RevealItem { thread, item });
 }
 
 /// Stops when the thread being read leaves the screen.
@@ -81,8 +160,7 @@ pub fn leave_thread(app: &mut App, thread: &ThreadRef) {
     }
 }
 
-/// Reads a reply from the paragraph with the selected words, or from its start when they are not
-/// found in it.
+/// Starts at the selected words, falling back to the beginning when the selection is gone.
 pub fn read_from_here(
     app: &mut App,
     tx: &mut Tx,
@@ -91,45 +169,71 @@ pub fn read_from_here(
     markdown: &str,
     passage: &Passage,
 ) {
-    let from = passage.find(markdown).unwrap_or(0);
-    read_from(app, tx, &format!("{}{item}", of_thread(thread)), markdown, from);
+    read_from(
+        app,
+        tx,
+        Some(Follow { thread: thread.clone(), item: item.into() }),
+        markdown,
+        Start::Selection(passage.clone()),
+    );
 }
 
-/// Reads a reply, or stops, cancels or resumes the one being read, as its button says.
-fn toggle(app: &mut App, tx: &mut Tx, message: &str, markdown: &str) {
-    match status(app, message) {
-        None => read_from(app, tx, message, markdown, 0),
-        Some(Status::Paused) => resume(app),
-        Some(Status::Loading | Status::Playing) => stop(app),
-    }
+/// Speech that belongs to no thread, such as a pet's. `owner` names it.
+fn loose(owner: &str) -> Follow {
+    let thread = ThreadRef { environment: owner.into(), thread: owner.into() };
+    Follow { thread, item: owner.into() }
 }
 
-/// Reads from the paragraph that holds byte `from` of the markdown.
-pub fn read_from(app: &mut App, tx: &mut Tx, message: &str, markdown: &str, from: usize) {
+pub fn say(app: &mut App, tx: &mut Tx, owner: &str, text: &str) {
+    read_from(app, tx, Some(loose(owner)), text, Start::Byte(0));
+}
+
+pub fn is_saying(app: &App, owner: &str) -> bool {
+    for_item(app, &loose(owner).thread, owner).is_some()
+}
+
+pub(crate) fn read_from(
+    app: &mut App,
+    tx: &mut Tx,
+    target: Option<Follow>,
+    markdown: &str,
+    from: Start,
+) {
     stop(app);
     let settings = client::settings(app).read_aloud.clone();
-    let endpoint = settings.environment_id.as_ref().and_then(|id| Endpoint::of(app, id));
-    let (Some(endpoint), Some(handle)) = (endpoint, app.handle.clone()) else {
-        let why = "Connect to the read-aloud environment selected in Settings → Voice.";
-        return failed(app, tx, why);
+    let Some(handle) = app.handle.clone() else { return };
+    let endpoint = if settings.provider == ReadAloudProvider::System {
+        None
+    } else {
+        let Some(endpoint) = settings.environment_id.as_ref().and_then(|id| Endpoint::of(app, id))
+        else {
+            return failed(
+                app,
+                tx,
+                "Connect to the read-aloud environment selected in Settings → Voice.",
+            );
+        };
+        Some(endpoint)
     };
-    let blocks = spoken::blocks(markdown, settings.skip_code_blocks);
-    let start = blocks.iter().position(|block| block.source.end > from).unwrap_or(blocks.len());
-    let pieces = spoken::pieces(&blocks[start..], 400, 1_500);
-    if pieces.is_empty() {
-        return failed(app, tx, "There is no text to read.");
-    }
     let reader = app.get_mut::<Reader>();
     reader.turn += 1;
     let turn = reader.turn;
     let waveform = Waveform::default();
     let bars = waveform.clone();
     let show = move |level| bars.show(level);
-    let controls = player::read(endpoint, settings, pieces, show, move |event| {
-        handle.update(move |app: &mut App, tx: &mut Tx| heard(app, tx, turn, event));
+    let controls =
+        player::read(endpoint, settings, markdown.to_owned(), from, show, move |event| {
+            handle.update(move |app: &mut App, tx: &mut Tx| heard(app, tx, turn, event));
+        });
+    app.get_mut::<Reader>().reading = Some(Reading {
+        target,
+        position: None,
+        words: Vec::new(),
+        follow: true,
+        status: Status::Loading,
+        waveform,
+        controls,
     });
-    app.get_mut::<Reader>().reading =
-        Some(Reading { message: message.to_owned(), status: Status::Loading, waveform, controls });
 }
 
 fn heard(app: &mut App, tx: &mut Tx, turn: u64, event: player::Event) {
@@ -142,6 +246,15 @@ fn heard(app: &mut App, tx: &mut Tx, turn: u64, event: player::Event) {
     };
     match event {
         player::Event::Status(status) => reading.status = status,
+        player::Event::Words(words) => reading.words = words,
+        player::Event::Position(position) => {
+            reading.position = Some(position);
+            if reading.follow
+                && let Some(target) = reading.target.clone()
+            {
+                app.emit(tx, target);
+            }
+        }
         player::Event::Done => reader.reading = None,
         player::Event::Failed(why) => {
             reader.reading = None;
@@ -157,7 +270,7 @@ fn failed(app: &mut App, tx: &mut Tx, why: &str) {
 
 fn control(app: &App, control: Control) {
     if let Some(reading) = reading(app) {
-        _ = reading.controls.send(control);
+        _ = reading.controls.sender.send(control);
     }
 }
 
@@ -209,8 +322,8 @@ pub fn button(
     if !enabled(app) {
         return None;
     }
-    let message = format!("{}{item}", of_thread(thread));
-    let status = status(app, &message);
+    let status = for_item(app, thread, item).map(|reading| reading.status);
+    let target = Follow { thread: thread.clone(), item: item.into() };
     let label = match status {
         None => "Read aloud",
         Some(Status::Loading | Status::Playing) => "Stop reading",
@@ -224,8 +337,11 @@ pub fn button(
         .pressed(status.is_some())
         .tooltip(t(app, tip, &[]))
         .on_press(move |app: &mut App, tx: &mut Tx| {
-            let markdown = markdown(app);
-            toggle(app, tx, &message, &markdown);
+            match for_item(app, &target.thread, &target.item).map(|reading| reading.status) {
+                None => read_from(app, tx, Some(target.clone()), &markdown(app), Start::Byte(0)),
+                Some(Status::Paused) => resume(app),
+                Some(Status::Loading | Status::Playing) => stop(app),
+            }
         });
     Some(button.build(app).on_hover(warm))
 }
@@ -278,7 +394,16 @@ pub fn bar(app: &App, thread: &ThreadRef) -> Option<El> {
             .role("toolbar")
             .label(t(app, "Read aloud", &[]))
             .child(toggle.build(app))
-            .child(text(t(app, state, &[])).font(font::SMALL).color(c.text_muted))
+            .children(reading.follow.then(|| {
+                text(t(app, state, &[])).font(font::SMALL).color(c.text_muted).shrink().truncate()
+            }))
+            .children((!reading.follow).then(|| {
+                Button::new(t(app, "Jump to current", &[]))
+                    .key("read-aloud-current")
+                    .size(ButtonSize::Xs)
+                    .on_press(jump)
+                    .build(app)
+            }))
             .child(el().grow(1.0))
             .child(reading.waveform.view(app))
             .child(speeds.build(app))

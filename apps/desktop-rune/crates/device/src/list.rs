@@ -233,6 +233,7 @@ fn entry(app: &App, thread: &ThreadRef, environment: &Environment, device: &Devi
         .lead(mark)
         .disabled(stopping)
         .on_press(move |app, tx| {
+            app.emit(tx, crate::Picking(of.clone()));
             state::open(app, &of, opened.clone());
             tx.animated();
         })

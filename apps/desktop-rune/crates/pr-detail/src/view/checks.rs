@@ -163,7 +163,6 @@ fn brief(scene: &Scene) -> El {
 }
 
 fn check_row(scene: &Scene, check: &Check, index: usize, fixes: bool) -> El {
-    let (app, c) = (scene.app, &scene.app.colors);
     let id = format!("check-{index}-{}", check.name);
     let fix = (fixes && check.failed() && scene.detail.state == State::Open).then(|| {
         let check = check.clone();
@@ -174,8 +173,22 @@ fn check_row(scene: &Scene, check: &Check, index: usize, fixes: bool) -> El {
         });
         fix_button(scene, format!("{id}-fix"), hand)
     });
+    item(scene.app, check, id, fix)
+}
+
+/// Check links in a list row, without the actions that need a full panel.
+pub fn check_rows(app: &t3_core::App, checks: &[Check]) -> Vec<El> {
+    ordered(checks)
+        .into_iter()
+        .enumerate()
+        .map(|(at, check)| item(app, check, format!("row-check-{at}"), None))
+        .collect()
+}
+
+fn item(app: &t3_core::App, check: &Check, id: String, fix: Option<El>) -> El {
+    let c = &app.colors;
     let details = check.url.clone().map(|url| {
-        text_button(app, format!("{id}-details"), scene.t("Details"), move |app, tx| {
+        text_button(app, format!("{id}-details"), t(app, "Details", &[]), move |app, tx| {
             open_link(app, tx, &url);
         })
     });
@@ -198,7 +211,7 @@ fn check_row(scene: &Scene, check: &Check, index: usize, fixes: bool) -> El {
                 .help(about.unwrap_or_else(|| check.name.clone())),
         )
         .children(fix)
-        .child(muted(app, scene.t(status_label(check))).nowrap())
+        .child(muted(app, t(app, status_label(check), &[])).nowrap())
         .children(details)
 }
 

@@ -1,5 +1,6 @@
 //! One settings page on the throwaway server: `PAGE=maintenance scripts/test-server.sh
-//! <this example> --realtime --at 5 --snap out.png`. `PROJECT=1` chooses the project it makes.
+//! <this example> --realtime --at 5 --snap out.png`. `PROJECT=1` chooses the project it makes, and
+//! `FOLDER` is where that project is, instead of an empty folder.
 
 use rune::{Cx, El, ScrollSpec, col, row};
 use t3_core::{App, Environment, EnvironmentId, Route, Slot, demo, intent};
@@ -41,6 +42,7 @@ fn setup(app: &mut App) {
     t3_store::register(app);
     t3_prefs::register_in(app, &folder.join("prefs"));
     t3_ui::register(app);
+    t3_images::register(app);
     t3_sidebar_chrome::register(app);
     t3_settings_general::register(app);
     t3_settings_system::register(app);
@@ -49,7 +51,8 @@ fn setup(app: &mut App) {
     let page = PAGES.iter().find(|page| **page == wanted).unwrap_or(&PAGES[0]);
     app.modal = Some(Route::Settings(page));
     if let (Ok(url), Ok(token)) = (std::env::var("T3_URL"), std::env::var("T3_TOKEN")) {
-        connect(app, url, &token, folder.join("project"));
+        let root = std::env::var_os("FOLDER").map(Into::into);
+        connect(app, url, &token, root.unwrap_or_else(|| folder.join("project")));
     }
 }
 

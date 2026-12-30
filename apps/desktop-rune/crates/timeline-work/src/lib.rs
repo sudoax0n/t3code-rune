@@ -72,3 +72,19 @@ pub fn is_work(item: &Item) -> bool {
 pub fn is_shown(item: &Item) -> bool {
     entry::Entry::is_visible(item)
 }
+
+/// Reuse the live tool label for speech. Reasoning gets the word "Thinking", never its text.
+pub fn spoken_step(app: &App, thread: &ThreadRef, item: &Item) -> Option<String> {
+    let entry = entry::Entry::new(item);
+    if matches!(
+        entry.progress,
+        entry::Progress::Declined | entry::Progress::Stopped | entry::Progress::Failed
+    ) {
+        return None;
+    }
+    let tr = t3_prefs::tr(app);
+    let root = look::root(app, thread);
+    let label = labels::Words { tr: &tr, root: &root }.live(&entry);
+    let short = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!short.is_empty()).then(|| short.chars().take(120).collect())
+}

@@ -1,12 +1,13 @@
-//! Two threads side by side. The page's own thread is in the half its tab stands for, and the other
-//! half shows the second conversation the timeline and the composer can hold.
+//! Two threads side by side, named by the paired tabs above them. The page's own thread is in the
+//! half its tab stands for, and the other half shows the second conversation the timeline and the
+//! composer can hold.
 
-use rune::{Cx, El, Tx, col, el, row};
+use rune::{Cx, El, Transition, Tx, col, el, row, text};
 use t3_core::{App, ChatPane, Split, ThreadRef};
-use t3_prefs::ui_state;
-use t3_ui::{SplitAxis, SplitHandle};
+use t3_prefs::{t, ui_state};
+use t3_ui::{SplitAxis, SplitHandle, font};
 
-use crate::{ThreadTabs, is_on, tabs};
+use crate::{ThreadTabs, focus_pane, tabs, take_place, view};
 
 pub const PAGE: &str = "page";
 pub const SHARE: &str = "threadTabs.share";
@@ -14,53 +15,226 @@ pub const SHARE: &str = "threadTabs.share";
 const LEAST: f32 = 340.0;
 /// How far below the tabs one has to be dragged to be over the page.
 const CLEAR: f32 = 16.0;
+/// Around the page, around the halves in it, and between them.
+const GAP: f32 = 6.0;
+const RADIUS: f32 = 10.0;
+const PANE_RADIUS: f32 = 8.0;
+/// How many open tabs an empty half offers.
+const OFFERED: usize = 4;
 
-pub fn has_room([_, _, width, _]: &[f32; 4]) -> bool {
-    *width >= 2.0 * LEAST
+/// What the halves have to share of the page.
+fn inner(width: f32) -> f32 {
+    width - 3.0 * GAP
 }
 
-/// The half of the page under a point, true for the right one.
-pub fn half_at([x, y, width, _]: [f32; 4], [at, down]: [f32; 2]) -> Option<bool> {
-    (down > y + CLEAR).then_some(at > x + width / 2.0)
+pub fn has_room([_, _, width, _]: &[f32; 4]) -> bool {
+    inner(*width) >= 2.0 * LEAST
+}
+
+/// The part of the page the halves have, without the panel beside them.
+#[derive(Clone, Copy)]
+pub struct Halves {
+    left: f32,
+    top: f32,
+    right: f32,
+    /// Where one ends and the other begins. The middle until there are two.
+    divider: f32,
+}
+
+impl Halves {
+    pub fn of(app: &App, cx: &Cx<App>) -> Option<Self> {
+        let [x, y, width, _] = cx.layout(PAGE).filter(has_room)?;
+        let panel = t3_right_panel::drawer_width(app, cx, inner(width) - GAP);
+        let width = width - panel.map_or(0.0, |panel| panel + GAP);
+        let divider = if Split::thread(app).is_some() {
+            let least = if panel.is_some() { t3_right_panel::HALF_WIDTH } else { LEAST };
+            1.5 * GAP + left_width(app, inner(width), least)
+        } else {
+            width / 2.0
+        };
+        Some(Self { left: x, top: y, right: x + width, divider: x + divider })
+    }
+
+    /// The half under a point below the tabs, true for the right one.
+    pub fn at(&self, [x, y]: [f32; 2]) -> Option<bool> {
+        (y > self.top + CLEAR).then_some(x > self.divider)
+    }
+
+    pub fn spans(&self, x: f32) -> bool {
+        (self.left..self.right).contains(&x)
+    }
+}
+
+/// The left half's part of the `room` they share.
+fn left_width(app: &App, room: f32, least: f32) -> f32 {
+    let share = app.get::<ThreadTabs>().share;
+    (room * share).clamp(least, room - least).round()
+}
+
+/// The left half's share.
+pub fn set_share(app: &mut App, share: f32, save: bool) {
+    app.get_mut::<ThreadTabs>().share = share;
+    if save {
+        ui_state::set(app, SHARE, &share);
+    }
 }
 
 /// What stands under the tabs: `main`, and beside it the other half of a split view.
 pub fn page(app: &App, cx: &mut Cx<App>, main: El) -> El {
     let page = row().key(PAGE).w_full().grow(1.0).min_h(0.0);
-    let main = col().key("page-main").min_w(0.0).h_full().child(main);
-    let place = cx.layout(PAGE).filter(has_room).filter(|_| is_on(app));
-    let Some([_, _, width, height]) = place else { return page.child(main.grow(1.0)) };
-    let halves = app.get::<ThreadTabs>();
-    let target = halves.strip.over().map(|right| {
-        let half = width / 2.0;
-        el().key("split-target")
-            .absolute(if right { half + 8.0 } else { 8.0 }, 8.0)
-            .size(half - 16.0, height - 16.0)
-            .radius(12.0)
-            .fill(app.colors.accent_soft())
-            .border(1.0, app.colors.focus)
-            .a11y_hidden()
-    });
-    let here = t3_composer::current(app);
-    let other = here.as_ref().and_then(|here| tabs(app).partner(here));
-    let Some((other, is_right)) = other.filter(|(other, _)| Split::thread(app) == Some(*other))
-    else {
-        return page.child(main.grow(1.0)).children(target);
+    if !view::visible(app) {
+        return page.child(col().key("page-main").min_w(0.0).h_full().grow(1.0).child(main));
+    }
+    let c = &app.colors;
+    let left = if t3_sidebar_chrome::is_open(app) { 0.0 } else { GAP };
+    let around = |page: El| {
+        row().key("page-frame").w_full().grow(1.0).min_h(0.0).pl(left).pr(GAP).pb(GAP).child(page)
     };
-    let left = (width * halves.share).clamp(LEAST, width - LEAST).round();
-    let edge = SplitHandle::new("split-edge", SplitAxis::Horizontal, left, LEAST..=width - LEAST)
-        .reset(width / 2.0)
-        .on_resize(move |app, size, done, _| {
-            let share = size / width;
-            app.get_mut::<ThreadTabs>().share = share;
-            if done {
-                ui_state::set(app, SHARE, &share);
-            }
-        })
+    let page = page.h_full().fill(c.canvas).clip_rounded(RADIUS).radius(RADIUS);
+    let page =
+        if t3_right_panel::leaves_card(app) { page.child_exit(Transition::none()) } else { page };
+    let place = cx.layout(PAGE).filter(has_room);
+    app.get::<Split>().collapsed.set(place.is_none());
+    let here = t3_composer::current(app);
+    let halves = app.get::<ThreadTabs>();
+    let over = halves.strip.over();
+    // By thread, so that each stays where it is while the two trade places in the app.
+    let key = |thread: Option<&ThreadRef>| match thread {
+        Some(thread) => format!("pane-{}-{}", thread.environment, thread.thread),
+        None => "pane".into(),
+    };
+    let own = col().key(key(here.as_ref())).min_w(0.0).h_full();
+    let Some([_, _, width, height]) = place else {
+        return around(page.child(own.grow(1.0).child(body(main))));
+    };
+    let room = inner(width);
+    let split = here.as_ref().and_then(|here| Some((here, tabs(app).partner(here)?)));
+    let split = split.filter(|(_, (other, _))| Split::thread(app) == Some(*other));
+    let Some((here, (other, is_right))) = split else {
+        let Some(right) = over else {
+            return around(page.child(own.grow(1.0).child(body(main))));
+        };
+        // Keep the editor under the pointer while a sidebar thread crosses the page.
+        if halves.strip.beside.is_some() {
+            let x = if right { room / 2.0 + 2.0 * GAP } else { GAP };
+            let slot = target(app)
+                .key("split-target")
+                .absolute(x, GAP)
+                .size(room / 2.0, height - 2.0 * GAP);
+            return around(page.child(own.grow(1.0).child(body(main))).child(slot));
+        }
+        // The page makes room for the tab held over it.
+        let own = card(app, own.w(room / 2.0).shrink_by(0.0), false).child(body(main));
+        let slot = target(app).key("split-target").grow(1.0).h_full();
+        let (first, second) = if right { (own, slot) } else { (slot, own) };
+        return around(page.padding(GAP).gap(GAP).child(first).child(second));
+    };
+
+    // The panel is a third card, and both conversations stay in use beside it.
+    let drawer = t3_right_panel::drawer(app, cx, room - GAP, GAP);
+    let (room, least) = match &drawer {
+        Some(drawer) if !drawer.maximized => {
+            (room - GAP - drawer.width, t3_right_panel::HALF_WIDTH)
+        }
+        _ => (room, LEAST),
+    };
+    let left = left_width(app, room, least);
+    let edge = SplitHandle::new("split-edge", SplitAxis::Horizontal, left, least..=room - least)
+        .reset(room / 2.0)
+        .gap(GAP)
+        .on_resize(move |app, size, done, _| set_share(app, size / room, done))
         .build(app);
-    let other = col().key("page-other").min_w(0.0).h_full().child(half(app, cx, other));
-    let (first, second) = if is_right { (main, other) } else { (other, main) };
-    page.child(first.w(left).shrink_by(0.0)).child(edge).child(second.grow(1.0)).children(target)
+    let panel_focused = t3_right_panel::has_focus(app);
+    let own = card(app, own, !panel_focused).child(body(main)).children(offers(app, here));
+    let side = col().key(key(Some(other))).min_w(0.0).h_full();
+    let side = card(app, side, false).child(body(half(app, cx, other)));
+    let side = if drawer.as_ref().is_some_and(|it| it.maximized) { side.inert() } else { side };
+    let (first, second) = if is_right { (own, side) } else { (side, own) };
+    let target = over.map(|right| {
+        let at = if right { left + 2.0 * GAP } else { GAP };
+        let wide = if right { room - left } else { left };
+        target(app).key("split-target").absolute(at, GAP).size(wide, height - 2.0 * GAP)
+    });
+    let page = page.padding(GAP).child(first.w(left).shrink_by(0.0)).child(edge);
+    let page = page.child(second.grow(1.0)).children(target);
+    let Some(drawer) = drawer else { return around(page) };
+    // Over a conversation that is fading out where the panel already was.
+    let panel = card(app, drawer.view, panel_focused).paint_order(1);
+    if drawer.maximized {
+        let panel = panel.absolute(GAP, GAP).size(width - 2.0 * GAP, height - 2.0 * GAP);
+        return around(page.child(panel));
+    }
+    let panel = panel.w(drawer.width).h_full().shrink_by(0.0);
+    around(page.child(drawer.edge).child(panel))
+}
+
+/// The conversation in a pane, under its bar if it has one. Keyed, so that it stays as it is when a
+/// split view opens or closes around it.
+fn body(conversation: El) -> El {
+    col().key("pane-body").w_full().grow(1.0).min_h(0.0).child(conversation)
+}
+
+fn card(app: &App, pane: El, focused: bool) -> El {
+    let c = &app.colors;
+    let pane = pane.clip_rounded(PANE_RADIUS).radius(PANE_RADIUS);
+    if focused { pane.border(1.5, c.accent) } else { pane.border(1.0, c.hairline) }
+}
+
+/// Where a tab held over the page would open.
+fn target(app: &App) -> El {
+    let c = &app.colors;
+    let words = text(t(app, "Open here", &[])).font(font::BODY_MEDIUM).color(c.focus).nowrap();
+    // On a ground of its own, as the chat shows through the rest.
+    let words = row().px(12.0).py(6.0).radius(8.0).fill(c.overlay).child(words);
+    row()
+        .center()
+        .radius(PANE_RADIUS)
+        .fill(c.accent_soft())
+        .border(1.5, c.accent)
+        .a11y_hidden()
+        .child(words)
+}
+
+/// Open tabs to put where a new thread nothing is written in stands.
+fn offers(app: &App, blank: &ThreadRef) -> Option<El> {
+    if !t3_composer::is_unsent(app, blank) || !t3_composer::is_blank(app, blank) {
+        return None;
+    }
+    let c = &app.colors;
+    let others = tabs(app).open.iter().filter(|tab| {
+        *tab != blank && Split::thread(app) != Some(*tab) && !t3_composer::is_unsent(app, tab)
+    });
+    let rows: Vec<El> = others
+        .take(OFFERED)
+        .map(|tab| {
+            let (blank, chosen) = (blank.clone(), tab.clone());
+            let title = view::title(app, tab);
+            row()
+                .key(format!("offer-{}-{}", tab.environment, tab.thread))
+                .w_full()
+                .h(34.0)
+                .px(10.0)
+                .gap(10.0)
+                .items_center()
+                .radius(8.0)
+                .hover_fill(c.hover())
+                .role("button")
+                .label(title.clone())
+                .focusable(true)
+                .press_on_return()
+                .focus_ring(1.5, -1.5, c.focus)
+                .on_press(move |app: &mut App, tx: &mut Tx| take_place(app, tx, &blank, &chosen))
+                .child(view::lead(app, tab))
+                .child(text(title).font(font::BODY).color(c.text_muted).truncate().shrink())
+        })
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let words = text(t(app, "Or show an open tab here", &[])).font(font::SMALL).color(c.text_faint);
+    let list =
+        col().w_full().max_w(640.0).child(row().px(10.0).pb(4.0).child(words)).children(rows);
+    Some(col().key("offers").w_full().px(16.0).pb(16.0).items_center().child(list))
 }
 
 fn half(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
@@ -73,7 +247,17 @@ fn half(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
     } else {
         let above = if is_unsent { el().grow(1.0) } else { t3_timeline::embedded(app, cx, thread) };
         let chat = col().w_full().h_full().child(above);
-        let chat = chat.child(t3_composer::embedded(app, cx, thread));
+        let to = thread.clone();
+        let composer = t3_composer::embedded(app, cx, thread).on_focus_within_change(
+            move |app: &mut App, within, tx: &mut Tx| {
+                if within && tx.text_focused() {
+                    focus_pane(app, tx, &to);
+                } else {
+                    tx.live_only();
+                }
+            },
+        );
+        let chat = chat.child(composer);
         t3_composer::drop_target(app, thread, chat)
     };
     // Its first message gives a new thread a conversation to follow, so it starts over then.
@@ -93,6 +277,22 @@ fn half(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
             .on_unmount(move |app: &mut App, _: &mut Tx| t3_timeline::close_side(app, &closed));
     }
     let content = col().w_full().grow(1.0).min_h(0.0).child(content);
-    let side = col().key(ChatPane::SIDE_KEY).focusable(true).w_full().h_full();
+    // A click on selectable text stops at the first focusable ancestor, before the outer card.
+    let to = thread.clone();
+    let side = col()
+        .key(ChatPane::SIDE_KEY)
+        .on_background_press(move |app: &mut App, tx: &mut Tx| focus_pane(app, tx, &to))
+        .focusable(true)
+        .w_full()
+        .h_full();
+    let side = if is_unsent || is_popped {
+        side
+    } else {
+        side.role("region").label(t(app, "Conversation", &[])).landmark_entry().focus_ring(
+            1.5,
+            -1.5,
+            app.colors.focus,
+        )
+    };
     body.child(side.child(content))
 }

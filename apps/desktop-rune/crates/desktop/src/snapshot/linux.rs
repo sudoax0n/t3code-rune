@@ -21,7 +21,20 @@ pub fn available() -> bool {
         || std::env::var_os("XDG_RUNTIME_DIR").is_some()
 }
 
-pub fn capture() -> Result<Picture, String> {
+pub fn capture(_: bool) -> Result<Picture, String> {
+    if let Some(socket) = std::env::var_os("NIRI_SOCKET")
+        && std::path::Path::new(&socket).is_absolute()
+        && std::env::var("XDG_CURRENT_DESKTOP")
+            .is_ok_and(|name| name.split(':').any(|part| part.eq_ignore_ascii_case("niri")))
+        && std::env::var_os("FLATPAK_ID").is_none()
+        && std::env::var_os("SNAP").is_none()
+        && super::niri::supported(socket.as_ref())
+    {
+        // A second capture through the portal could pick a different window.
+        return super::niri::capture(socket.as_ref())
+            .ok_or_else(|| "The active window is not available for capture.".into());
+    }
+
     let bus = Connection::session().map_err(|_| "Try the capture again.")?;
     let property = |name: &str| bus.get_property::<u32>(BUS, PATH, SCREENSHOT, name, CALL);
     let picks_window = property("version").unwrap_or(0) >= 3
@@ -81,5 +94,5 @@ fn read(results: &VarDict) -> Result<Picture, String> {
         .and_then(|link| link.to_file_path().ok())
         .ok_or("Try the capture again.")?;
     let png = std::fs::read(path).map_err(|_| "Try the capture again.")?;
-    Ok(Picture { png, name: "Window".into() })
+    Ok(Picture { png, name: "Window".into(), app_name: "Application".into(), text: None })
 }

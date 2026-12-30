@@ -25,17 +25,17 @@ const BUTTON: f32 = 28.0;
 const CHEVRON: f32 = 16.0;
 const GAP: f32 = 2.0;
 
-/// The tab takes the place of the title. The details card already offers editors and scripts.
+/// The tab takes the place of the title. The details card already offers editors and scripts, and
+/// the bar has the right panel's button itself.
 pub fn tab_tools(app: &App, cx: &mut Cx<App>, reference: &ThreadRef, available: f32) -> Option<El> {
     let (thread, project) = crate::thread_and_project(app, reference)?;
     crate::dialogs(app);
-    let docked = t3_right_panel::is_docked(app, cx, reference);
     let compact = available < 480.0;
     let controls = if compact {
         let own = scripts::model::of_project(app, &reference.environment, project);
-        more(app, reference, project, &own, Width::Narrow, docked)
+        more(app, reference, project, &own, Width::Narrow, false)
     } else {
-        panels(app, reference, docked)
+        panels(app, reference, false)
     };
     let tools = row()
         .gap(6.0)
@@ -93,14 +93,14 @@ pub fn tools(
                     "panels-room",
                     !folds,
                     panels_width,
-                    panels(app, reference, docked),
+                    panels(app, reference, !docked),
                 ))
                 .child(fold(
                     app,
                     "more-room",
                     folds,
                     BUTTON,
-                    more(app, reference, project, &own, width, docked),
+                    more(app, reference, project, &own, width, !docked),
                 )),
         )
 }
@@ -155,7 +155,7 @@ fn more(
     project: &Arc<Project>,
     own: &[ProjectScript],
     width: Width,
-    docked: bool,
+    has_panel: bool,
 ) -> El {
     let button = Button::icon(Icon::Ellipsis, t(app, "More thread actions", &[]))
         .kind(ButtonKind::GhostMuted)
@@ -177,7 +177,7 @@ fn more(
             .placement(Placement::BottomEnd)
             .item(toggle(Icon::SquareMenu, DETAILS, TOGGLE_DETAILS, details))
             .item(toggle(Icon::PanelBottom, TERMINAL, TOGGLE_TERMINAL, t3_terminal::is_open(app)))
-            .maybe((!docked).then(|| toggle(Icon::PanelRight, PANEL, TOGGLE_PANEL, panel)))
+            .maybe(has_panel.then(|| toggle(Icon::PanelRight, PANEL, TOGGLE_PANEL, panel)))
             .separator();
         let menu = match width {
             Width::Narrow => scripts::fill(app, menu, reference, project, own).separator(),
@@ -203,7 +203,7 @@ pub fn details(app: &App, reference: &ThreadRef) -> El {
         .build(app)
 }
 
-fn panels(app: &App, reference: &ThreadRef, docked: bool) -> El {
+fn panels(app: &App, reference: &ThreadRef, has_panel: bool) -> El {
     let toggle = |icon: Icon, label: &str, command: &'static str, on: bool| {
         Button::icon(icon, t(app, label, &[]))
             .key(command)
@@ -221,5 +221,5 @@ fn panels(app: &App, reference: &ThreadRef, docked: bool) -> El {
         .gap(GAP)
         .child(details(app, reference))
         .child(toggle(Icon::PanelBottom, TERMINAL, TOGGLE_TERMINAL, t3_terminal::is_open(app)))
-        .children((!docked).then(|| toggle(Icon::PanelRight, PANEL, TOGGLE_PANEL, open)))
+        .children(has_panel.then(|| toggle(Icon::PanelRight, PANEL, TOGGLE_PANEL, open)))
 }

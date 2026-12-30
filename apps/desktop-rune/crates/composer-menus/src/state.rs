@@ -487,7 +487,6 @@ fn build(app: &App, thread: &ThreadRef, trigger: &Trigger) -> (Vec<Item>, String
 }
 
 pub fn disconnected(app: &mut App, environment: &t3_core::EnvironmentId) {
-    links::disconnected(app, environment);
     catalog::disconnected(app, environment);
     for (thread, menu) in &mut app.get_mut::<Menus>().by_thread {
         if thread.environment == *environment {

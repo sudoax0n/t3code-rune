@@ -10,7 +10,9 @@ mod merge;
 mod people;
 mod stack;
 mod summary;
+mod threads;
 
+pub use checks::check_rows;
 pub use menu::copy_number;
 
 use rune::{Color, Cx, El, ScrollPos, ScrollSpec, Spring, SpringPair, Tx, col, el, row, text};
@@ -130,6 +132,11 @@ pub fn stat(app: &App, additions: u32, deletions: u32) -> El {
         .child(part(format!("-{deletions}"), c.error))
 }
 
+pub fn layer_mark(app: &App, layer: &crate::wire::Layer) -> (Icon, Color) {
+    let (glyph, color, _) = state_mark(app, layer.state, layer.is_draft);
+    (glyph, color)
+}
+
 pub fn state_mark(app: &App, state: State, draft: bool) -> (Icon, Color, &'static str) {
     let c = &app.colors;
     match state {
@@ -180,7 +187,8 @@ fn content(app: &App, cx: &mut Cx<App>, key: &Key, width: f32) -> El {
         // Keeping the outgoing tab alive can break layout rollback when the dock becomes a sheet.
         .transition(motion::swap().springs(SpringPair::new(motion::CONTROL, Spring::NONE)))
         .child(body);
-    let review = t3_pr_code::review_button(app, cx, &key.environment, &key.url);
+    let review =
+        t3_pr_code::review_button(app, cx, &key.environment, &key.url, comments::follow_up(&scene));
     col()
         .w_full()
         .grow(1.0)
@@ -278,6 +286,9 @@ fn scroller(scene: &Scene, name: &str, content: El) -> El {
     let key = scene.key.clone();
     let watch = move |app: &mut App, at: ScrollPos, tx: &mut Tx| {
         let Some(pr) = state::pr_mut(app, &key) else { return };
+        if at.source == rune::ScrollSource::Direct {
+            pr.pending = None;
+        }
         let (offset, room) = (at.offset[1], at.max[1]);
         let next = if pr.condensed { offset > 4.0 } else { offset > 48.0 && room > FOLD };
         if next != pr.condensed {
@@ -364,6 +375,16 @@ fn tab_bar(scene: &Scene, shown: Tab) -> El {
 
 /// Markdown someone wrote, no wider than is comfortable to read.
 pub fn prose(scene: &Scene, cx: &mut Cx<App>, key: &str, body: &str) -> El {
+    prose_with_tasks(scene, cx, key, body, None)
+}
+
+fn prose_with_tasks(
+    scene: &Scene,
+    cx: &mut Cx<App>,
+    key: &str,
+    body: &str,
+    tasks: Option<t3_markdown::TaskChange>,
+) -> El {
     let thread = crate::handoff::beside(scene.app, scene.key);
     // The panel moves between the dock and a sheet. Retaining its old Markdown subtrees
     // across those moves can break Rune's layout rollback when a dialog opens.
@@ -373,7 +394,7 @@ pub fn prose(scene: &Scene, cx: &mut Cx<App>, key: &str, body: &str) -> El {
         repository: Some(&detail.repository),
         ..Page::new(&detail.provider, &detail.url, &scene.key.environment)
     };
-    let words = t3_markdown::preview(scene.app, cx, key, body, thread.as_ref(), &page);
+    let words = t3_markdown::preview(scene.app, cx, key, body, thread.as_ref(), &page, tasks);
     el().w_full().max_w(680.0).child(words)
 }
 

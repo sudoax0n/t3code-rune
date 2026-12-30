@@ -11,6 +11,7 @@ pub fn run(title: &'static str, size: (f32, f32), setup: fn(&mut App), feature: 
     let app = rune::App::new(AppSpec::new(title, size, App::default, view)).on_key_capture(
         |app: &mut App, key: &KeyEvent, tx: &mut Tx| app.on_key.is_some_and(|f| f(app, key, tx)),
     );
+    let app = app.on_modifiers(|app, mods, tx| app.emit(tx, mods));
     let handle = app.handle();
     app.init(move || {
         let mut app = App { handle: Some(handle), ..App::default() };

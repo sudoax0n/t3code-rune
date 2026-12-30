@@ -100,6 +100,38 @@ fn text(rt: &Runtime<App>) -> &str {
 }
 
 #[test]
+fn preview_reads_unsaved_text_and_preserves_the_draft() {
+    let app = rune::App::new(AppSpec::new("Editor", SIZE, App::default, |app: &App, cx| {
+        let edit = app.get::<Editing>();
+        let area = t3_ui::text_area(&edit.text, "Comment", 3, 6).autofocus();
+        let field = Field { key: "edit".into(), edit: &edit.text, area, scope: None, above: false };
+        let editor = field.editor(
+            app,
+            edit.preview,
+            false,
+            |app| Some(app.get_mut::<Editing>()),
+            |body| el().key(format!("preview-{body}")),
+            |_, _, _| false,
+        );
+        app.compose(el().w_full().h_full().child(editor), cx)
+    }));
+    let mut rt = app.headless_runtime(SIZE, Env::default());
+    t3_ui::register(&mut rt.state);
+    rt.state.insert(Editing::new("**one**".into()));
+    frames(&mut rt);
+    write(&mut rt, " two");
+    let draft = rt.state.get::<Editing>().text.text.clone();
+    assert_eq!(draft, "**one** two");
+    rt.click("segment1");
+    frames(&mut rt);
+    assert!(rt.elements().iter().any(|it| it.key.as_deref() == Some("preview-**one** two")));
+    rt.click("segment0");
+    frames(&mut rt);
+    assert!(!rt.state.get::<Editing>().preview);
+    assert_eq!(rt.state.get::<Editing>().text.text, draft);
+}
+
+#[test]
 fn the_keyboard_picks_a_person_and_leaves_other_keys_to_the_field() {
     let mut rt = window();
     write(&mut rt, "cc @");

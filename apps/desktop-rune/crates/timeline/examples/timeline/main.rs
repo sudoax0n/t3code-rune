@@ -6,11 +6,14 @@
 //! then writes to 60 times a second. `command`, `works`, `you` and `asked` are the long thread after
 //! its turn, with work and children that go on (see `after.rs`). `missing`, `signed-out`,
 //! `signed-out-cli`, `failed`, `unsupported` and `broken` are what is wrong with its agent.
+//! `snoozed`, `settled` and `woke` show the thread status at the end of the conversation.
 //! With `bulk`, `OLDER=1` leaves the history to load page by page, and `GROW=1` adds a message a
 //! second instead of writing. `BACK=1` leaves the thread for another after 4 s and returns.
 //! `MEASURE=1` opens no window and prints how long frames take.
 //! `SHOW=bulk MEASURE=append` times streamed text updates separately from drawing frames.
 //! `T3_MODE=light` draws it on the light theme.
+//! `loading` and `syncing` leave the message stream pending, without and with cached messages.
+//! `sync-error` keeps saved messages visible after the stream fails.
 //! `REVEAL=<item id>` jumps to an item, and `STREAM=1` writes to the long thread.
 
 mod after;
@@ -78,6 +81,7 @@ fn setup(app: &mut App) {
     let thread = match show.as_str() {
         "home" => return,
         "asking" => shown.asking,
+        "loading" => ThreadRef { thread: "issue".into(), ..shown.long },
         "empty" | "setup" => ThreadRef { thread: "empty".into(), ..shown.long },
         _ => shown.long,
     };
@@ -92,7 +96,7 @@ fn setup(app: &mut App) {
         };
         app.environments.insert(thread.environment.clone(), connected);
     }
-    if after::shows(&show) {
+    if after::shows(&show) || matches!(show.as_str(), "loading" | "syncing" | "sync-error") {
         after::connect(app, &thread);
     }
     if let Some(problem) = agent::problem(&show) {
@@ -289,4 +293,51 @@ fn the_lines_at_the_end_stop_the_work_and_open_who_waits() {
     assert_eq!(command["type"], "run.interrupt");
     assert_eq!(command["runId"], "long-run");
     assert_eq!(command["holdQueue"], true);
+}
+
+#[test]
+fn the_thread_status_action_targets_the_open_thread() {
+    use rune::{AppSpec, Env};
+
+    for (show, command) in
+        [("snoozed", "thread.unsnooze"), ("settled", "thread.unsettle"), ("woke", "thread.visit")]
+    {
+        let size = (390.0, 640.0);
+        let scene = rune::App::new(AppSpec::new("Timeline", size, App::default, view));
+        let handle = scene.handle();
+        let mut rt = scene.headless_runtime(size, Env::default());
+        rt.state.handle = Some(handle.clone());
+        register(&mut rt.state);
+        let thread = fixtures::fill(&mut rt.state).long;
+        let commands = after::connect(&mut rt.state, &thread);
+        handle.update(move |app, tx| {
+            app.emit(tx, Connected(thread.environment.clone()));
+            after::leave(app, tx, &thread, show);
+            app.emit(tx, Navigate(Route::Thread(thread)));
+        });
+        for _ in 0..30 {
+            rt.frame(0.016);
+        }
+        let set_access = |scope: &'static str| {
+            handle.update(move |app, tx| {
+                t3_settings_connections::set_demo_permissions(app, fixtures::ENVIRONMENT, &[scope]);
+                app.emit(
+                    tx,
+                    t3_settings_connections::PermissionsChanged(fixtures::ENVIRONMENT.into()),
+                );
+                tx.instant();
+            });
+        };
+        set_access("orchestration:read");
+        rt.frame(0.016);
+        assert!(rt.find("thread-status-action").is_none(), "{show}");
+        set_access("orchestration:operate");
+        rt.frame(0.016);
+        rt.click("thread-status-action");
+        rt.frame(0.016);
+        let sent = commands.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(sent["type"], command);
+        assert_eq!(sent["threadId"], "long");
+        assert!(rt.find("thread-status-action").is_none());
+    }
 }

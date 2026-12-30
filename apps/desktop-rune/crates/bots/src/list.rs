@@ -374,6 +374,9 @@ fn thread_list(app: &App, at: &BotRef, sessions: &[Shown]) -> El {
 
 /// Goes to the page from anywhere.
 pub fn go_to(app: &mut App, tx: &mut Tx, at: BotRef) {
+    if !crate::enabled(app, &at.environment) {
+        return;
+    }
     crate::data::select(app, tx, at);
     if !matches!(app.route, Route::Page("bots")) {
         app.emit(tx, intent::Navigate(Route::Page("bots")));

@@ -11,6 +11,9 @@ use t3_requests::pasted::Keys;
 
 pub(crate) struct Draft {
     pub edit: TextEdit,
+    /// A peer lookup or transcript download belongs to this draft only.
+    pub pending_threads: std::collections::HashSet<t3_store::Id>,
+    pub preview: Option<crate::chips::Preview>,
     /// Records of the context chips in the text.
     pub contexts: Vec<Value>,
     /// Why the last message did not go.
@@ -18,6 +21,7 @@ pub(crate) struct Draft {
     pub background_refusal: bool,
     /// The next message starts a fresh session.
     pub fresh: bool,
+    pub keep_history: bool,
     /// The message shown from the history: its id, and the text as the editor holds it.
     pub recalled: Option<(t3_store::Id, String)>,
     pub unsaved: bool,
@@ -31,10 +35,13 @@ impl Draft {
     pub fn new(prompt: &str, contexts: Vec<Value>, rich: bool) -> Self {
         Self {
             edit: editor(markdown::parse(prompt, rich), rich),
+            preview: None,
             contexts,
+            pending_threads: Default::default(),
             error: None,
             background_refusal: false,
             fresh: false,
+            keep_history: false,
             recalled: None,
             unsaved: false,
             keys: Keys::default(),
@@ -189,6 +196,18 @@ mod tests {
         assert_eq!(spliced("- one\n- two", 3..3, " **b**\nc").prompt(), "- one **b**\nc\n- two");
         assert_eq!(spliced("```\nx\n```", 5..5, "**y**\nz").prompt(), "```\nx**y**\nz\n```");
         assert_eq!(spliced("see @a/b.rs now", 0..3, "read").prompt(), "read @a/b.rs now");
+    }
+
+    #[test]
+    fn editing_a_citation_keeps_its_source_and_the_surrounding_draft() {
+        let link = "[Assistant quote](t3-citation://v1/e/t/m?text=two+words&start=0&end=9&prefix=&suffix=)";
+        let original = format!("Why {link} here?");
+        let updated = link.replace("suffix=", "suffix=&comment=check+this");
+        let mut draft = spliced(&original, 4..13, &updated);
+        assert_eq!(draft.edit.text.as_str(), "Why check this here?");
+        assert_eq!(draft.prompt(), format!("Why {updated} here?"));
+        draft.edit.undo();
+        assert_eq!(draft.prompt(), original);
     }
 
     #[test]

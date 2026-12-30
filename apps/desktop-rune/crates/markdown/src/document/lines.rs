@@ -15,14 +15,14 @@ pub fn line_prefix(line: &str) -> (usize, bool, bool) {
                 quoted = true;
                 1
             }
-            [b'-' | b'*' | b'+', b' ', ..] if !is_rule(rest) => {
+            [b'-' | b'*' | b'+', b' ' | b'\t', ..] if !is_rule(rest) => {
                 marked = true;
                 2
             }
             bytes
                 if (1..10).contains(&digits)
                     && matches!(bytes.get(digits), Some(b'.' | b')'))
-                    && bytes.get(digits + 1) == Some(&b' ') =>
+                    && matches!(bytes.get(digits + 1), Some(b' ' | b'\t')) =>
             {
                 marked = true;
                 digits + 2

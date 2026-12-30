@@ -91,7 +91,7 @@ wire! {
         pub checks: Vec<Check>,
         pub capabilities: PullCapabilities,
         pub viewer_permissions: PullPermissions,
-        /// Absent means the host did not say, which allows every method.
+        /// Only methods the repository explicitly allows can be offered.
         pub merge_capabilities: Option<BTreeMap<String, bool>>,
         pub unresolved_threads_block_merge: bool,
     }

@@ -17,11 +17,9 @@ const INSET: f32 = 16.0;
 
 /// The box around a group of settings: one soft fill that reads on any surface, without an edge.
 pub fn settings_card(app: &App) -> El {
-    col().w_full().radius(12.0).fill(app.colors.text.alpha(if app.colors.is_dark() {
-        0.05
-    } else {
-        0.035
-    }))
+    const RADIUS: f32 = 12.0;
+    let fill = app.colors.text.alpha(if app.colors.is_dark() { 0.05 } else { 0.035 });
+    col().w_full().radius(RADIUS).clip_rounded(RADIUS).fill(fill)
 }
 
 /// The colour of a line on a [`settings_card`], where the theme's own hairline would not show.
@@ -56,7 +54,12 @@ pub fn settings_menu_button(
 
 /// The name of a group of settings, for groups that are not a [`SettingsSection`].
 pub fn settings_label(app: &App, label: impl Into<String>) -> El {
-    text(label.into()).font(font::ROW_MEDIUM).color(app.colors.text_muted).truncate()
+    text(label.into())
+        .font(font::ROW_MEDIUM)
+        .color(app.colors.text_muted)
+        .truncate()
+        .role("heading")
+        .level(2)
 }
 
 /// A titled group of [`SettingsRow`]s in one card.
@@ -232,7 +235,7 @@ impl SettingsRow {
         let reset = self.reset.map(|reset| {
             Button::icon(Icon::Undo2, format!("Reset {} to default", self.title))
                 .key(format!("{}-reset", self.key))
-                .size(ButtonSize::Micro)
+                .size(ButtonSize::Xs)
                 .tooltip("Reset to default")
                 .tooltip_side(Side::Top)
                 .on_press(reset)
@@ -250,11 +253,16 @@ impl SettingsRow {
                 .gap(2.0)
                 .min_w(0.0)
                 .child(title)
-                .children(self.description.map(|line| {
+                .children(self.description.clone().map(|line| {
                     text(line).font(font::SMALL).color(c.text_muted).max_w(560.0).wrap()
                 }))
                 .children(self.status);
-        let control = self.control.map(|control| match self.locked {
+        // What the row says about its control is read with it.
+        let control = self.control.map(|control| match self.description {
+            Some(line) => control.append_control_description(line),
+            None => control,
+        });
+        let control = control.map(|control| match self.locked {
             Some(reason) => row()
                 .items_center()
                 .focusable(true)

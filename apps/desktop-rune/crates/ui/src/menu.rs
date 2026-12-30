@@ -13,20 +13,20 @@ use crate::{font, motion};
 /// One thing a menu can do.
 #[must_use]
 pub struct MenuItem {
-    label: String,
-    key: Option<String>,
-    icon: Option<Icon>,
-    brand: Option<Brand>,
-    lead: Option<El>,
-    detail: Option<String>,
-    shortcut: Option<String>,
-    danger: bool,
-    checked: Option<bool>,
-    radio: Option<bool>,
-    disabled: Option<Option<String>>,
-    keep_open: bool,
-    submenu: Option<Menu>,
-    select: Option<Handler>,
+    pub(crate) label: String,
+    pub(crate) key: Option<String>,
+    pub(crate) icon: Option<Icon>,
+    pub(crate) brand: Option<Brand>,
+    pub(crate) lead: Option<El>,
+    pub(crate) detail: Option<String>,
+    pub(crate) shortcut: Option<String>,
+    pub(crate) danger: bool,
+    pub(crate) checked: Option<bool>,
+    pub(crate) radio: Option<bool>,
+    pub(crate) disabled: Option<Option<String>>,
+    pub(crate) keep_open: bool,
+    pub(crate) submenu: Option<Menu>,
+    pub(crate) select: Option<Handler>,
 }
 
 impl MenuItem {
@@ -171,7 +171,7 @@ impl MenuItem {
     }
 }
 
-enum Entry {
+pub(crate) enum Entry {
     Item(MenuItem),
     Separator,
     Label(String),
@@ -181,10 +181,10 @@ enum Entry {
 /// What [`menu`] and [`context_menu`] hand their closure to fill.
 #[must_use]
 pub struct Menu {
-    entries: Vec<Entry>,
+    pub(crate) entries: Vec<Entry>,
     placement: Placement,
     min_width: f32,
-    max_width: f32,
+    pub(crate) max_width: f32,
 }
 
 impl Default for Menu {
@@ -301,7 +301,7 @@ pub fn menu(app: &App, key: &str, trigger: El, fill: impl FnOnce(Menu) -> Menu) 
         });
     show(app, inner, |layer| {
         let trigger = kit.build(&app.kit, layer);
-        grow_from_trigger(layer);
+        fade_popups(layer);
         trigger
     })
 }
@@ -323,7 +323,7 @@ pub fn context_menu(app: &App, key: &str, area: El, fill: impl FnOnce(Menu) -> M
             .on_close_tx(move |app: &mut App, tx: &mut Tx| crate::state::close(app, tx, &closing));
         show(app, inner, |layer| {
             kit.build_overlay(&app.kit, layer);
-            grow_from_trigger(layer);
+            fade_popups(layer);
         });
     }
     let key = key.to_owned();
@@ -340,11 +340,11 @@ pub fn open_menu_at(app: &mut App, tx: &mut Tx, key: &str, point: [f32; 2]) {
     crate::state::open(app, tx, key);
 }
 
-/// The kit shows popups at once; the app's grow out of what opened them.
-pub(crate) fn grow_from_trigger(layer: &mut Vec<El>) {
+pub(crate) fn fade_popups(layer: &mut Vec<El>) {
     let popups = std::mem::take(layer);
-    layer
-        .extend(popups.into_iter().map(|popup| motion::grow_from_anchor(popup).animated_changes()));
+    layer.extend(
+        popups.into_iter().map(|popup| popup.transition(motion::overlay()).animated_changes()),
+    );
 }
 
 /// The fill, border and shadow shared by everything that floats.

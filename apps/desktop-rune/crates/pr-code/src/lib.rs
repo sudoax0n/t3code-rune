@@ -5,6 +5,7 @@
 //! and address, and load what they need when they appear.
 
 mod act;
+pub mod anchor;
 mod compose;
 mod drafts;
 mod find;
@@ -62,17 +63,49 @@ pub fn has_guide_tab(app: &App, environment: &EnvironmentId) -> bool {
 
 /// The floating button that opens the comment and review form. Place it over the page's bottom
 /// right corner; empty where nothing can be written.
-pub fn review_button(app: &App, cx: &mut Cx<App>, environment: &EnvironmentId, url: &str) -> El {
-    review::button(app, cx, &Key::new(environment, url))
+pub fn review_button(
+    app: &App,
+    cx: &mut Cx<App>,
+    environment: &EnvironmentId,
+    url: &str,
+    follow_up: Option<t3_ui::Button>,
+) -> El {
+    review::button(app, cx, &Key::new(environment, url), follow_up)
+}
+
+/// Starts posting the current comment. When started, reports whether it was posted
+/// after saving the remaining draft, so a follow-up can fail independently.
+pub fn post_comment(
+    app: &mut App,
+    environment: &EnvironmentId,
+    url: &str,
+    done: impl FnOnce(&mut App, &mut Tx, bool) + Send + 'static,
+) -> bool {
+    act::post_comment(app, &Key::new(environment, url), done)
 }
 
 /// Scrolls the code tab to a file, loading more of the diff if it has to.
 pub fn reveal_file(app: &mut App, tx: &mut Tx, environment: &EnvironmentId, url: &str, path: &str) {
     let key = Key::new(environment, url);
-    let review = app.get_mut::<PrCode>().reviews.entry(key.clone()).or_default();
-    review.code.wanted = Some(path.to_owned());
-    if state::shape(app, &key).hide_tests && order::is_test(path) {
-        state::hide_tests(app, &key, false);
+    let review = load::review_for(app, &key);
+    review.code.wanted = Some(state::Wanted::Path(path.to_owned()));
+    load::reveal_wanted(app, tx, &key);
+}
+
+/// Follows the commit and file named in a link when the diff becomes available.
+pub fn follow(
+    app: &mut App,
+    tx: &mut Tx,
+    environment: &EnvironmentId,
+    url: &str,
+    commit: Option<String>,
+    file: Option<anchor::FileAnchor>,
+) {
+    let key = Key::new(environment, url);
+    load::select_commit(app, tx, &key, commit);
+    if let Some(review) = state::find_mut(app, &key) {
+        review.code.wanted =
+            file.map(|file| state::Wanted::Link { file, scrolled: Default::default() });
     }
     load::reveal_wanted(app, tx, &key);
 }
@@ -86,7 +119,6 @@ pub fn select_commit(
     commit: Option<&str>,
 ) {
     let key = Key::new(environment, url);
-    app.get_mut::<PrCode>().reviews.entry(key.clone()).or_default();
     load::select_commit(app, tx, &key, commit.map(str::to_owned));
 }
 
@@ -105,11 +137,13 @@ pub struct ShowGuide {
 /// Work for an agent: what to ask it, and labelled text to attach.
 #[derive(Clone, Debug, Default)]
 pub struct Task {
+    /// Only fixes need the pull request branch checked out.
+    pub checkout: bool,
     pub prompt: String,
     pub context: Vec<(String, String)>,
 }
 
-/// Opens a thread on the pull request at this address and hands it the task.
+/// Opens a draft or a checkout for the pull request at this address.
 pub type HandOff = fn(&mut App, &mut Tx, &EnvironmentId, &str, Task);
 
 /// Says how to start a thread on a pull request when none is open beside it. Until this is

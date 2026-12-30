@@ -14,14 +14,14 @@ use super::{held, held_mut};
 use crate::data::{BotRef, ask, bot};
 use crate::{clock, copy};
 
-const DIALOG: &str = "bot-routine";
+pub(super) const DIALOG: &str = "bot-routine";
 const TITLE: usize = 200;
 const PROMPT: usize = 20_000;
 const EVERY: &str = "interval";
 const AT: &str = "fixed_time";
 
 pub struct Adding {
-    of: Option<BotRef>,
+    pub(super) of: Option<BotRef>,
     title: TextEdit,
     prompt: TextEdit,
     mode: &'static str,

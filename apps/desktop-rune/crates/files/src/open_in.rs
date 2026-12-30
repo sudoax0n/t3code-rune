@@ -192,6 +192,13 @@ fn preferred(app: &App, editors: &[&'static Editor]) -> Option<&'static Editor> 
     saved.or_else(|| editors.first()).copied()
 }
 
+/// The saved editor or the first available editor, excluding the file manager.
+pub fn preferred_editor(app: &App, environment: &str) -> Option<&'static Editor> {
+    let mut choices = editors(app, environment);
+    choices.retain(|editor| !editor.is_file_manager());
+    preferred(app, &choices)
+}
+
 /// The file manager only shows a file in its folder, which not every server can ask it to.
 fn can_open(app: &App, target: &Target, editor: &Editor) -> bool {
     let reveals = || {

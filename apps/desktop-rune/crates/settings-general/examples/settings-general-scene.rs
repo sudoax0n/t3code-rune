@@ -23,6 +23,7 @@ fn setup(app: &mut App) {
     let served = std::env::var_os("T3_URL").is_some();
     if served {
         t3_backend::register(app);
+        t3_settings_connections::register(app);
     } else {
         t3_store::fixtures::fill(app);
     }

@@ -57,6 +57,7 @@ pub fn start_comment(app: &mut App, tx: &mut Tx, key: &Key, place: Place, range:
     let drawn = patch::place(&file.diff, patch::side(side), line, unified);
     let renamed = file.diff.old_path.as_deref().filter(|old| *old != file.path());
     review.notes.draft = Some(LineDraft {
+        recording: t3_store::new_id(),
         place,
         path: file.path().to_owned(),
         old_path: renamed.map(str::to_owned),
@@ -252,7 +253,7 @@ pub fn save_edit(app: &mut App, key: &Key) {
     let Some((id, text)) = find(app, key).and_then(|review| review.notes.editing.as_ref()) else {
         return;
     };
-    let (id, body) = (id.clone(), text.text.trim().to_owned());
+    let (id, body) = (id.clone(), text.text.text.trim().to_owned());
     if body.is_empty() {
         return;
     }
@@ -402,34 +403,79 @@ pub fn submit(app: &mut App, key: &Key, popup: String) {
     });
 }
 
-pub fn post_comment(app: &mut App, key: &Key, popup: String) {
-    let Some(review) = find_mut(app, key).filter(|review| !review.sending) else { return };
+pub fn post_comment(
+    app: &mut App,
+    key: &Key,
+    done: impl FnOnce(&mut App, &mut Tx, bool) + Send + 'static,
+) -> bool {
+    let Some(review) = find_mut(app, key) else { return false };
     let body = review.drafts.comment.text.trim().to_owned();
-    if body.is_empty() {
-        return;
+    if body.is_empty() || review.sending || !review.can_comment() || review.reference.is_none() {
+        return false;
     }
     review.sending = true;
     ask(app, key, "pullRequests.comment", json!({ "body": body }), move |app, tx, key, answer| {
-        let answer: Result<Value, String> = answer;
-        let Some(review) = find_mut(app, key) else { return };
-        review.sending = false;
-        match answer {
-            Ok(_) => {
-                if review.drafts.comment.text.trim() == body {
-                    review.drafts.comment = TextEdit::default();
-                }
-                drafts::save(app, key);
-                close_popup(app, tx, &popup);
-                refresh_activity(app, key);
-            }
-            Err(error) => failed(app, tx, "Could not post the comment", &error),
-        }
+        finish_comment(app, tx, key, &body, answer, done);
     });
+    true
+}
+
+fn finish_comment(
+    app: &mut App,
+    tx: &mut Tx,
+    key: &Key,
+    body: &str,
+    answer: Result<Value, String>,
+    done: impl FnOnce(&mut App, &mut Tx, bool),
+) {
+    let Some(review) = find_mut(app, key) else { return };
+    review.sending = false;
+    let posted = answer.is_ok();
+    match answer {
+        Ok(_) => {
+            let visible = review.mounts > 0;
+            if review.drafts.comment.text.trim() == body {
+                review.drafts.comment = TextEdit::default();
+            }
+            drafts::save(app, key);
+            if visible {
+                close_popup(app, tx, crate::review::POPUP);
+            }
+            refresh_activity(app, key);
+        }
+        Err(error) => failed(app, tx, "Could not post the comment", &error),
+    }
+    done(app, tx, posted);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn posted_comment_is_cleared_before_a_follow_up_can_fail() {
+        let mut app = App::default();
+        crate::register(&mut app);
+        let key = Key::new(&"local".into(), "https://github.com/acme/atlas/pull/1");
+        let review = app.get_mut::<crate::state::PrCode>().reviews.entry(key.clone()).or_default();
+        review.drafts.comment = TextEdit::new("  Duplicate  ");
+        review.sending = true;
+        let mut follow_up = false;
+        finish_comment(
+            &mut app,
+            &mut Tx::default(),
+            &key,
+            "Duplicate",
+            Ok(Value::Null),
+            |app, _, posted| {
+                follow_up = posted;
+                let review = find(app, &key).unwrap();
+                assert!(!review.sending);
+                assert!(review.drafts.comment.text.is_empty());
+            },
+        );
+        assert!(follow_up);
+    }
 
     #[test]
     fn a_reaction_joins_and_leaves_the_count() {

@@ -30,7 +30,7 @@ impl Shared {
 }
 
 /// Where the socket thread leaves frames. Never blocks on decoding.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct FrameSink(Arc<Shared>);
 
 impl FrameSink {

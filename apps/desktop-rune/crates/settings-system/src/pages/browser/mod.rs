@@ -50,6 +50,8 @@ const PRESETS: [(&str, &str, f64, f64); 17] = [
 
 pub fn register(app: &mut App) {
     setup::register(app);
+    #[cfg(any(target_os = "macos", windows))]
+    profiles::register(app);
 }
 
 pub fn view(app: &App, _: &mut Cx<App>) -> El {

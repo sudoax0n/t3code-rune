@@ -15,7 +15,7 @@ use super::answer::{self, Answer, Ask, Banner, Waiting};
 use super::gate::Kind;
 use super::{From, Notice, Notices, Pending};
 
-const TOAST: &str = "thread-notice";
+pub(super) const TOAST: &str = "thread-notice";
 
 pub fn configure(app: rune::App<App>) -> rune::App<App> {
     if rune::is_headless() {
@@ -70,8 +70,14 @@ fn is_on_screen(app: &App, thread: &ThreadRef) -> bool {
 pub(super) fn is_told(app: &App, thread: &ThreadRef, request: &str) -> bool {
     let all = app.get::<Notices>();
     let pending = all.pending.get(thread).and_then(|pending| pending.request.as_deref());
-    let waits = |waiting: &Waiting| &*waiting.request == request && waiting.banner.pet.is_some();
-    pending == Some(request) || all.waiting.iter().any(waits) || notices::is_asking(app, request)
+    let waits = |waiting: &Waiting| {
+        waiting.banner.thread == *thread
+            && &*waiting.request == request
+            && waiting.banner.pet.is_some()
+    };
+    pending == Some(request)
+        || all.waiting.iter().any(waits)
+        || notices::is_asking(app, thread, request)
 }
 
 fn title(kind: Kind, status: ThreadStatus) -> &'static str {
@@ -87,6 +93,10 @@ fn title(kind: Kind, status: ThreadStatus) -> &'static str {
 
 pub(super) fn present(app: &mut App, tx: &mut Tx, notice: Notice) {
     let Notice { thread, kind, visited, request, from } = notice;
+    // Requests can cut through quiet mode and a delayed completion may outlive the filter.
+    if !t3_sidebar_chrome::scope(app).contains_thread(app, &thread) {
+        return;
+    }
     let settings = client::settings(app);
     // Only toasts have their own setting. This one quiets finished turns everywhere else.
     let quiet = kind == Kind::Completion && settings.notifications_only_when_needed;
@@ -139,7 +149,11 @@ pub(super) fn present(app: &mut App, tx: &mut Tx, notice: Notice) {
 /// Under the bot's name and pet. What it asks is answered by the same rules as in any thread: a
 /// notification says no, and yes needs the app, where all of the request shows.
 fn post_from_bot(app: &mut App, thread: ThreadRef, visited: Option<Timestamp>, news: &News) {
-    let detail = news.detail(app);
+    // Keep raw provider errors and approval commands out of system banners.
+    let detail = match news.need {
+        Some(Need::Question | Need::Card) => news.detail(app),
+        _ => None,
+    };
     let body = news.summary(app);
     let pet = Some(news.pet.clone());
     let mut banner = Banner { thread, title: news.name.clone(), body, visited, pet };
@@ -250,11 +264,16 @@ fn title_of_badge(app: &App, count: u32) -> String {
 
 fn withdraw(app: &mut App, thread: &ThreadRef) {
     let notices = app.get_mut::<Notices>();
+    let cancelled =
+        notices.waiting.extract_if(.., |waiting| waiting.banner.thread == *thread).count();
     if let Some(pending) = notices.pending.remove(thread) {
         rune_notify::remove(&[&pending.id]);
     }
     if notices.badged.remove(thread) {
         show_badge(app);
+    }
+    for _ in 0..cancelled {
+        t3_store::close_thread(app, thread);
     }
 }
 
@@ -277,6 +296,9 @@ pub(super) fn visited(app: &mut App, thread: &ThreadRef, at: Option<Timestamp>) 
 pub(super) fn forget_all(app: &mut App) {
     let notices = app.get_mut::<Notices>();
     let pending = std::mem::take(&mut notices.pending);
+    for waiting in std::mem::take(&mut notices.waiting) {
+        t3_store::close_thread(app, &waiting.banner.thread);
+    }
     let ids: Vec<&str> = pending.values().map(|pending| pending.id.as_str()).collect();
     if !ids.is_empty() {
         rune_notify::remove(&ids);

@@ -6,6 +6,7 @@
 
 mod card;
 mod chips;
+pub mod clipboard;
 mod drag;
 mod edit;
 mod queue;

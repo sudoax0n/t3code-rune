@@ -32,6 +32,17 @@
         <string>t3code</string>
       </array>
     </dict>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>Web links</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>http</string>
+        <string>https</string>
+      </array>
+    </dict>
   </array>
   <key>CFBundleDocumentTypes</key>
   <array>
@@ -45,6 +56,18 @@
       <key>LSItemContentTypes</key>
       <array>
         <string>public.folder</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>HTML document</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.html</string>
       </array>
     </dict>
   </array>

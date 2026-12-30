@@ -21,15 +21,30 @@ const INDENT: f32 = 20.0;
 const ROW: f32 = 44.0;
 const TINY: rune::TextStyle = font::TINY.features("'tnum' 1");
 
-/// Every agent `thread` started and what each is doing. Fills its parent.
-pub fn subagents_panel(app: &App, _: &mut Cx<App>, thread: &ThreadRef, opened: &[ThreadRef]) -> El {
-    let store = app.get::<Store>();
+fn for_thread<'a>(store: &'a Store, thread: &'a ThreadRef) -> Overview<'a> {
     let detail = store.detail(thread);
     let shell = store.shell(&thread.environment);
     let runs = detail.map_or(&[][..], |detail| &detail.runs);
     let records = detail.map_or(&[][..], |detail| &detail.subagents);
     let threads = shell.into_iter().flat_map(|shell| shell.threads());
-    let overview = overview::overview(store, &thread.thread, runs, records, threads);
+    overview::overview(store, &thread.thread, runs, records, threads)
+}
+
+/// The same identities and activity the panel shows, including nested and remote agents.
+pub fn subagent_activity(store: &Store, thread: &ThreadRef) -> Vec<(String, bool)> {
+    let overview = for_thread(store, thread);
+    overview
+        .agents
+        .into_iter()
+        .chain(overview.under_members.into_values().flatten())
+        .map(|agent| (agent.key, agent.subtree_active))
+        .collect()
+}
+
+/// Every agent `thread` started and what each is doing. Fills its parent.
+pub fn subagents_panel(app: &App, _: &mut Cx<App>, thread: &ThreadRef, opened: &[ThreadRef]) -> El {
+    let store = app.get::<Store>();
+    let overview = for_thread(store, thread);
     if overview.agents.is_empty() {
         return nothing(app, thread);
     }

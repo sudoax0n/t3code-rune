@@ -6,7 +6,7 @@ use std::time::Duration;
 use rune::{TextEdit, Tx};
 use serde_json::{Value, json};
 use t3_core::{App, RpcError};
-use t3_prefs::{server, t};
+use t3_prefs::{server, t, ui_state};
 use t3_ui::{Toast, toast};
 
 use crate::logic;
@@ -45,19 +45,17 @@ pub fn merge_method(app: &App, key: &Key) -> Option<MergeMethod> {
     let detail = pr.detail.get()?;
     let allowed = logic::merge_methods(detail);
     let project = server::project_settings(app, &key.environment, &detail.project_id);
-    let project = project.pull_request_merge_method.map(|method| method.as_str());
-    let project = allowed.iter().copied().find(|method| Some(method.as_str()) == project);
-    let last = app.get::<state::Panels>().method;
-    let picks = [pr.method, project, last];
-    picks
+    let preferred = ui_state::merge_methods(app, project.pull_request_merge_method);
+    pr.method
         .into_iter()
-        .flatten()
-        .find(|method| allowed.contains(method))
+        .map(MergeMethod::as_str)
+        .chain(preferred)
+        .find_map(|name| allowed.iter().copied().find(|method| method.as_str() == name))
         .or_else(|| allowed.first().copied())
 }
 
 pub fn choose_method(app: &mut App, tx: &mut Tx, key: &Key, method: MergeMethod) {
-    app.get_mut::<state::Panels>().method = Some(method);
+    ui_state::set(app, ui_state::PULL_REQUEST_MERGE_METHOD, &method);
     if let Some(pr) = pr_mut(app, key) {
         pr.method = Some(method);
         pr.armed = None;
@@ -67,6 +65,34 @@ pub fn choose_method(app: &mut App, tx: &mut Tx, key: &Key, method: MergeMethod)
 
 pub fn run(app: &mut App, tx: &mut Tx, key: &Key, action: Action) {
     run_with(app, tx, key, action, json!({}), Failed::plain(action));
+}
+
+pub fn comment_and_run(app: &mut App, tx: &mut Tx, key: &Key, action: Action) {
+    let Some(panel) = pr(app, key) else { return };
+    if panel.is_busy(action.as_str()) || !panel.detail.get().is_some_and(|d| logic::can(d, action))
+    {
+        return;
+    }
+    let target = key.clone();
+    let started =
+        t3_pr_code::post_comment(app, &key.environment, &key.url, move |app, tx, posted| {
+            if let Some(panel) = pr_mut(app, &target) {
+                panel.busy.remove(action.as_str());
+            }
+            if posted {
+                let mut failed = Failed::plain(action);
+                failed.title = match action {
+                    Action::Close => "Comment posted, but could not close this pull request",
+                    _ => "Comment posted, but could not reopen this pull request",
+                };
+                state::load_activity(app, tx, &target);
+                run_with(app, tx, &target, action, json!({}), failed);
+            }
+        });
+    if started && let Some(panel) = pr_mut(app, key) {
+        panel.busy.insert(action.as_str().to_owned(), false);
+        tx.animated();
+    }
 }
 
 pub fn update_branch(app: &mut App, tx: &mut Tx, key: &Key, method: UpdateMethod) {
@@ -306,14 +332,152 @@ pub fn save_title(app: &mut App, tx: &mut Tx, key: &Key) {
 
 pub fn edit_body(app: &mut App, tx: &mut Tx, key: &Key) {
     let Some(pr) = pr_mut(app, key) else { return };
-    pr.body = pr.detail.get().map(|detail| TextEdit::new(detail.body.clone()));
+    pr.body = pr.detail.get().map(|detail| t3_pr_code::suggest::Editing::new(detail.body.clone()));
     tx.animated();
     tx.focus("pr-body-field", false);
 }
 
 pub fn save_body(app: &mut App, tx: &mut Tx, key: &Key) {
-    let edited = pr(app, key).and_then(|pr| pr.body.as_ref()).map(|edit| edit.text.clone());
+    let edited = pr(app, key).and_then(|pr| pr.body.as_ref()).map(|edit| edit.text.text.clone());
     let Some(body) = edited else { return };
+    update_body(app, tx, key, body);
+}
+
+pub fn toggle_task(
+    app: &mut App,
+    tx: &mut Tx,
+    key: &Key,
+    shown: &str,
+    offset: usize,
+    checked: bool,
+) {
+    let Some(pr) = pr_mut(app, key) else { return };
+    let Some(detail) = pr.detail.get() else { return };
+    if pr.body.is_some() || pr.is_busy(BODY) || !logic::can_edit(detail) {
+        return;
+    }
+    let current = pr.task_draft.as_deref().unwrap_or(&detail.body);
+    if current != shown && detail.body != shown {
+        return;
+    }
+    let Some(body) = task_body(current, offset, checked) else { return };
+    tx.animated();
+    if pr.task_draft.replace(body).is_none() {
+        save_tasks(app, tx, key, shown.to_owned());
+    }
+}
+
+// The host replaces the whole description. Even a strict detail read uses the server's
+// cache, so invalidate it first and stop if the description changed under the checkboxes.
+fn save_tasks(app: &mut App, tx: &mut Tx, key: &Key, base: String) {
+    let Some(pr) = pr(app, key) else { return };
+    let reference = pr.reference();
+    let payload = json!({ "reference": reference });
+    send(app, tx, key, "pullRequests.invalidate", payload, move |app, tx, key, result| {
+        if let Err(error) = result {
+            return task_failed(app, tx, key, error);
+        }
+        let fresh = merged(reference.clone(), json!({ "allowStale": false }));
+        send(app, tx, key, "pullRequests.detail", fresh, move |app, tx, key, result| {
+            write_tasks(app, tx, key, reference, base, result);
+        });
+    });
+}
+
+fn write_tasks(
+    app: &mut App,
+    tx: &mut Tx,
+    key: &Key,
+    reference: Value,
+    base: String,
+    result: Result<Value, RpcError>,
+) {
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => return task_failed(app, tx, key, error),
+    };
+    let Some(pr) = pr_mut(app, key) else { return };
+    let Some(body) = pr.task_draft.clone() else { return };
+    let fresh = serde_json::from_value::<Detail>(value).ok();
+    let unchanged = pr.detail.get().is_some_and(|shown| {
+        shown.body == base
+            && fresh.is_some_and(|d| d.url == shown.url && d.body == base && logic::can_edit(&d))
+    });
+    if pr.reference() != reference || !unchanged {
+        pr.task_draft = None;
+        let message = t(app, "The description changed. Review it and try again.", &[]);
+        toast(app, tx, Toast::error(message));
+        state::load_detail(app, tx, key);
+        return;
+    }
+    if body == base {
+        pr.task_draft = None;
+        return;
+    }
+    let payload = merged(reference, json!({ "body": body }));
+    send(app, tx, key, "pullRequests.update", payload, move |app, tx, key, result| {
+        if let Err(error) = result {
+            return task_failed(app, tx, key, error);
+        }
+        edit_detail(app, key, |detail| {
+            if detail.body == base {
+                detail.body.clone_from(&body);
+            }
+        });
+        let Some(pr) = pr_mut(app, key) else { return };
+        if pr.task_draft.as_ref() == Some(&body) {
+            pr.task_draft = None;
+        } else if pr.task_draft.is_some() {
+            save_tasks(app, tx, key, body);
+        }
+    });
+}
+
+#[test]
+fn a_second_click_edits_the_pending_description() {
+    let mut app = App::default();
+    state::register(&mut app);
+    let key = Key::new(&"home".into(), "https://github.com/acme/atlas/pull/482");
+    let detail = json!({
+        "body": "- [ ] one\n- [ ] two",
+        "capabilities": { "edit": { "changeRequest": true } },
+        "viewerPermissions": { "editChangeRequest": true }
+    });
+    state::seed(&mut app, &key, detail, json!({}), Value::Null, json!({}));
+    let first = "- [x] one\n- [ ] two";
+    pr_mut(&mut app, &key).unwrap().task_draft = Some(first.into());
+    toggle_task(&mut app, &mut Tx::default(), &key, first, first.rfind('[').unwrap(), true);
+    assert_eq!(pr(&app, &key).unwrap().task_draft.as_deref(), Some("- [x] one\n- [x] two"));
+}
+
+fn task_failed(app: &mut App, tx: &mut Tx, key: &Key, error: RpcError) {
+    if let Some(pr) = pr_mut(app, key) {
+        pr.task_draft = None;
+    }
+    say_failed(app, tx, "Could not save the description", REFUSED, &error);
+}
+
+fn task_body(shown: &str, offset: usize, checked: bool) -> Option<String> {
+    match (shown.get(offset..offset + 3)?, checked) {
+        ("[ ]" | "[~]", true) | ("[x]" | "[X]", false) => (),
+        _ => return None,
+    }
+    let mut body = shown.to_owned();
+    body.replace_range(offset + 1..offset + 2, if checked { "x" } else { " " });
+    Some(body)
+}
+
+#[test]
+fn only_changes_the_clicked_marker() {
+    let body = "<!-- [ ] -->\r\n- [ ] one\r\n- [ ] two";
+    let at = body.rfind('[').unwrap();
+    let done = task_body(body, at, true).unwrap();
+    assert_eq!(done, "<!-- [ ] -->\r\n- [ ] one\r\n- [x] two");
+    assert_eq!(task_body(&done, at, false).as_deref(), Some(body));
+    assert_eq!(task_body(&done, at, true), None);
+}
+
+fn update_body(app: &mut App, tx: &mut Tx, key: &Key, body: String) {
     let extra = json!({ "body": body });
     change(app, tx, key, BODY.into(), "pullRequests.update", extra, |app, tx, key, result| {
         match result {
@@ -334,7 +498,8 @@ const REFUSED: &str = "The host refused it. Check that you have write access to 
 
 pub fn edit_comment_text(app: &mut App, tx: &mut Tx, key: &Key, comment: &Comment) {
     if let Some(pr) = pr_mut(app, key) {
-        pr.comment = Some((comment.id.clone(), TextEdit::new(comment.body.clone())));
+        pr.comment =
+            Some((comment.id.clone(), t3_pr_code::suggest::Editing::new(comment.body.clone())));
         tx.animated();
         tx.focus(format!("comment-{}-field", comment.id), false);
     }
@@ -343,7 +508,7 @@ pub fn edit_comment_text(app: &mut App, tx: &mut Tx, key: &Key, comment: &Commen
 pub fn save_comment(app: &mut App, tx: &mut Tx, key: &Key, kind: CommentKind) {
     let Some((id, body)) = pr(app, key)
         .and_then(|pr| pr.comment.as_ref())
-        .map(|(id, edit)| (id.clone(), edit.text.clone()))
+        .map(|(id, edit)| (id.clone(), edit.text.text.clone()))
         .filter(|(_, body)| !body.trim().is_empty())
     else {
         return;
@@ -576,5 +741,41 @@ pub fn method_label(method: MergeMethod) -> &'static str {
         MergeMethod::Rebase => "Rebase and merge",
         MergeMethod::FastForward => "Fast-forward merge",
         MergeMethod::Merge | MergeMethod::Unknown => "Merge",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_selection_survives_restart_but_follows_the_project_default() {
+        let folder = std::env::temp_dir().join(&*t3_store::new_id());
+        let key = Key::new(&"here".into(), "https://github.com/acme/atlas/pull/1");
+        let open = || {
+            let mut app = App::default();
+            t3_prefs::register_in(&mut app, &folder);
+            state::register(&mut app);
+            let detail = json!({
+                "capabilities": { "mergeMethods": ["squash", "merge", "rebase"] },
+                "mergeCapabilities": { "merge": true, "squash": true, "rebase": true },
+            });
+            state::seed(&mut app, &key, detail, json!({}), Value::Null, json!({}));
+            app
+        };
+        let mut app = open();
+        assert_eq!(merge_method(&app, &key), Some(MergeMethod::Merge));
+        ui_state::set(&mut app, ui_state::PULL_REQUEST_MERGE_METHOD, &"invalid");
+        assert_eq!(merge_method(&app, &key), Some(MergeMethod::Merge));
+        choose_method(&mut app, &mut Tx::default(), &key, MergeMethod::Rebase);
+        assert!(pr(&app, &key).unwrap().busy.is_empty());
+        t3_prefs::flush(&app);
+        drop(app);
+        let reopened = open();
+        assert_eq!(merge_method(&reopened, &key), Some(MergeMethod::Rebase));
+        let project = Some(t3_prefs::types::MergeMethod::Squash);
+        assert!(ui_state::merge_methods(&reopened, project).eq(["squash", "rebase"]));
+        drop(reopened);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

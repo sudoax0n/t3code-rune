@@ -1,6 +1,6 @@
 //! What the timeline keeps between frames, and the rows it last worked out.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -61,6 +61,7 @@ pub enum Goal {
 
 #[derive(Default)]
 pub struct Timeline {
+    pub reader: crate::reader::Reader,
     pub open: Option<ThreadRef>,
     pub memories: HashMap<ThreadRef, Memory>,
     pub goal: Option<Goal>,
@@ -68,6 +69,7 @@ pub struct Timeline {
     pub catching_up: bool,
     /// A catch-up commit lands even an answer that is still streaming.
     pub snap_revision: Option<u64>,
+    pub sync: Cell<crate::sync::Status>,
     /// The end is out of sight.
     pub far: bool,
     pub near_top: bool,
@@ -76,6 +78,8 @@ pub struct Timeline {
     pub whole: Range<usize>,
     /// The row a jump landed on, while it is marked.
     pub marked: Option<Key>,
+    pub citation: Option<t3_core::citation::Citation>,
+    pub passage: Option<(Id, t3_thread_find::Marks)>,
     /// Rows that came in while the person watched, until they have risen into place.
     pub arrived: HashSet<Key>,
     /// Counts marks and arrivals, so only the last timer of each clears them.
@@ -106,13 +110,17 @@ impl Timeline {
     }
 
     pub fn forget_rows(&mut self) {
+        self.reader = crate::reader::Reader::default();
         *self.laid.borrow_mut() = None;
         self.visible = 0..0;
         self.whole = 0..0;
         self.arrived.clear();
         self.catching_up = false;
         self.snap_revision = None;
+        self.sync.set(crate::sync::Status::Idle);
         self.marked = None;
+        self.citation = None;
+        self.passage = None;
         self.pointed = None;
         self.far = false;
         self.near_top = false;

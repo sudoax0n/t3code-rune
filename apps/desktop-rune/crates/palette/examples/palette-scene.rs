@@ -118,5 +118,13 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
     } else {
         window
     };
+    let window = if app.route == Route::Home
+        && !t3_palette::is_open(app)
+        && let Some(composer) = app.slot(&Slot::Composer, cx)
+    {
+        window.child(col().grow(1.0)).child(composer)
+    } else {
+        window
+    };
     app.compose(window, cx)
 }

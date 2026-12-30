@@ -58,11 +58,22 @@ fn for_rows(app: &App, browser: &Browser, menu: Menu, rows: &[&Row]) -> Menu {
     if let Some(row) = one {
         menu = elsewhere(app, browser, menu, row);
     }
-    let download = file.map(|row| {
-        let (root, path) = (root.clone(), row.path.clone());
-        MenuItem::new(t!(app, "Download"))
+    let files = browser.selection.files(&browser.rows);
+    let download = (!files.is_empty()).then(|| {
+        let root = root.clone();
+        let label = match files.len() {
+            1 => t!(app, "Download"),
+            count => t!(app, "Download {count} files", count = count),
+        };
+        MenuItem::new(label)
             .icon(Icon::Download)
-            .on_select(move |app, tx| actions::download(app, tx, &root, path.clone()))
+            .on_select(move |app, tx| actions::download(app, tx, &root, files.clone()))
+    });
+    let copy_file = file.map(|row| {
+        let (thread, path) = (browser.thread.clone(), path::unambiguous(&row.path));
+        MenuItem::new(t!(app, "Copy file"))
+            .icon(Icon::Files)
+            .on_select(move |app, tx| actions::copy_file(app, tx, &thread, &path))
     });
     let (at, to_copy) = (root.clone(), paths.clone());
     let copy_path = MenuItem::new(t!(app, "Copy path"))
@@ -76,7 +87,13 @@ fn for_rows(app: &App, browser: &Browser, menu: Menu, rows: &[&Row]) -> Menu {
     let add = MenuItem::new(t!(app, "Add to chat"))
         .icon(Icon::MessageSquarePlus)
         .on_select(move |app, tx| actions::add_to_chat(app, tx, &thread, &to_add));
-    menu = menu.maybe(download).item(copy_path).item(copy_mention).item(add).separator();
+    menu = menu
+        .maybe(download)
+        .maybe(copy_file)
+        .item(copy_path)
+        .item(copy_mention)
+        .item(add)
+        .separator();
     if let Some(row) = one {
         menu = new_items(app, browser, menu, row.folder().into()).separator();
     }

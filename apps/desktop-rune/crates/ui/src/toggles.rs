@@ -105,6 +105,8 @@ impl Toggle {
             .disabled(self.disabled)
             .on_toggle_tx(Self::handler(self.change, next))
             .build(&app.kit)
+            // The track is 16 high, too little to hit easily.
+            .min_h(24.0)
     }
 
     pub fn checkbox(self, app: &App) -> El {

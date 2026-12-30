@@ -92,6 +92,18 @@ pub fn draft<'a>(app: &'a App, thread: &ThreadRef) -> Option<&'a Draft> {
     app.try_get::<Branches>()?.drafts.get(thread)
 }
 
+/// Keep a new draft in the requested project folder even when a worktree is the default.
+pub fn start_in_project(app: &mut App, thread: &ThreadRef) {
+    edit(app, thread, |draft| {
+        draft.mode = Mode::Local;
+        draft.branch = None;
+        draft.worktree_path = None;
+        draft.start_from_origin = false;
+        draft.explicit = true;
+        draft.machine = Machine::Picked;
+    });
+}
+
 /// Has a draft start where another thread works: on its branch, in its worktree if it has one.
 pub fn start_beside(app: &mut App, tx: &mut Tx, thread: &ThreadRef, other: &t3_store::Thread) {
     edit(app, thread, |draft| {
@@ -175,6 +187,11 @@ pub fn keep_machine_while(app: &mut App, reason: fn(&App, &ThreadRef) -> bool) {
     app.get_mut::<Branches>().keeps_machine = Some(reason);
 }
 
+/// A shell already running in one project cannot move to another with its draft.
+pub fn keep_project_while(app: &mut App, reason: fn(&App, &ThreadRef) -> bool) {
+    app.get_mut::<Branches>().keeps_project = Some(reason);
+}
+
 /// Whether both projects are the same repository, on whatever machine.
 pub fn is_same_repository(app: &App, one: (&str, &str), other: (&str, &str)) -> bool {
     let store = app.get::<Store>();
@@ -240,6 +257,7 @@ pub fn workspace(app: &App, thread: &ThreadRef) -> Result<Workspace, String> {
 pub fn end_draft(app: &mut App, thread: &ThreadRef) {
     let state = app.get_mut::<Branches>();
     state.drafts.remove(thread);
+    state.making_scratch.remove(thread);
     state.holds.remove(thread);
     state.picks.remove(thread);
     state.carrying.remove(thread);
@@ -256,12 +274,41 @@ pub fn move_draft(
     environment: &EnvironmentId,
     project: &Id,
 ) -> bool {
+    let Some(before) = draft(app, from) else { return false };
+    let own = (&*from.environment, &*before.project);
+    let same = is_same_repository(app, own, (environment, project));
+    relocate(app, tx, from, environment, project, same)
+}
+
+/// Moves a draft to the clone just made of its project on another machine. That server may not
+/// have said yet which repository the clone is.
+pub fn move_draft_to_clone(
+    app: &mut App,
+    tx: &mut Tx,
+    from: &ThreadRef,
+    environment: &EnvironmentId,
+    project: &Id,
+) {
+    if relocate(app, tx, from, environment, project, true) {
+        let to = ThreadRef { environment: environment.clone(), thread: from.thread.clone() };
+        settle(app, &to, Machine::Picked);
+    }
+}
+
+fn relocate(
+    app: &mut App,
+    tx: &mut Tx,
+    from: &ThreadRef,
+    environment: &EnvironmentId,
+    project: &Id,
+    same: bool,
+) -> bool {
     let Some(before) = draft(app, from).cloned() else { return false };
-    if from.environment != *environment && place::keeps_machine(app, from) {
+    if (from.environment != *environment && place::keeps_machine(app, from))
+        || (before.project != *project && place::keeps_project(app, from))
+    {
         return false;
     }
-    let same =
-        is_same_repository(app, (&from.environment, &before.project), (environment, project));
     let to = ThreadRef { environment: environment.clone(), thread: from.thread.clone() };
     end_draft(app, from);
     begin(app, tx, &to, project.clone());
@@ -271,8 +318,16 @@ pub fn move_draft(
             draft.start_from_origin = before.start_from_origin;
             draft.explicit = true;
         });
-        if let Some(branch) = before.branch.filter(|_| before.mode == Mode::Worktree) {
-            checkout::carry_base(app, tx, &to, branch);
+        if let Some(name) = before.branch.filter(|_| before.mode == Mode::Worktree) {
+            // Only strip a remote prefix if Git identified the source ref as remote.
+            let source = app
+                .get::<Store>()
+                .project(&from.environment, &before.project)
+                .and_then(|project| checkout::get(app, &from.environment, &project.workspace_root))
+                .and_then(|checkout| checkout.find(&name))
+                .cloned()
+                .unwrap_or_else(|| logic::Ref { name, ..Default::default() });
+            checkout::carry_base(app, tx, &to, source);
         }
     }
     if app.route == Route::Thread(from.clone()) && *from != to {
@@ -345,7 +400,7 @@ fn read_project_file(app: &App, thread: &ThreadRef, generation: u64, root: &str)
     app.call(&thread.environment, "projects.readFile", payload, move |app, tx, reply| {
         let contents =
             reply.ok().and_then(|reply| Some(reply.get("contents")?.as_str()?.to_owned()));
-        let file: Option<Value> = contents.and_then(|text| serde_json::from_str(&text).ok());
+        let file = contents.as_deref().and_then(server::project_file);
         let mode = file.as_ref().and_then(|file| file.get("defaultThreadEnvMode")?.as_str());
         if mode != Some("worktree")
             || draft(app, &target)
@@ -468,6 +523,26 @@ mod tests {
             move_draft(&mut app, &mut tx, &thread, &thread.environment, &project);
             assert_eq!(draft(&app, &thread).unwrap().mode, if explicit { other } else { default });
         }
+    }
+
+    #[test]
+    fn a_draft_keeps_its_workspace_on_a_clone_whose_repository_is_not_known_yet() {
+        let (mut app, thread) = setup("draft");
+        let mut tx = Tx::default();
+        begin_draft(&mut app, &mut tx, &thread, "atlas".into());
+        edit(&mut app, &thread, |draft| {
+            draft.mode = Mode::Worktree;
+            draft.explicit = true;
+        });
+        let clone =
+            json!([{ "id": "clone", "title": "atlas", "workspaceRoot": "/home/dev/atlas" }]);
+        t3_store::fixtures::fill_machine(&mut app, "studio", clone);
+        move_draft_to_clone(&mut app, &mut tx, &thread, &"studio".into(), &"clone".into());
+        assert!(draft(&app, &thread).is_none());
+        let there = ThreadRef { environment: "studio".into(), ..thread };
+        let moved = draft(&app, &there).unwrap();
+        assert_eq!((moved.mode, moved.machine), (Mode::Worktree, Machine::Picked));
+        assert_eq!(&*moved.project, "clone");
     }
 
     #[test]

@@ -35,17 +35,17 @@ mod zoom;
 mod tests;
 
 use rune::{Cx, El};
-use t3_core::intent::{Connected, Navigate, OpenPicture};
+use t3_core::intent::{Connected, Navigate, OpenPicture, PictureSent};
 use t3_core::{App, Slot, ThreadRef};
-use t3_store::DetailChanged;
+use t3_store::{DetailChanged, EnvironmentForgotten};
 
 pub use actions::fork_from_run;
 use folds::Folds;
-pub use media::{Picture, Source, fetch, image, retry};
+pub use media::{Picture, Source, fetch, image, natural_size, retry};
 pub use preview::fetch_html;
 pub use row::{revision, sending_row, words};
 pub use text::own_words;
-pub use viewer::{Media, open_media, thumbnail};
+pub use viewer::{Media, open_media, thumbnail, thumbnail_side};
 
 pub fn register(app: &mut App) {
     app.insert_per_window::<select::Selected>();
@@ -59,6 +59,8 @@ pub fn register(app: &mut App) {
     app.fill(Slot::Overlay("media-viewer"), viewer::overlay);
     app.fill(Slot::Overlay("edit-from-here"), actions::overlay);
     app.on::<Connected>(|app, _, Connected(environment)| media::reconnected(app, environment));
+    app.on::<PictureSent>(|app, _, picture| media::sent(app, picture));
+    app.on::<EnvironmentForgotten>(|app, _, _| media::forget(app));
     app.on::<OpenPicture>(viewer::open_picture);
     app.on::<t3_markdown::OpenUpload>(viewer::open_upload);
     app.on::<Navigate>(|app, _, Navigate(route)| {

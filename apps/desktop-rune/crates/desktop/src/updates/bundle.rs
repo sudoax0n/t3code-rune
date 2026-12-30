@@ -29,6 +29,8 @@ pub(super) struct Bundle {
 #[derive(Debug, PartialEq)]
 pub(super) enum Ended {
     Nothing,
+    /// The rollback copy is still in use. Try settling again before the next download.
+    Pending,
     /// This is the new version.
     Updated,
     /// The new version did not start, so this is the old one again.
@@ -59,8 +61,16 @@ impl Bundle {
         self.folder.join("previous.app")
     }
 
-    /// Where a download goes. Nothing in the folder is needed by then.
+    /// Decide at launch. A folder created later belongs to the next download.
+    pub fn needs_cleanup(&self) -> bool {
+        self.folder.exists()
+    }
+
+    /// Never remove the rollback copy if startup cleanup failed.
     pub fn staging(&self) -> Result<PathBuf, String> {
+        if self.previous().exists() {
+            return Err("The previous update has not finished yet.".into());
+        }
         let _ = fs::remove_dir_all(&self.folder);
         fs::create_dir_all(&self.folder).map_err(|error| explain(&error.to_string()))?;
         Ok(self.folder.join("update.zip"))
@@ -92,7 +102,7 @@ impl Bundle {
         } else if self.previous().exists() {
             // One step, so the helper never puts back an app that is half deleted.
             if fs::rename(self.previous(), self.folder.join("old.app")).is_err() {
-                return Ended::Nothing;
+                return Ended::Pending;
             }
             Ended::Updated
         } else {
@@ -349,12 +359,45 @@ mod tests {
     }
 
     #[test]
+    fn early_download_survives_startup_cleanup() {
+        let place = place("early", "true");
+        let bundle = &place.bundle;
+        fs::remove_dir_all(&bundle.folder).unwrap();
+        let cleanup = bundle.needs_cleanup();
+        let download = bundle.staging().unwrap();
+        fs::write(&download, "new release").unwrap();
+        if cleanup {
+            bundle.settle();
+        }
+        assert_eq!(fs::read_to_string(download).unwrap(), "new release");
+    }
+
+    #[test]
+    fn cleanup_can_retry_after_a_failed_rollback_rename() {
+        let place = place("retry", "true");
+        place.swap();
+        let bundle = &place.bundle;
+        bundle.mark_started();
+        let blocker = bundle.folder.join("old.app");
+        fs::write(&blocker, "in the way").unwrap();
+        assert_eq!(bundle.settle(), Ended::Pending);
+        assert!(bundle.staging().is_err());
+        assert_eq!(version(&bundle.previous()), "1");
+        fs::remove_file(blocker).unwrap();
+        assert_eq!(bundle.settle(), Ended::Updated);
+        assert!(bundle.staging().is_ok());
+    }
+
+    #[test]
     fn the_old_app_goes_only_once_the_new_one_works() {
         let place = place("works", "true");
         let bundle = &place.bundle;
         bundle.replace(&place.new_app()).unwrap();
         assert_eq!((version(&bundle.app), version(&bundle.previous())), ("2".into(), "1".into()));
         bundle.mark_started();
+        assert!(bundle.needs_cleanup());
+        assert!(bundle.staging().is_err());
+        assert_eq!(version(&bundle.previous()), "1");
         assert_eq!(bundle.settle(), Ended::Updated);
         assert_eq!(version(&bundle.app), "2");
         assert!(!bundle.folder.exists());

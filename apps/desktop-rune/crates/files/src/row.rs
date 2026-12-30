@@ -183,7 +183,11 @@ fn interactive(line: El, browser: &Browser, row: &Row) -> El {
         .on_drag_payload(move |app: &App| {
             let browser = self::browser(app, &at)?;
             let paths = dragged(browser, &path);
-            Some(DragPayload::new(FileDrag { thread: browser.thread.clone(), paths }))
+            Some(DragPayload::new(FileDrag {
+                thread: browser.thread.clone(),
+                cwd: at.cwd.clone(),
+                paths,
+            }))
         })
         .on_payload_drag_end(clear_target(root.clone()));
     // Takes over once the drag leaves the window.

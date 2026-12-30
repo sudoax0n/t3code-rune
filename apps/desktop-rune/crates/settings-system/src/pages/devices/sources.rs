@@ -471,6 +471,7 @@ fn source(app: &App, source: Source) -> El {
     let mut said = col().grow(1.0).w(0.0).gap(2.0).child(title).child(small(source.about.clone()));
     let platforms = platforms(app, &source);
     let mut waiting = None;
+    let mut troubles = Vec::new();
     for place in source.places {
         let Some(trouble) = place.trouble else { continue };
         if trouble.tone == Tone::Pending {
@@ -499,7 +500,7 @@ fn source(app: &App, source: Source) -> El {
         let fix = trouble.fix.map(|(label, run)| {
             text_button(app, format!("{key}-fix"), label, move |app, tx| run(app, tx))
         });
-        said = said.child(
+        troubles.push(
             row()
                 .gap(8.0)
                 .items_center()
@@ -509,6 +510,9 @@ fn source(app: &App, source: Source) -> El {
                 .children(details)
                 .children(fix),
         );
+    }
+    if !troubles.is_empty() {
+        said = said.child(col().w_full().gap(8.0).children(troubles));
     }
     let side = match waiting {
         Some(words) => row()
@@ -609,4 +613,62 @@ fn mark(
             col().w_full().gap(1.0).child(name).child(small(t(app, "Not added", &[])))
         }))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Cx, Env, Runtime};
+
+    use super::*;
+
+    fn view(app: &App, _: &mut Cx<App>) -> El {
+        let place = |name: &str| Place {
+            environment: name.into(),
+            name: name.into(),
+            added: true,
+            trouble: Some(Trouble {
+                tone: Tone::Error,
+                label: "Can't connect".into(),
+                detail: Some("Connection refused".into()),
+                fix: Some(("Retry".into(), Box::new(|_, _| {}))),
+            }),
+            platforms: None,
+        };
+        source(
+            app,
+            Source {
+                key: "mac".into(),
+                title: "Mac mini".into(),
+                kind: None,
+                about: "dev@mac-mini".into(),
+                places: vec![place("laptop"), place("server")],
+                shared: false,
+                actions: None,
+            },
+        )
+    }
+
+    /// Text buttons reach past their line, so lines that hold them need room between them.
+    #[test]
+    fn buttons_of_neighbouring_servers_do_not_overlap() {
+        // Narrow enough, in the second case, for the buttons to wrap under the words.
+        for width in [700.0, 190.0] {
+            let mut app = App::default();
+            t3_ui::register(&mut app);
+            let mut rt = Runtime::new(app, view, (width, 400.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let buttons = rt.elements().into_iter().filter(|el| el.role == "button");
+            let buttons: Vec<[f32; 4]> = buttons.map(|el| el.rect).collect();
+            assert_eq!(buttons.len(), 4);
+            for (index, [x, y, w, h]) in buttons.iter().enumerate() {
+                for [left, top, wide, high] in &buttons[index + 1..] {
+                    let apart =
+                        x + w <= *left || left + wide <= *x || y + h <= *top || top + high <= *y;
+                    assert!(apart, "{width} wide: {buttons:?}");
+                }
+            }
+        }
+    }
 }

@@ -15,6 +15,7 @@ use t3_ui::{Icon, icon};
 use crate::approval::problem;
 use crate::machines::origin;
 use crate::send;
+use crate::source::{Sources, sources};
 use crate::state::{Key, Requests, SecretDraft};
 
 const METHOD: &str = "secrets.answerRequest";
@@ -55,12 +56,16 @@ fn fields<'a>(app: &App, request: &'a SecretRequest) -> Vec<Field<'a>> {
 }
 
 /// The answer to send, or none while a value is missing.
-fn answer(request: &SecretRequest, draft: &SecretDraft) -> Option<Value> {
+fn answer(request: &SecretRequest, draft: &SecretDraft, sources: &Sources) -> Option<Value> {
     let typed = |name: &str| {
         let value = draft.field(name).map_or("", |edit| edit.text.trim());
         (!value.is_empty()).then(|| value.to_owned())
     };
     if request.fields.is_empty() {
+        if draft.source.selected() {
+            let reference = draft.source.reference(sources)?;
+            return Some(json!({ "type": "reference", "reference": reference }));
+        }
         return typed(ONLY).map(|secret| json!({ "type": "save", "secret": secret }));
     }
     let mut values = Map::new();
@@ -79,11 +84,13 @@ fn answer(request: &SecretRequest, draft: &SecretDraft) -> Option<Value> {
 fn save(app: &mut App, tx: &mut Tx, thread: &ThreadRef, item: &Arc<Item>) {
     let ItemBody::SecretRequest(request) = &item.body else { return };
     let key: Key = (thread.clone(), item.id.clone());
+    let sources = sources(app, thread, "secretRequestReferences");
     let state = app.get_mut::<Requests>();
     if state.outbox.contains(&key) {
         return;
     }
-    let Some(answer) = state.secrets.get(&key).and_then(|draft| answer(request, draft)) else {
+    let Some(answer) = state.secrets.get(&key).and_then(|draft| answer(request, draft, &sources))
+    else {
         return;
     };
     let typed = state.secrets.remove(&key);
@@ -116,7 +123,8 @@ pub fn view(app: &App, thread: &ThreadRef, item: &Arc<Item>, request: &SecretReq
     let empty = SecretDraft::default();
     let draft = state.secrets.get(&key).unwrap_or(&empty);
     let fields = fields(app, request);
-    let ready = answer(request, draft).is_some();
+    let sources = sources(app, thread, "secretRequestReferences");
+    let ready = answer(request, draft, &sources).is_some();
 
     let head = row()
         .w_full()
@@ -136,11 +144,23 @@ pub fn view(app: &App, thread: &ThreadRef, item: &Arc<Item>, request: &SecretReq
     });
     let reason = request.reason.trim();
     let inputs = fields.iter().map(|field| {
-        let input = input(app, thread, item, field, draft, sent);
+        let input = input(app, thread, item, field, draft, sent, sources.is_empty());
         if several {
             t3_ui::labelled(app, field.label.clone(), input, None).key(format!("f-{}", field.name))
         } else {
-            input
+            let (key, to, asked) = (key.clone(), thread.clone(), item.clone());
+            draft.source.field(
+                app,
+                &format!("secret-{}", item.id),
+                &sources,
+                input,
+                sent,
+                move |app| {
+                    let secrets = &mut app.get_mut::<Requests>().secrets;
+                    Some(&mut secrets.entry(key.clone()).or_default().source)
+                },
+                move |app, tx| save(app, tx, &to, &asked),
+            )
         }
     });
     let inputs: Vec<El> = inputs.collect();
@@ -218,6 +238,7 @@ fn input(
     field: &Field,
     draft: &SecretDraft,
     sent: bool,
+    show_name: bool,
 ) -> El {
     let c = &app.colors;
     let key: Key = (thread.clone(), item.id.clone());
@@ -242,7 +263,7 @@ fn input(
             }
         })
         .on_submit(move |app: &mut App, tx: &mut Tx| save(app, tx, &to, &asked));
-    if field.name == ONLY && is_variable(&field.label) {
+    if show_name && field.name == ONLY && is_variable(&field.label) {
         let name = text(&field.label).font(font::MONO).color(c.text_muted);
         input = input.leading(row().pr(4.0).child(name));
     }
@@ -285,6 +306,9 @@ mod tests {
 
     #[test]
     fn sends_what_was_typed_and_waits_for_what_is_required() {
+        let answer = |request: &SecretRequest, draft: &SecretDraft| {
+            super::answer(request, draft, &Vec::new())
+        };
         let one = SecretRequest::default();
         assert_eq!(answer(&one, &typed(&[(ONLY, "  ")])), None);
         let sent = answer(&one, &typed(&[(ONLY, " key\n")]));

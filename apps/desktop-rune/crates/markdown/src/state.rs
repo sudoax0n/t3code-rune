@@ -49,6 +49,7 @@ pub struct Message {
     /// Never used again for another message, as the renderer caches by it.
     pub id: u64,
     pub doc: RefCell<Doc>,
+    pub hit_test: RefCell<Vec<std::ops::Range<usize>>>,
     drawn: Cell<u64>,
 }
 
@@ -72,6 +73,7 @@ pub struct State {
 }
 
 pub struct LinkMenu {
+    pub key: Rc<str>,
     pub href: String,
     pub thread: Option<ThreadRef>,
 }
@@ -154,7 +156,12 @@ impl State {
         }
         let id = self.next.get();
         self.next.set(id + 1);
-        let message = Rc::new(Message { id, doc: RefCell::default(), drawn: Cell::new(turn) });
+        let message = Rc::new(Message {
+            id,
+            doc: RefCell::default(),
+            hit_test: RefCell::default(),
+            drawn: Cell::new(turn),
+        });
         messages.insert(key.to_owned(), message.clone());
         message
     }

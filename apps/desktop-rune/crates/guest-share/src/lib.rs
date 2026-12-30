@@ -36,7 +36,7 @@ pub fn register(app: &mut App) {
 }
 
 fn share<'a>(app: &'a App, thread: &ThreadRef) -> Option<&'a GuestShare> {
-    app.get::<Store>().detail(thread)?.thread.guest_share.as_ref()
+    app.get::<Store>().detail(thread)?.thread.guest_share.as_deref()
 }
 
 /// Who a shared thread is shared with, and the way to stop. Nothing for one that is not shared.

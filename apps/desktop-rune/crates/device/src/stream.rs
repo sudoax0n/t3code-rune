@@ -1,10 +1,13 @@
 //! One device's live picture and its input, on worker threads.
 //!
 //! Simulators send video over HTTP and take input on a separate socket. Emulators use one socket
-//! for both. Either way a decoder thread owns the picture and the wait for its first frame.
+//! for both. WebRTC-only devices keep a separate input socket. A decoder thread owns the picture
+//! and the wait for its first frame.
+
+mod webrtc;
 
 use std::io::ErrorKind;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -17,7 +20,7 @@ use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::HeaderValue;
 use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Message, WebSocket};
+use tungstenite::{HandshakeError, Message, WebSocket};
 
 use crate::decode::FrameDecoder;
 use crate::net::{self, Halt, Hub, RETRY_DELAY, lock};
@@ -61,6 +64,7 @@ struct Shared {
     /// serve-sim hosts that lend devices by lease have no helper to wake first.
     leased: bool,
     halt: Halt,
+    peer: webrtc::Controls,
     poller: Poller,
     video: Mutex<Option<Sender<Video>>>,
     waiting_frames: AtomicUsize,
@@ -94,6 +98,7 @@ impl Stream {
             hub,
             leased,
             halt: Halt::default(),
+            peer: webrtc::Controls::default(),
             poller: Poller::new()?,
             video: Mutex::new(Some(video)),
             waiting_frames: AtomicUsize::new(0),
@@ -106,6 +111,8 @@ impl Stream {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new().name(name.into()).spawn(move || work(&shared)).map(drop)
         };
+        // If a later spawn fails, drop the stream to wake any workers already started.
+        let stream = Self(Arc::clone(&shared));
         spawn("t3-device-decode", Box::new(move |shared| shared.decode(&frames, &pixels)))?;
         match wire {
             Wire::Sim => {
@@ -116,7 +123,7 @@ impl Stream {
                 spawn("t3-device-stream", Box::new(move |shared| shared.emulator(&inbox)))?
             }
         }
-        Ok(Self(shared))
+        Ok(stream)
     }
 
     /// Dropped while the device takes no input, so nothing stale plays back later.
@@ -159,6 +166,7 @@ impl Shared {
 
     fn stop(&self) {
         self.halt.stop();
+        self.peer.stop.notify_one();
         lock(&self.video).take();
         let _ = self.poller.notify();
     }
@@ -184,6 +192,10 @@ impl Shared {
     }
 
     fn ask_for_keyframe(&self) {
+        if self.peer.active.load(Ordering::Relaxed) {
+            self.peer.keyframe.notify_one();
+            return;
+        }
         match self.hub.wire {
             // A simulator may take minutes to send its next one; asking for the feed again brings
             // one at once.
@@ -251,8 +263,13 @@ impl Shared {
             }
             status => {
                 let body: Value = answer.body_mut().read_json().unwrap_or_default();
-                if status == 409 && body["error"] == "stream_transport_locked" {
-                    return End::Fail(WEBRTC_ONLY.into());
+                if status == 409
+                    && body["error"] == "stream_transport_locked"
+                    && body["transport"] == "webrtc"
+                {
+                    self.reconnecting(None);
+                    self.webrtc(self.webrtc_settings().unwrap_or_default());
+                    return End::Stopped;
                 }
                 return End::Retry(Some(format!("stream {status}")));
             }
@@ -332,9 +349,12 @@ impl Shared {
 
     fn emulator(&self, inbox: &Receiver<Message>) {
         let url = self.hub.socket_url("/ws?device={device}&frame-meta=1");
-        loop {
-            if self.needs_webrtc() {
-                return self.fail(Event::Failed(WEBRTC_ONLY.into()));
+        while !self.halt.stopped() {
+            if let Some(settings) = self.webrtc_settings() {
+                return std::thread::scope(|scope| {
+                    scope.spawn(|| self.webrtc(settings));
+                    self.emulator_input(inbox);
+                });
             }
             let end = self.socket(&url, inbox, |message| match message {
                 None => {
@@ -369,13 +389,81 @@ impl Shared {
         }
     }
 
-    fn needs_webrtc(&self) -> bool {
-        let agent = net::agent(Duration::from_secs(5));
-        self.halt.guard(&agent);
-        let Some(api) = self.hub.get_json(&agent, "/api?device={device}") else { return false };
-        let settings =
-            if api["streamSettings"].is_null() { &api["stream"] } else { &api["streamSettings"] };
-        settings["transport"] == "webrtc"
+    fn emulator_input(&self, inbox: &Receiver<Message>) {
+        let url = self.hub.socket_url("/ws?device={device}&video=0");
+        while !self.halt.stopped() {
+            let end = self.socket(&url, inbox, |message| {
+                if message.is_none() {
+                    self.input(true, None);
+                }
+            });
+            if !self.settle(end, |detail| self.input(false, detail)) {
+                return;
+            }
+        }
+    }
+
+    // A hub can accept TCP and then never answer the upgrade. Keep the handshake
+    // interruptible too, before the socket is registered with the input poller.
+    fn handshake(
+        &self,
+        url: &str,
+        redirects: u8,
+    ) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, End> {
+        let refused = || End::Retry(Some("input socket refused".into()));
+        let mut request = url.into_client_request().map_err(|_| refused())?;
+        // The proof names the address the server sees, which is the plain HTTP one.
+        for (name, value) in self.hub.signer.headers("GET", &url.replacen("ws", "http", 1)) {
+            if let Ok(value) = HeaderValue::from_str(&value) {
+                request.headers_mut().insert(name, value);
+            }
+        }
+        let uri = request.uri().clone();
+        let host = uri.host().ok_or_else(refused)?.trim_matches(['[', ']']);
+        let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+        let addresses = (host, port).to_socket_addrs().map_err(|_| refused())?;
+        let until = Instant::now() + FIRST_FRAME;
+        for address in addresses {
+            if self.halt.stopped() {
+                return Err(End::Stopped);
+            }
+            let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(3)) else {
+                continue;
+            };
+            stream.set_nonblocking(true).map_err(|_| refused())?;
+            stream.set_nodelay(true).map_err(|_| refused())?;
+            let mut answer = tungstenite::client_tls(request, stream);
+            loop {
+                match answer {
+                    Ok((socket, _)) => return Ok(socket),
+                    Err(HandshakeError::Failure(tungstenite::Error::Http(response))) => {
+                        if matches!(response.status().as_u16(), 401 | 403) {
+                            return Err(End::Unauthorized);
+                        }
+                        // Follow hub redirects without carrying credentials to another origin.
+                        if redirects > 0
+                            && response.status().is_redirection()
+                            && let Some(location) = response.headers().get("location")
+                            && let Ok(url) = location.to_str()
+                            && let Ok(target) = url.parse::<tungstenite::http::Uri>()
+                            && target.scheme() == uri.scheme()
+                            && target.authority() == uri.authority()
+                        {
+                            return self.handshake(url, redirects - 1);
+                        }
+                        return Err(refused());
+                    }
+                    Err(HandshakeError::Interrupted(waiting)) if Instant::now() < until => {
+                        if !self.halt.pause(Duration::from_millis(20)) {
+                            return Err(End::Stopped);
+                        }
+                        answer = waiting.handshake();
+                    }
+                    Err(_) => return Err(refused()),
+                }
+            }
+        }
+        Err(refused())
     }
 
     /// Runs one socket to its end, sending what arrives in `inbox`. `on` hears `None` when it
@@ -386,26 +474,11 @@ impl Shared {
         inbox: &Receiver<Message>,
         mut on: impl FnMut(Option<&Message>),
     ) -> End {
-        use tungstenite::Error;
-        let request = url.into_client_request().map(|mut request| {
-            // The proof names the address the server sees, which is the plain HTTP one.
-            for (name, value) in self.hub.signer.headers("GET", &url.replacen("ws", "http", 1)) {
-                if let Ok(value) = HeaderValue::from_str(&value) {
-                    request.headers_mut().insert(name, value);
-                }
-            }
-            request
-        });
-        let mut socket = match request.and_then(tungstenite::connect) {
-            Ok((socket, _)) => socket,
-            Err(Error::Http(answer)) if matches!(answer.status().as_u16(), 401 | 403) => {
-                return End::Unauthorized;
-            }
-            Err(_) => return End::Retry(Some("input socket refused".into())),
+        let mut socket = match self.handshake(url, 3) {
+            Ok(socket) => socket,
+            Err(end) => return end,
         };
         if let Err(error) = tcp(&socket).and_then(|stream| {
-            stream.set_nonblocking(true)?;
-            stream.set_nodelay(true)?;
             // SAFETY: deleted below, before the socket drops.
             unsafe { self.poller.add(stream, Readiness::none(0)) }
         }) {
@@ -431,16 +504,20 @@ impl Shared {
         let mut events = Events::new();
         on(None);
         loop {
-            if self.halt.stopped() {
-                let _ = socket.close(None).and_then(|()| socket.flush());
-                return End::Stopped;
-            }
             // TLS can hold decrypted bytes the poller cannot see, so read until it would block.
             loop {
+                if self.halt.stopped() {
+                    let _ = socket.close(None).and_then(|()| socket.flush());
+                    return End::Stopped;
+                }
                 match socket.read() {
                     Ok(Message::Close(frame)) => {
                         let Some(frame) = frame else { return End::Retry(None) };
-                        let reason = frame.reason.to_string();
+                        let reason = if self.peer.active.load(Ordering::Relaxed) {
+                            String::new()
+                        } else {
+                            frame.reason.to_string()
+                        };
                         return match u16::from(frame.code) {
                             4001 => End::Fail(format!(
                                 "Device lease ended: {}",
@@ -485,6 +562,7 @@ impl Shared {
         // Set while nothing has been shown since the last connect.
         let mut deadline = Some(Instant::now() + FIRST_FRAME);
         let mut recorder: Option<Recorder> = None;
+        let mut peer_failure: Option<String> = None;
         let finish = |recorder: &mut Option<Recorder>| {
             if let Some(recorder) = recorder.take() {
                 (self.on)(Event::Recorded(recorder.finish()));
@@ -499,13 +577,18 @@ impl Shared {
                 Err(RecvTimeoutError::Disconnected) => return finish(&mut recorder),
                 Err(RecvTimeoutError::Timeout) => {
                     finish(&mut recorder);
-                    let why = "No video received from the device. Reconnect to try again.";
-                    return self.fail(Event::Failed(why.into()));
+                    let why =
+                        peer_failure.as_deref().unwrap_or("No video received from the device.");
+                    return self.fail(Event::Failed(format!("{why} Reconnect to try again.")));
                 }
                 Ok(Video::Restart(status)) => {
                     decoder = None;
+                    peer_failure = None;
                     if let Some(detail) = status {
                         deadline.get_or_insert_with(|| Instant::now() + FIRST_FRAME);
+                        if self.peer.active.load(Ordering::Relaxed) {
+                            peer_failure = detail.clone();
+                        }
                         self.say(Event::Connecting(detail));
                     }
                 }
@@ -543,6 +626,10 @@ impl Shared {
                                 continue;
                             }
                             spare = pixels.replace(width, height, std::mem::take(&mut spare));
+                            if self.peer.active.load(Ordering::Relaxed) {
+                                peer_failure = None;
+                                self.peer.presented.notify_one();
+                            }
                             if self.hub.wire == Wire::Emu && size != (width, height) {
                                 size = (width, height);
                                 self.emulator_screen(width as f32, height as f32);
@@ -575,7 +662,6 @@ impl Shared {
 }
 
 const SILENT: &str = "Device stream stopped receiving video. Reconnecting…";
-const WEBRTC_ONLY: &str = "This app cannot play this device's WebRTC stream.";
 
 fn tcp(socket: &WebSocket<MaybeTlsStream<TcpStream>>) -> std::io::Result<&TcpStream> {
     match socket.get_ref() {
@@ -681,12 +767,146 @@ mod tests {
         let (_stream, events, _) = open(&fake, Wire::Sim, "wrong");
         wait(&events, |event| *event == Event::Unauthorized);
 
+        *fake.refuse.lock().unwrap() = Some((404, String::new()));
+        let (_stream, events, _) = open(&fake, Wire::Sim, "token");
+        wait(
+            &events,
+            |event| matches!(event, Event::Failed(text) if text.contains("no longer available")),
+        );
+    }
+
+    #[test]
+    fn a_locked_simulator_tries_an_offer_even_without_settings_and_handles_auth_failure() {
+        let fake = server::start(Value::Null, 1);
         let locked = r#"{"error":"stream_transport_locked","transport":"webrtc"}"#;
-        for (status, body, why) in [(409, locked, "WebRTC"), (404, "", "no longer available")] {
-            *fake.refuse.lock().unwrap() = Some((status, body.into()));
-            let (_stream, events, _) = open(&fake, Wire::Sim, "token");
-            wait(&events, |event| matches!(event, Event::Failed(text) if text.contains(why)));
+        *fake.refuse.lock().unwrap() = Some((409, locked.into()));
+        let (_stream, events, _) = open(&fake, Wire::Sim, "token");
+        wait(&events, |event| *event == Event::Unauthorized);
+        heard(&fake, "/helper/one%20two/webrtc/offer?hostId=local");
+    }
+
+    #[test]
+    fn webrtc_streams_video_keeps_input_and_releases_the_viewer_on_drop() {
+        for (wire, height, path) in [
+            (Wire::Sim, 780, "/helper/one%20two/webrtc/offer?hostId=local"),
+            (Wire::Emu, 800, "/serve-emu/webrtc/offer?device=one%20two&hostId=local"),
+        ] {
+            let fake = server::start(Value::Null, 40);
+            *fake.webrtc.lock().unwrap() = Some(json!({"transport":"webrtc"}));
+            let (stream, events, pixels) = open(&fake, wire, "token");
+            wait(&events, |event| *event == Event::Streaming);
+            heard(&fake, path);
+            assert_eq!(pixels.size(), (360, height));
+            let first = pixels.to_png().unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            while first == pixels.to_png().unwrap() {
+                assert!(Instant::now() < until, "the picture stopped moving");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            if wire == Wire::Emu {
+                heard(&fake, "/ws?device=one%20two&video=0&hostId=local");
+                stream.send(&Input::Button(HardwareButton::Recents));
+                heard(&fake, r#"emu {"type":"recents"}"#);
+            } else {
+                stream.send(&Input::Touch(Touch::Down, 0.5, 0.25));
+                heard(&fake, r#"sim 3 {"type":"begin","x":0.5,"y":0.25}"#);
+            }
+            drop(stream);
+            heard(&fake, &path.replace("/offer", "/close"));
+            heard(&fake, "released viewer");
+            while events.recv_timeout(Duration::from_secs(5)).is_ok() {}
+            assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
         }
+    }
+
+    #[test]
+    fn relay_only_without_a_relay_fails_without_an_offer() {
+        let fake = server::start(Value::Null, 1);
+        *fake.webrtc.lock().unwrap() =
+            Some(json!({"transport":"webrtc", "iceTransportPolicy":"relay"}));
+        let (_stream, events, _) = open(&fake, Wire::Emu, "token");
+        let event = wait(&events, |event| matches!(event, Event::Failed(_)));
+        assert_eq!(event, Event::Failed("Could not set up the device video relay.".into()));
+        assert!(!fake.heard.lock().unwrap().iter().any(|line| line.contains("/offer")));
+    }
+
+    #[test]
+    fn invalid_webrtc_answer_is_not_echoed_and_releases_the_viewer() {
+        let fake = server::start(json!({"badAnswer":true}), 1);
+        *fake.webrtc.lock().unwrap() = Some(json!({"transport":"webrtc"}));
+        let (stream, events, _) = open(&fake, Wire::Emu, "token");
+        assert!(!format!("{:?}", stream.0.hub).contains("token"));
+        let event =
+            wait(&events, |event| matches!(event, Event::Connecting(Some(_)) | Event::Failed(_)));
+        assert_eq!(
+            event,
+            Event::Connecting(Some("Device stream returned an invalid answer.".into()))
+        );
+        heard(&fake, "released viewer");
+    }
+
+    #[test]
+    fn dropping_webrtc_interrupts_an_unanswered_input_handshake() {
+        let fake = server::start(json!({"stallInput":true}), 1);
+        *fake.webrtc.lock().unwrap() = Some(json!({"transport":"webrtc"}));
+        let (stream, events, _) = open(&fake, Wire::Emu, "token");
+        heard(&fake, "waiting for upgrade");
+        wait(&events, |event| *event == Event::Streaming);
+        drop(stream);
+        heard(&fake, "released viewer");
+        while events.recv_timeout(Duration::from_secs(3)).is_ok() {}
+        assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn recording_ignores_a_truncated_sequence_header() {
+        let path = std::env::temp_dir().join(format!("t3-bad-sps-{}.mp4", std::process::id()));
+        let mut recorder = Recorder::create(path).unwrap();
+        recorder.push(true, &[0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1], (360, 780));
+        assert_eq!(recorder.finish(), Err("No video was recorded.".into()));
+    }
+
+    #[test]
+    fn moving_a_view_keeps_its_stream_until_the_last_view_closes() {
+        use crate::{live, model::ServiceState, state};
+        use rune::{AppSpec, Env, el};
+        use t3_core::{App, Environment, ThreadRef};
+
+        let size = (400.0, 600.0);
+        let scene = rune::App::new(AppSpec::new("Device", size, App::default, |_, _| el()));
+        let handle = scene.handle();
+        let mut rt = scene.headless_runtime(size, Env::default());
+        let app = &mut rt.state;
+        app.handle = Some(handle);
+        state::register(app);
+        let thread = ThreadRef { environment: "studio".into(), thread: "one".into() };
+        let key = ("local".into(), "phone".into());
+        let fake = server::start(Value::Null, 1);
+        let client = t3_rpc::Client::connect(&format!("ws://{}/ws", fake.address), |_| {}).unwrap();
+        app.environments.insert(
+            thread.environment.clone(),
+            Environment {
+                label: "Studio".into(),
+                http_base: format!("http://{}", fake.address),
+                access_token: "token".into(),
+                client,
+            },
+        );
+        state::environment_mut(app, &thread.environment).state = ServiceState::read(json!({
+            "sessions":[{"threadId":"one","hostId":"local","deviceId":"phone","openedAt":"1"}],
+            "devices":[{"hostId":"local","id":"phone","name":"Phone","platform":"ios"}]
+        }))
+        .unwrap();
+        state::select(app, &thread, key.clone());
+        live::start(app, &thread);
+        live::end(app, &thread, &key);
+        live::start(app, &thread);
+        rt.frame(0.016);
+        assert_eq!(rt.state.get::<state::Devices>().next_stream, 1);
+        assert!(live::live(&rt.state, &thread).is_some());
+        live::end(&mut rt.state, &thread, &key);
+        rt.frame(0.016);
+        assert!(live::live(&rt.state, &thread).is_none());
     }
 
     #[test]

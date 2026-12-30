@@ -15,15 +15,19 @@ mod actions;
 mod archive;
 mod asset;
 mod attachment;
+mod comments;
 mod database;
+mod dialog;
 mod editor;
 mod explorer;
 mod find;
 mod header;
+mod html;
 mod kind;
 mod large;
 mod load;
 mod media;
+mod menu;
 mod packed;
 mod picture;
 mod save;
@@ -44,7 +48,13 @@ pub struct Editing(pub ThreadRef);
 
 pub fn register(app: &mut App) {
     app.insert(Files::default());
+    app.insert(html::Pages::default());
+    app.on::<t3_composer::notes::Restored>(|app, _, restored| comments::restored(app, &restored.0));
+    app.insert(t3_markdown::FileMenu(menu::items));
     app.get_mut::<Files>().explorer = explorer::Explorer::saved(app);
+    dialog::register(app);
+    // Shortcuts run before the focused view sees the key, so leave find to the file.
+    t3_prefs::keys::only_when(app, "chat.find", |app, tx| !is_text_focused(app, tx));
     app.on::<Connected>(|app, tx, Connected(environment)| {
         let files = app.get_mut::<Files>();
         files.grants.remove(environment);
@@ -116,21 +126,21 @@ pub fn flush(app: &mut App, thread: &ThreadRef, path: &str) {
 
 pub fn panel(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, path: &str) -> El {
     match locate(app, thread, path) {
-        Some(key) => page(app, cx, thread, key),
+        Some(key) => page(app, cx, thread, key, false),
         None => blank(app).child(states::loading(app)),
     }
 }
 
 /// A file on one of the thread's messages.
 pub fn attachment(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, file: AttachedFile) -> El {
-    page(app, cx, thread, FileKey::attachment(thread, file))
+    page(app, cx, thread, FileKey::attachment(thread, file), false)
 }
 
 fn blank(app: &App) -> El {
     col().w_full().h_full().min_h(0.0).fill(app.colors.canvas)
 }
 
-fn page(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, key: FileKey) -> El {
+fn page(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, key: FileKey, dialog: bool) -> El {
     let page = blank(app);
     let files = app.get::<Files>();
     if files.touch(&key)
@@ -151,12 +161,13 @@ fn page(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, key: FileKey) -> El {
         let message = t3_prefs::t(app, "This connection cannot read host files.", &[]);
         return page.child(states::failure(app, &key, message, false));
     }
-    let header = header::view(app, cx, thread, &key, file);
-    let strips = file.map(|file| states::strips(app, &key, file)).unwrap_or_default();
+    let is_folder = file.is_some_and(|file| {
+        matches!(file.content, Content::ProjectFolder(_) | Content::HostFolder { .. })
+    });
     let content = match file {
         Some(file) => {
             editor::settle_reveal(app, cx, &key, file);
-            body(app, cx, &key, file)
+            body(app, cx, thread, &key, file, dialog)
         }
         None => states::loading(app),
     };
@@ -176,37 +187,63 @@ fn page(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, key: FileKey) -> El {
             if let Some(file) = file.filter(|file| !file.loading) {
                 file.outdate(&shown);
             }
-            if !shown.is_host() {
+            if !dialog && !shown.is_host() {
                 t3_files::follow(app, tx, &of, &shown.path);
             }
         })
-        .on_unmount(move |app: &mut App, _| app.get_mut::<Files>().unmount(&hidden))
+        .on_unmount(move |app: &mut App, _| Files::unmount(app, &hidden))
         .child(content);
+    if is_folder {
+        return page.child(content.w_full().min_h(0.0));
+    }
+    let header = (!dialog).then(|| header::view(app, cx, thread, &key, file));
+    let strips = file.map(|file| states::strips(app, &key, file)).unwrap_or_default();
     // Outside the file's own key, so it holds still from one file to the next.
-    let tree = explorer::beside(app, cx, thread, &key);
+    let tree = if dialog { None } else { explorer::beside(app, cx, thread, &key) };
     let main = row().key(explorer::ROW).w_full().grow(1.0).min_h(0.0);
     let main = main.child(content).children(tree);
     let keys = key.clone();
-    page.child(header).children(strips).child(main).on_key(
+    page.children(header).children(strips).child(main).on_key(
         move |app: &mut App, event, tx: &mut Tx| {
-            let has_text = app.get::<Files>().file(&keys).is_some_and(|file| {
-                matches!(file.content, Content::Large(_))
-                    || matches!(file.content, Content::Text(_))
-                        && !actions::is_rendered(app, &keys, file)
-            });
-            has_text && editor::on_key(app, tx, &keys, event)
+            has_text(app, &keys) && editor::on_key(app, tx, &keys, event)
         },
     )
 }
 
-fn body(app: &App, cx: &mut Cx<App>, key: &FileKey, file: &OpenFile) -> El {
+/// Whether the file shows text that the editor's keys, such as find, work on.
+fn has_text(app: &App, key: &FileKey) -> bool {
+    app.get::<Files>().file(key).is_some_and(|file| {
+        matches!(file.content, Content::Large(_))
+            || matches!(file.content, Content::Text(_))
+                && (file.kind == Kind::Markdown || !actions::is_rendered(app, key, file))
+    })
+}
+
+fn is_text_focused(app: &App, tx: &Tx) -> bool {
+    let mut shown = app.get::<Files>().mounted.keys();
+    shown.any(|key| tx.focus_within(&key.id()) && has_text(app, key))
+}
+
+fn body(
+    app: &App,
+    cx: &mut Cx<App>,
+    thread: &ThreadRef,
+    key: &FileKey,
+    file: &OpenFile,
+    dialog: bool,
+) -> El {
     match &file.content {
+        Content::ProjectFolder(path) => t3_files::folder(app, thread, path),
+        Content::HostFolder { root, list } => {
+            let folder = FileKey { path: root.clone(), ..key.clone() };
+            list.view(app, thread, &folder, file)
+        }
         Content::Loading => states::loading(app),
         Content::Failed(failed) => states::failed(app, key, failed),
         Content::Text(text) if actions::is_rendered(app, key, file) => {
-            rendered(app, cx, key, file, text)
+            rendered(app, cx, key, file, text, dialog)
         }
-        Content::Text(text) => editor::view(app, cx, key, file, text),
+        Content::Text(text) => editor::view(app, cx, thread, key, file, text),
         Content::Large(large) => large::page(app, key, large),
         Content::Document(bytes) => {
             let viewer = t3_documents::viewer(app, cx, &key.path, bytes);
@@ -220,12 +257,18 @@ fn body(app: &App, cx: &mut Cx<App>, key: &FileKey, file: &OpenFile) -> El {
     }
 }
 
-fn rendered(app: &App, cx: &mut Cx<App>, key: &FileKey, file: &OpenFile, text: &TextFile) -> El {
+fn rendered(
+    app: &App,
+    cx: &mut Cx<App>,
+    key: &FileKey,
+    file: &OpenFile,
+    text: &TextFile,
+    dialog: bool,
+) -> El {
     let scroll = format!("{}:rendered:scroll", key.id());
     let width = 760.0;
-    if let Some(page) = &text.page {
-        let width = cx.layout_size(&scroll).map_or(width, |[wide, _]| (wide - 48.0).min(width));
-        return document(scroll, el().w(width).child(page.draw(app, width, 1.0)));
+    if file.kind == Kind::Html {
+        return html::page(app, cx, key, file, text);
     }
     if let Some(bytes) = text.table.as_ref().filter(|_| file.kind == Kind::Table) {
         let viewer = t3_documents::viewer(app, cx, &key.path, bytes);
@@ -243,12 +286,29 @@ fn rendered(app: &App, cx: &mut Cx<App>, key: &FileKey, file: &OpenFile, text: &
     let folder = path.rfind(['/', '\\']).map_or("", |at| &path[..at]);
     // An attachment lies in no folder, so its links to files lead nowhere.
     let thread = key.attachment.is_none().then_some(&file.thread);
-    let page = t3_markdown::document(app, cx, &id, source, thread, folder);
-    document(scroll, el().w_full().max_w(width).child(page))
+    let task = if file.kind == Kind::Markdown && editor::can_edit(app, key, text) {
+        Some(editor::task_handler(key.clone(), text.edit.content_revision()))
+    } else {
+        None
+    };
+    let marks = find::marks(app, key);
+    let page =
+        t3_markdown::document(app, cx, &id, source, thread, folder, dialog, task, marks.as_ref());
+    let page = document(scroll, el().w_full().max_w(width).child(page));
+    if file.kind != Kind::Markdown {
+        return page;
+    }
+    let total = marks.as_ref().map_or(0, t3_thread_find::Marks::count);
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .children(find::rendered_bar(app, key, total))
+        .child(page.focusable(true).no_focus_ring())
 }
 
 fn document(key: String, page: El) -> El {
     let page = col().w_full().items_center().px(24.0).py(20.0).child(page);
-    let scroll = el().key(key).w_full().grow(1.0).min_h(0.0);
+    let scroll = col().key(key).w_full().grow(1.0).min_h(0.0);
     scroll.scroll(ScrollSpec::default()).child(page)
 }

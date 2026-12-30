@@ -11,7 +11,6 @@ use rune::{AppHandle, Tx};
 use serde_json::{Value, json};
 use t3_core::{App, RpcError, StreamEvent, Subscription, ThreadRef};
 use t3_prefs::t;
-use t3_store::Store;
 use t3_ui::after;
 
 use crate::emulator::{Effects, Engine, Size};
@@ -226,23 +225,24 @@ pub fn fit(app: &mut App, key: &Key, size: Size, cell: (u16, u16)) {
 
 /// The folder a thread's shells start in and the variables they get.
 fn launch(app: &App, thread: &ThreadRef) -> Option<Value> {
-    let store = app.try_get::<Store>()?;
-    let found = store.thread(thread)?;
-    let project = store.project(&thread.environment, &found.project_id)?;
+    let (project, cwd) = t3_branch::project_folder(app, thread)?;
     let root = &project.workspace_root;
+    let worktree = (cwd != root).then_some(cwd);
     let mut env = json!({ "T3CODE_PROJECT_ROOT": root });
-    if let Some(worktree) = &found.worktree_path {
+    if let Some(worktree) = worktree {
         env["T3CODE_WORKTREE_PATH"] = json!(worktree);
     }
-    let cwd = found.worktree_path.as_ref().unwrap_or(root);
-    Some(json!({ "cwd": cwd, "worktreePath": found.worktree_path, "env": env }))
+    Some(json!({ "cwd": cwd, "worktreePath": worktree, "env": env }))
 }
 
 pub fn cwd(app: &App, thread: &ThreadRef) -> Option<String> {
-    launch(app, thread)?.get("cwd")?.as_str().map(str::to_owned)
+    t3_branch::project_folder(app, thread).map(|(_, cwd)| cwd.to_owned())
 }
 
 pub fn attach(app: &mut App, key: &Key) {
+    if crate::state::is_closing(app, key) {
+        return;
+    }
     let (Some(environment), Some(handle)) =
         (app.environments.get(&key.thread.environment), app.handle.clone())
     else {
@@ -473,4 +473,30 @@ fn changed(app: &mut App, _tx: &mut Tx, key: &Key) {
             engine.release();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unsent_thread_uses_the_project_until_a_worktree_exists() {
+        let mut app = App::default();
+        t3_store::register(&mut app);
+        t3_branch::register(&mut app);
+        let fixtures = t3_store::fixtures::fill(&mut app);
+        let thread = ThreadRef { thread: "unsent".into(), ..fixtures.long.clone() };
+        let tx = &mut Tx::default();
+        t3_branch::begin_draft(&mut app, tx, &thread, fixtures.project);
+        let initial = launch(&app, &thread).unwrap();
+        assert_eq!(initial["cwd"], "/home/dev/atlas");
+        assert!(initial["worktreePath"].is_null());
+        assert_eq!(initial["env"], json!({"T3CODE_PROJECT_ROOT":"/home/dev/atlas"}));
+        let other = app.get::<t3_store::Store>().thread(&fixtures.long).unwrap().clone();
+        t3_branch::start_beside(&mut app, tx, &thread, &other);
+        let beside = launch(&app, &thread).unwrap();
+        assert_eq!(beside["cwd"], "/home/dev/.worktrees/atlas/search");
+        assert_eq!(beside["env"]["T3CODE_WORKTREE_PATH"], beside["cwd"]);
+        assert_eq!(beside, launch(&app, &fixtures.long).unwrap());
+    }
 }

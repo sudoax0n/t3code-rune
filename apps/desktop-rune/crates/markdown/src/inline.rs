@@ -126,8 +126,10 @@ impl Writer<'_, '_> {
         let stop = loop {
             let rest = &text[at..];
             let Some(c) = rest.chars().next() else { break Stop::End };
+            // Chinese and Japanese put no space before an address.
             let word =
-                matches!(previous, ' ' | '\t' | '(' | '"' | '\'' | '|' | '*' | '_' | '\u{a0}');
+                matches!(previous, ' ' | '\t' | '(' | '"' | '\'' | '|' | '*' | '_' | '\u{a0}')
+                    || !previous.is_ascii() && c != '/';
             previous = c;
             if c == '<' {
                 match html::token(rest) {
@@ -442,16 +444,28 @@ impl Writer<'_, '_> {
             let may_be = growing && "t3-thread://".starts_with(word) && word.len() > 2;
             return (!may_be).then_some(0);
         }
+        // The id of a thread is plain letters.
+        let end = if is_thread {
+            word.find(|c: char| !c.is_ascii())
+        } else {
+            links::end_before_words(word)
+        };
+        let growing = growing && end.is_none();
         if growing && is_thread {
             return None;
         }
-        let mut word =
-            word.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '"', '*', '_', '~']);
+        let mut word = word[..end.unwrap_or(word.len())]
+            .trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '"', '*', '_', '~']);
         while word.ends_with(')') && word.matches(')').count() > word.matches('(').count() {
             word = &word[..word.len() - 1];
         }
         if let Some(thread) = links::thread_link(word) {
-            self.thread(thread, "", out);
+            let mut link = String::new();
+            self.thread(thread, "", &mut link);
+            return Some(word.len() + links::push_between(out, &link, &rest[word.len()..]));
+        } else if let Some(length) = links::push_address(out, rest) {
+            self.host(word);
+            return Some(length);
         } else {
             out.push_str(word);
             if !growing {
@@ -766,7 +780,10 @@ pub enum Read<'a> {
 /// Reads `[words](destination "title")` at the start of `text`.
 pub fn read_link(text: &str) -> Read<'_> {
     let bytes = text.as_bytes();
-    let (mut depth, mut at) = (0, 0);
+    if !text.starts_with('[') {
+        return Read::Not;
+    }
+    let (mut depth, mut at) = (1, 1);
     let close = loop {
         match bytes.get(at) {
             None => return Read::Unfinished,

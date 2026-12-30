@@ -61,6 +61,7 @@ fn drift(app: &mut App) {
 fn connect(app: &mut App, tx: &mut Tx) {
     let (url, token) = (std::env::var("T3_URL").unwrap(), std::env::var("T3_TOKEN").unwrap());
     let home = EnvironmentId::from("local");
+    t3_settings_connections::register(app);
     let session = t3_core::session::Session::sign_in(&url, &token).expect("signs in");
     let client = session.connect(|_| {}).expect("connects");
     let access_token = session.access_token.clone();
@@ -110,6 +111,14 @@ fn act(app: &mut App, tx: &mut Tx) {
         for an aisle seat, and told Sam you will be late for lunch. The hotel still wants a card.";
     let (mut own, mut bolt, mut cards) = (json!({}), json!({}), json!([]));
     match std::env::var("SCENE").as_deref().unwrap_or("message") {
+        "brief" => {
+            t3_store::fixtures::fill(app);
+            own = said("Good morning! Your first meeting is at ten.", "self");
+            own["threadId"] = json!("unread");
+            own["recentRuns"] = json!([{
+                "trigger": "brief", "runId": "unread-run", "outcome": "replied", "at": now,
+            }]);
+        }
         "short" => own = said("Done!", "pet"),
         "message" => own = said(long, "pet"),
         "chat" => {

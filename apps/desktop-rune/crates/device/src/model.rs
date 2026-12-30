@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use t3_core::App;
 use t3_prefs::t;
@@ -12,7 +12,7 @@ use t3_rpc::RpcError;
 /// A host's id and a device's id on it.
 pub type DeviceKey = (String, String);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Platform {
     Ios,
@@ -141,6 +141,7 @@ pub struct Session {
     pub host_id: String,
     pub device_id: String,
     pub opened_at: String,
+    pub opened_as: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

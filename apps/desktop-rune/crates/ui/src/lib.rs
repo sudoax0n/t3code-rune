@@ -29,10 +29,12 @@ mod menu;
 pub mod motion;
 mod popover;
 mod qr;
+mod search_menu;
 mod select;
 mod settings;
 mod state;
 mod status;
+pub mod tab_strip;
 mod toast;
 mod toggles;
 
@@ -51,6 +53,7 @@ pub use qr::*;
 use rune::Color;
 /// Where a popup sits beside its trigger.
 pub use rune_kit::Placement;
+pub use search_menu::{open_search_menu, search_menu};
 pub use select::*;
 pub use settings::*;
 pub use state::{any_open, close, is_open, open, toggle};

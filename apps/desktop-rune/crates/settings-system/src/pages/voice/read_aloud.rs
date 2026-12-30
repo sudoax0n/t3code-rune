@@ -32,6 +32,7 @@ pub struct Speech {
     /// What `catalog` belongs to.
     source: Option<(EnvironmentId, String)>,
     catalog: Catalog,
+    system: Model,
     failed: bool,
     loaded: bool,
     /// The server has no key for the chosen service.
@@ -127,13 +128,26 @@ pub fn choose(app: &mut App, tx: &mut Tx, provider: ReadAloudProvider, server: O
 }
 
 pub fn leave(app: &mut App) {
-    if reader::status(app, options::SAMPLE).is_some() {
+    if reader::preview_status(app).is_some() {
         reader::stop(app);
     }
 }
 
 /// Reads the models and voices again each time another service is chosen.
 pub fn load(app: &App) -> El {
+    if client::settings(app).read_aloud.provider == ReadAloudProvider::System {
+        return on_open("read-aloud:system", |app, _| {
+            let Some(handle) = app.handle.clone() else { return };
+            std::thread::spawn(move || {
+                let voices = reader::system::voices();
+                handle.update(move |app: &mut App, _: &mut Tx| {
+                    let system = &mut speech(app).system;
+                    system.voices = voices.iter().map(|(_, id)| id.clone()).collect();
+                    system.voice_names = voices.into_iter().map(|(name, id)| (id, name)).collect();
+                });
+            });
+        });
+    }
     match source(app).filter(|(server, _)| app.environments.contains_key(server)) {
         Some((server, provider)) => {
             on_open(format!("read-aloud:{server}:{provider}"), |app, _| refresh(app))
@@ -285,7 +299,9 @@ pub fn section(app: &App) -> El {
             section = section.row(model_row(app, provider, catalog, model));
         }
     }
-    if catalog.supports_voice_selection && !catalog.models.is_empty() {
+    if settings.provider == ReadAloudProvider::System {
+        section = section.row(options::voice(app, Some(&speech.system)));
+    } else if catalog.supports_voice_selection && !catalog.models.is_empty() {
         let own = catalog.models.iter().find(|it| it.id == model);
         section = section.row(options::voice(app, own));
     }
@@ -309,7 +325,16 @@ fn provider(app: &App) -> El {
     let current = speech.source == from;
 
     let mut wrong = true;
+    let system = settings.provider == ReadAloudProvider::System;
     let about = match (&cloud, &speech.catalog.error) {
+        _ if system => {
+            wrong = !reader::system::available();
+            if wrong {
+                t(app, "System voices are unavailable.", &[])
+            } else {
+                t(app, "Read replies using the voices on this computer.", &[])
+            }
+        }
         (Some((_, provider)), _) if current && speech.keyless => {
             let here = t(app, "This environment", &[]);
             let named = [
@@ -357,6 +382,10 @@ fn provider(app: &App) -> El {
             trigger.name = place.clone().unwrap_or_else(gone);
             trigger.icon = Some(Icon::Monitor);
         }
+        (None, None) if system => {
+            trigger.name = t(app, "System voices", &[]);
+            trigger.icon = Some(Icon::Volume2);
+        }
         (None, None) => {}
     }
     let picker = menu(app, "read-aloud-provider", trigger.build(app), |menu| {
@@ -367,6 +396,15 @@ fn provider(app: &App) -> El {
                 .radio(settings.provider == ReadAloudProvider::Off)
                 .on_select(|app, tx| choose(app, tx, ReadAloudProvider::Off, None)),
         );
+        if system || reader::system::available() {
+            menu = menu.item(
+                MenuItem::new(t(app, "System voices", &[]))
+                    .key("system")
+                    .icon(Icon::Volume2)
+                    .radio(system)
+                    .on_select(|app, tx| choose(app, tx, ReadAloudProvider::System, None)),
+            );
+        }
         let servers = servers(app);
         if !servers.is_empty() {
             menu = menu.separator().label(t(app, "On an environment", &[]));

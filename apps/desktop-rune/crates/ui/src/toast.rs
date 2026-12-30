@@ -41,6 +41,7 @@ pub struct Toast {
     actions: Vec<(String, Handler)>,
     duration: Option<Duration>,
     persistent: bool,
+    on_dismiss: Option<Handler>,
     thread: Option<ThreadRef>,
     content: Option<Content>,
 }
@@ -56,6 +57,7 @@ impl Toast {
             actions: Vec::new(),
             duration: None,
             persistent: false,
+            on_dismiss: None,
             thread: None,
             content: None,
         }
@@ -117,6 +119,12 @@ impl Toast {
     /// Stays until dismissed.
     pub fn persistent(mut self) -> Self {
         self.persistent = true;
+        self
+    }
+
+    /// Runs when the user closes, swipes away or acts on this toast, including persistent ones.
+    pub fn on_dismiss(mut self, run: impl Fn(&mut App, &mut Tx) + 'static) -> Self {
+        self.on_dismiss = Some(Rc::new(run));
         self
     }
 
@@ -369,6 +377,15 @@ fn card(app: &App, item: &Item, width: f32, place: Place) -> El {
         .child(content)
 }
 
+fn user_dismiss(app: &mut App, tx: &mut Tx, key: &str) {
+    let callback =
+        app.get_mut::<Ui>().toasts.item(key).and_then(|item| item.toast.on_dismiss.take());
+    dismiss_toast(app, tx, key);
+    if let Some(run) = callback {
+        run(app, tx);
+    }
+}
+
 fn swipe(app: &mut App, key: &str, drag: &mut Drag, tx: &mut Tx) {
     const FAR: f32 = 60.0;
     // It follows to the right and up, and only gives a little the other way.
@@ -383,7 +400,7 @@ fn swipe(app: &mut App, key: &str, drag: &mut Drag, tx: &mut Tx) {
             tx.instant();
         }
         Phase::Up if !drag.escaped && item.pulled.iter().any(|far| *far > FAR) => {
-            dismiss_toast(app, tx, key);
+            user_dismiss(app, tx, key);
         }
         Phase::Up => {
             item.pulled = [0.0; 2];
@@ -425,7 +442,7 @@ fn content(app: &App, item: &Item) -> El {
         .key("dismiss")
         .size(ButtonSize::Micro)
         .kind(ButtonKind::GhostMuted)
-        .on_press(move |app, tx| dismiss_toast(app, tx, &key))
+        .on_press(move |app, tx| user_dismiss(app, tx, &key))
         .build(app);
     if let Some(draw) = &toast.content {
         let own = col().grow(1.0).shrink().min_w(0.0).child(draw(app));
@@ -469,7 +486,7 @@ fn buttons(app: &App, item: &Item, long: bool) -> Vec<El> {
     for (index, (label, run)) in toast.actions.iter().enumerate() {
         let (key, run) = (item.key.clone(), run.clone());
         let button = small(label, format!("action-{index}")).on_press(move |app, tx| {
-            dismiss_toast(app, tx, &key);
+            user_dismiss(app, tx, &key);
             run(app, tx);
         });
         buttons.push(button.build(app));

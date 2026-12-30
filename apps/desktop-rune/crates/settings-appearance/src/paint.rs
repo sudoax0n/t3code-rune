@@ -11,8 +11,6 @@ use crate::roles::{Palette, Role};
 use crate::theme::{Appearance, MIDNIGHT, Theme};
 
 const READABLE: f64 = 4.5;
-/// Placeholders and timestamps, on the least favourable surface.
-const FAINT: f64 = 4.0;
 
 /// Interface settings that change colours.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -141,7 +139,7 @@ fn colors(p: &Palette, appearance: Appearance) -> Colors {
         text_strong: text(Role::Text),
         text_prose: text(Role::Text),
         text_muted: text(Role::MutedForeground),
-        text_faint: legible(p[Role::Placeholder], FAINT, &everywhere),
+        text_faint: text(Role::Placeholder),
         accent: solid(accent.rgb()),
         focus: legible(p[Role::Focus], 3.0, &[canvas, surface, overlay]),
         link: solid(link),
@@ -334,7 +332,7 @@ mod tests {
                 let c = paint.colors;
                 let mut check = |what: &str, ink: Color, on: Color, minimum: f32| {
                     let ratio = contrast(ink, on);
-                    if ratio < minimum - 0.05 {
+                    if ratio < minimum {
                         faults.push(format!("{} {appearance:?} {what} {ratio:.2}", theme.id));
                     }
                 };
@@ -353,11 +351,11 @@ mod tests {
                     check(&format!("text on {name}"), c.text, on, 6.4);
                     check(&format!("prose on {name}"), c.text_prose, on, 6.4);
                     check(&format!("muted on {name}"), c.text_muted, on, 4.5);
-                    check(&format!("faint on {name}"), c.text_faint, on, 3.9);
+                    check(&format!("faint on {name}"), c.text_faint, on, 4.5);
                 }
                 check("text on selection", c.text, c.selection, 4.5);
-                // Midnight's own accent, #4c6ef5, sits just under 4.5.
-                check("white on accent", Color::WHITE, c.accent, 4.35);
+                // Midnight's own accent, #4c6ef5, is 4.32.
+                check("white on accent", Color::WHITE, c.accent, 4.3);
                 check("link", c.link, c.canvas, 4.5);
                 check("link on message", c.link, c.message, 4.5);
                 check("code", c.inline_code, c.code_background, 4.5);

@@ -38,6 +38,17 @@ fn reads(text: &str, expected: &str) {
 }
 
 #[test]
+fn task_offsets_survive_rewritten_text_and_identical_markers() {
+    let raw = "é <b>bold</b>\r\n<!-- - [ ] hidden -->\r\n\r\n- [ ] same\r\n  - [ ] same";
+    let doc = read(raw, false);
+    let Part::Text(piece) = &doc.parts[0] else { panic!() };
+    let rendered = piece.text.rfind("[ ]").unwrap();
+    assert_ne!(rendered, raw.rfind("[ ]").unwrap());
+    assert_eq!(piece.tasks.len(), 2);
+    assert_eq!(piece.tasks[1], (rendered, raw.rfind("[ ]").unwrap()));
+}
+
+#[test]
 fn html_becomes_markdown() {
     reads("a<br>b", "a\\\nb");
     reads("<p align=\"center\">\n  <b>Hi</b> there\n</p>\nnext", "**Hi** there\n\nnext");
@@ -73,6 +84,17 @@ fn details_and_alerts_hold_their_own_blocks() {
 fn math_marks_are_words_when_math_is_off() {
     reads("costs $5 and `$x` or \\(a\\)", "costs \\$5 and `$x` or (a\\)");
     assert_eq!(written(&read("costs $5", true).parts).trim(), "costs $5");
+}
+
+#[test]
+fn inline_code_with_digits_after_unicode_stays_code() {
+    let message = "Changed `1→2` to `3→4` in `café2`.";
+    reads(message, message);
+}
+
+#[test]
+fn a_link_label_starting_with_bang_is_not_always_an_image() {
+    reads("[!→[x]](https://a.dev)", "[!→[x]](<https://a.dev>)");
 }
 
 #[test]
@@ -138,6 +160,26 @@ fn a_growing_message_only_grows() {
     doc.update(text, false, &rules(false), 0);
     assert_eq!(written(&doc.parts), written(&read(text, false).parts));
     assert!(last.iter().all(|(epoch, _)| *epoch == last[0].0));
+}
+
+#[test]
+fn links_end_where_words_without_a_space_follow() {
+    let thread = "https://app.t3.codes/threads/e/t";
+    let shown = "[Thread](<t3-thread-at:e#t>)";
+    reads(&format!("{thread}这里有，表格"), &format!("{shown}这里有，表格"));
+    reads(&format!("看**{thread}**这里"), &format!("&#30475;**{shown}**&#36825;里"));
+    reads(
+        "看https://a.dev/b这里 https://a.dev/wiki/中文",
+        "看<https://a.dev/b>这里 https://a.dev/wiki/中文",
+    );
+
+    let text = "看https://a.dev/b这里有";
+    let mut doc = Doc::default();
+    for (at, c) in text.char_indices() {
+        doc.update(&text[..at + c.len_utf8()], true, &rules(false), 0);
+    }
+    doc.update(text, false, &rules(false), 0);
+    assert_eq!(written(&doc.parts), written(&read(text, false).parts));
 }
 
 #[test]
@@ -269,4 +311,23 @@ fn a_page_shows_uploads_between_its_paragraphs() {
         "<table><tr><td>Now</td><td><video src=\"https://a.dev/a.mp4\"></video></td></tr></table>",
         "|  |  |\n| --- | --- |\n| Now | [Video](<https://a.dev/a.mp4>) |",
     );
+}
+
+#[test]
+fn a_task_inside_a_footnote_cannot_claim_the_next_visible_box() {
+    let raw = "[^note]: details\n  - [ ] hidden\n1.  [ ] visible";
+    let doc = read(raw, false);
+    let Part::Text(piece) = &doc.parts[0] else { panic!() };
+    let rendered = piece.text.find("[ ]").unwrap();
+    assert_eq!(&*piece.tasks, &[(rendered, raw.rfind("[ ]").unwrap())]);
+}
+
+#[test]
+fn task_offsets_allow_a_tab_or_a_line_break_after_the_bullet() {
+    for raw in ["-\t[ ] first", "1.\t[ ] second", "-\n  [ ] third", "> -\n>   [ ] quoted"] {
+        let doc = read(raw, false);
+        let Part::Text(piece) = &doc.parts[0] else { panic!() };
+        let at = piece.text.find("[ ]").unwrap();
+        assert_eq!(piece.tasks.as_slice(), &[(at, raw.find("[ ]").unwrap())], "{raw}");
+    }
 }

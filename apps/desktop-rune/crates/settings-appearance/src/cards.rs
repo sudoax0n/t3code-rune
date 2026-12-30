@@ -337,7 +337,7 @@ fn variants(
     let shown = *used.or_else(|| options.first())?;
     let open =
         app.get::<Page>().fan.as_ref().is_some_and(|(open, of)| open == id && *of == appearance);
-    let side = if appearance.is_dark() { 52.0 } else { -52.0 };
+    let side: f32 = if appearance.is_dark() { 52.0 } else { -52.0 };
     let word = if appearance.is_dark() { t(app, "Dark", &[]) } else { t(app, "Light", &[]) };
 
     let choose = |at: usize| {
@@ -409,7 +409,9 @@ fn variants(
 
     let small = options.iter().enumerate().filter(|_| count > 1).map(|(place, at)| {
         let along = place as f32 / (count - 1) as f32 - 0.5;
-        let spread = 68.0_f32.max(30.0 * (count - 1) as f32).min(100.0);
+        // Leave the outer option and its focus ring inside the rounded card.
+        let room = CARD_MIN - 2.0 * (side.abs() + 14.0 + 3.0);
+        let spread = (30.0 * (count - 1) as f32).clamp(68.0, room);
         let (x, y) = if open { (along * spread, along.abs() * 10.0) } else { (0.0, 28.0) };
         let on = is_picked(app, &themes[*at], appearance);
         let says = match appearance {

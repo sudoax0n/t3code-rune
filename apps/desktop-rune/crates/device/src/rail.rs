@@ -217,9 +217,17 @@ impl Rail<'_> {
         menu(app, "device-more-menu", trigger, |menu| {
             menu.placement(Placement::LeftEnd)
                 .item(
+                    MenuItem::new(t(app, "Float device over chat", &[]))
+                        .key("device-float")
+                        .icon(Icon::PictureInPicture2)
+                        .on_select(self.on(|app, tx, thread| {
+                            app.emit(tx, state::FloatRequested(thread.clone()))
+                        })),
+                )
+                .item(
                     MenuItem::new(t(app, "Close device panel", &[]))
                         .icon(Icon::X)
-                        .on_select(self.on(|app, _, thread| state::close(app, thread))),
+                        .on_select(self.on(state::close)),
                 )
                 .separator()
                 .item(

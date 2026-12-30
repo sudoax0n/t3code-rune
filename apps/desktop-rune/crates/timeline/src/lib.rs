@@ -8,8 +8,10 @@ mod derive;
 mod footer;
 mod minimap;
 mod place;
+mod reader;
 mod rows;
 mod state;
+mod sync;
 mod view;
 
 use rune::{Cx, El, Tx};
@@ -60,7 +62,43 @@ pub fn register(app: &mut App) {
             place::refresh(app, tx, pane);
         }
     });
-    app.on::<RevealItem>(|app, tx, it| place::reveal(app, tx, &it.thread, &it.item));
+    app.on::<RevealItem>(|app, tx, it| place::reveal(app, tx, &it.thread, &it.item, None));
+    // Navigation from a pop-out is asynchronous. Do both steps in the destination
+    // window so the reveal cannot run against the outgoing timeline.
+    struct Jump(Option<std::sync::Arc<str>>, t3_core::citation::Citation);
+    app.on::<t3_core::citation::Reveal>(|app, tx, t3_core::citation::Reveal(quote)| {
+        let route = t3_core::Route::Thread(quote.thread.clone());
+        let window = if let Some(window) = app.window_of(&route) {
+            Some(window.clone())
+        } else if showing(app, &quote.thread).is_some() {
+            app.window().cloned()
+        } else {
+            if app.get::<t3_store::Store>().thread(&quote.thread).is_none() {
+                return;
+            }
+            None
+        };
+        if window.as_ref() != app.window() {
+            tx.focus_window(window.as_deref().unwrap_or("main"));
+        }
+        app.emit(tx, Jump(window, quote.clone()));
+    });
+    app.on_per_window::<Jump>(|app, tx, Jump(window, quote)| {
+        if window.as_ref() != app.window() {
+            return;
+        }
+        if showing(app, &quote.thread).is_none() {
+            app.emit(tx, Navigate(t3_core::Route::Thread(quote.thread.clone())));
+        }
+        place::reveal(app, tx, &quote.thread, &quote.message, Some(quote.clone()));
+    });
+    // An automatic word change should not reopen folds or replace an outstanding jump.
+    app.on_per_window::<t3_settings_system::read_aloud::Follow>(|app, tx, it| {
+        let Some(pane) = showing(app, &it.thread) else { return };
+        if !t3_thread_find::is_open(app, &it.thread) {
+            place::follow(tx, &it.thread, pane, &it.item);
+        }
+    });
     app.on::<t3_timeline_work::Toggled>(|app, tx, it| {
         if it.open && showing(app, &it.thread).is_some() {
             tx.release_stick_bottom(viewport_key(&it.thread));

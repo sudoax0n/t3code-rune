@@ -1,34 +1,53 @@
-//! The row of tabs along the top of the window.
+//! The row of tabs along the top of the window. The one on screen opens into the page below it, and
+//! a split view is one tab with two halves.
+
+use std::cell::Cell;
+use std::ops::Range;
+use std::rc::Rc;
 
 use rune::{
-    Anim, Cx, Drag, DragAutoScroll, El, Phase, ScrollPos, Spring, SpringPair, Transition, Tx, el,
-    row, text,
+    Anim, Cx, Drag, DragAutoScroll, El, Path, Phase, ScrollPos, Shape, Spring, SpringPair,
+    Transition, Tx, col, el, row, text,
 };
-use t3_core::{App, Route, Slot, ThreadRef, motion};
+use t3_core::{App, Route, Slot, Split, ThreadRef, motion};
 use t3_prefs::{keys, t};
 use t3_store::Store;
-use t3_ui::{Button, ButtonSize, Icon, Menu, MenuItem, Placement, font, icon};
+use t3_ui::{Button, ButtonKind, ButtonSize, Icon, Menu, MenuItem, Placement, font, icon};
 
 use crate::{
-    ThreadTabs, close, is_on, keep, new_tab, project_of, separate, show, split, split_with_new,
-    tabs, update,
+    ThreadTabs, close, drop_on, focus_pane, is_on, new_tab, project_of, separate, show, split,
+    split_with_new, swap, tabs, toggle_pinned, toggle_split, update,
 };
 
 pub const STRIP: &str = "thread-tab-strip";
+pub const MENU: &str = "thread-tab-menu";
 /// What the tabs and the button after them share.
 const ROOM: &str = "thread-tab-room";
-/// The tabs' middle is level with the window's own buttons and the one that hides the sidebar.
-const TOP: f32 = 11.0;
-const HEIGHT: f32 = 44.0;
-const TAB: f32 = 30.0;
-const GAP: f32 = 2.0;
-const PLUS: f32 = 28.0;
+/// The tabs' middle is level with the button that hides the sidebar and, except on Windows, with the
+/// window's own buttons.
+const TOP: f32 = 9.0;
+const TAB: f32 = 34.0;
+pub const HEIGHT: f32 = TOP + TAB;
+/// From the edge of a tab to its fill.
+const INSET: f32 = 3.0;
+const FILL: f32 = TAB - 2.0 * INSET;
+/// How far the active tab's foot reaches past it on each side, into the page.
+const FOOT: f32 = 8.0;
+const ROUND: f32 = 10.0;
+const PLUS: f32 = 32.0;
 /// Tabs share the room between these widths, and scroll when there are too many.
-const NARROW: f32 = 136.0;
+const NARROW: f32 = 52.0;
 const WIDE: f32 = 208.0;
-// The icon, chevron, status, gaps and padding around the active label.
-const ACTIVE_CHROME: f32 = 14.0 + 24.0 + 16.0 + 3.0 * 7.0 + 16.0;
-const ACTIONS: &str = "thread-tab-actions";
+/// The tab on screen stays wide enough to read.
+const ACTIVE: f32 = 128.0;
+const ACTIVE_HALF: f32 = 118.0;
+const PINNED: f32 = 98.0;
+/// Half of a split view, as a share of a whole tab.
+const HALF: f32 = 0.72;
+/// Narrower tabs have no room for a way to close them.
+const CLOSES: f32 = 84.0;
+/// Narrower tabs would show a letter of their title at most, so they show only the icon.
+const TITLED: f32 = 72.0;
 /// Shorter travel is a click with an unsteady hand.
 const DRAG_START: f32 = 6.0;
 
@@ -36,56 +55,91 @@ const DRAG_START: f32 = 6.0;
 pub struct Strip {
     /// The width tabs keep while they are closed one after another with the pointer, so the next
     /// one's button comes to lie under it.
-    held: Option<Widths>,
+    held: Option<f32>,
     dragging: Option<Dragging>,
+    /// The half of the page a thread from the sidebar is held over, true for the right one.
+    pub(super) beside: Option<bool>,
+    /// Where the halves are, or would be. None while the page has no room for two.
+    halves: Cell<Option<split::Halves>>,
     scrolled: f32,
+    pub menu: Option<ThreadRef>,
 }
 
 impl Strip {
-    /// The half of the page a tab is held over, true for the right one.
+    /// The half of the page a tab or a thread is held over, true for the right one.
     pub fn over(&self) -> Option<bool> {
-        self.dragging.as_ref()?.over
+        self.dragging.as_ref().map_or(self.beside, |held| held.over)
+    }
+
+    fn half_at(&self, at: [f32; 2]) -> Option<bool> {
+        self.halves.get()?.at(at)
+    }
+
+    /// The same for a thread from the sidebar, which is only on its way until it reaches the page.
+    fn half_from_list(&self, at: [f32; 2]) -> Option<bool> {
+        self.half_at(at).filter(|_| self.halves.get().is_some_and(|halves| halves.spans(at[0])))
     }
 }
 
-#[derive(Clone, Copy)]
-struct Widths {
-    normal: f32,
-    active: f32,
+/// What a tab's width depends on beside the room.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Place {
+    pinned: bool,
+    half: bool,
+    /// On screen, in either half.
+    shown: bool,
 }
 
-impl Widths {
-    fn fit(room: f32, count: usize, title: &str) -> Self {
-        let count = count.max(1) as f32;
-        let space = room - GAP * (count - 1.0);
-        let words = rune::text::measure(title, &[], font::SMALL_MEDIUM, None).0;
-        let wanted = (words.ceil() + ACTIVE_CHROME + 6.0).clamp(WIDE, 380.0);
-        // Scroll inactive tabs before reducing the active title to just a few letters.
-        let minimum = room.clamp(NARROW, WIDE);
-        let active = (space - NARROW * (count - 1.0)).clamp(minimum, wanted);
-        let normal = ((space - active) / (count - 1.0).max(1.0)).floor().clamp(NARROW, WIDE);
-        Self { normal, active }
-    }
-
-    // A dragged tab passes a neighbour at the midpoint of that neighbour's slot.
-    fn destination(self, from: usize, dx: f32, count: usize, active: Option<usize>) -> usize {
-        let mut to = from;
-        let mut remaining = dx.abs();
-        let direction = if dx < 0.0 { -1 } else { 1 };
-        while let Some(next) = to.checked_add_signed(direction).filter(|i| *i < count) {
-            let step = self.of(Some(next) == active) + GAP;
-            if remaining < step / 2.0 {
-                break;
-            }
-            remaining -= step;
-            to = next;
+impl Place {
+    fn of(app: &App, thread: &ThreadRef, here: Option<&ThreadRef>) -> Self {
+        let partner = tabs(app).partner(thread).map(|(partner, _)| partner);
+        Self {
+            pinned: tabs(app).is_pinned(thread),
+            half: partner.is_some(),
+            shown: here.is_some_and(|here| here == thread || partner == Some(here)),
         }
-        to
     }
 
-    fn of(self, active: bool) -> f32 {
-        if active { self.active } else { self.normal }
+    /// Where a whole tab gets `share`.
+    fn width(self, share: f32) -> f32 {
+        if self.pinned {
+            return PINNED;
+        }
+        // The tab strip is the only place the two titles appear. Give both the room when it fits.
+        if self.shown {
+            share.max(if self.half { ACTIVE_HALF } else { ACTIVE })
+        } else if self.half {
+            (share * HALF).round()
+        } else {
+            share
+        }
     }
+}
+
+/// The widest a whole tab can be for all to fit.
+fn fit(room: f32, places: &[Place]) -> f32 {
+    let fits = |share: f32| places.iter().map(|place| place.width(share)).sum::<f32>() <= room;
+    let mut share = WIDE;
+    while share > NARROW && !fits(share) {
+        share -= 1.0;
+    }
+    share
+}
+
+/// Where a tab dragged this far lands. It passes a neighbour at the middle of that one, and stays
+/// among the pinned tabs or the others.
+fn destination(from: usize, dx: f32, widths: &[f32], among: Range<usize>) -> usize {
+    let mut to = from;
+    let mut remaining = dx.abs();
+    let direction = if dx < 0.0 { -1 } else { 1 };
+    while let Some(next) = to.checked_add_signed(direction).filter(|at| among.contains(at)) {
+        if remaining < widths[next] / 2.0 {
+            break;
+        }
+        remaining -= widths[next];
+        to = next;
+    }
+    to
 }
 
 struct Dragging {
@@ -95,13 +149,19 @@ struct Dragging {
     /// Where the strip was scrolled to when the drag began.
     scroll: f32,
     over: Option<bool>,
+    pointer: [f32; 2],
 }
 
-pub fn tab_key(thread: &ThreadRef) -> String {
+fn card_key(thread: &ThreadRef) -> String {
     format!("thread-tab-{}-{}", thread.environment, thread.thread)
 }
 
-fn visible(app: &App) -> bool {
+/// Ends as the trigger of the card that opens over it.
+pub fn tab_key(thread: &ThreadRef) -> String {
+    format!("{}-trigger", card_key(thread))
+}
+
+pub fn visible(app: &App) -> bool {
     is_on(app)
         && !matches!(app.route, Route::Page("welcome" | "pair"))
         && app.get::<Store>().projects().next().is_some()
@@ -111,32 +171,47 @@ fn bot(app: &App) -> bool {
     matches!(&app.route, Route::Thread(thread) if t3_bots::is_bot_thread(app, thread))
 }
 
+/// Whether the bar has the tools of the thread on screen.
+pub fn has_tools(app: &App) -> bool {
+    visible(app) && !bot(app) && !app.is_elsewhere()
+}
+
 /// A bot's work bar has its own controls. All other threads use the strip as their header.
 pub fn header(app: &App, cx: &mut Cx<App>) -> Option<El> {
     if visible(app) && !bot(app) { None } else { app.slot(&Slot::Header, cx) }
 }
 
 pub fn strip(app: &App, cx: &mut Cx<App>) -> Option<El> {
+    let strip = &app.get::<ThreadTabs>().strip;
     if !visible(app) {
+        strip.halves.set(None);
         return None;
     }
-    let strip = &app.get::<ThreadTabs>().strip;
     let open = &tabs(app).open;
-    let room = cx.layout_size(ROOM).map_or(f32::INFINITY, |[width, _]| width - PLUS - GAP);
+    // The feet of the outer tabs are inside the list, or it would cut them off.
+    let room = cx.layout_size(ROOM).map_or(f32::INFINITY, |[width, _]| width - PLUS - 2.0 * FOOT);
     let shown = t3_composer::current(app);
-    let active_index = shown.as_ref().and_then(|thread| tabs(app).index(thread));
-    let widths = strip.held.unwrap_or_else(|| {
-        let name = shown.as_ref().map(|thread| title(app, thread)).unwrap_or_default();
-        Widths::fit(room, open.len(), &name)
-    });
-    let page = shown.as_ref().and_then(|_| cx.layout(split::PAGE)).filter(split::has_room);
+    let places: Vec<Place> =
+        open.iter().map(|thread| Place::of(app, thread, shown.as_ref())).collect();
+    let share = strip.held.unwrap_or_else(|| fit(room, &places));
+    let widths: Rc<[f32]> = open
+        .iter()
+        .zip(&places)
+        .map(|(thread, place)| {
+            let least = if t3_header::is_renaming(app, thread) { WIDE } else { 0.0 };
+            place.width(share).max(least)
+        })
+        .collect();
+    strip.halves.set(shown.as_ref().and_then(|_| split::Halves::of(app, cx)));
     let all = open.iter().enumerate().map(|(index, thread)| {
-        let active = shown.as_ref() == Some(thread);
-        if active && let Some(field) = t3_header::tab_rename(app, thread) {
-            return row().key(tab_key(thread)).size(widths.active, TAB).items_center().child(field);
+        if let Some(field) = t3_header::tab_rename(app, thread) {
+            let line = row().key(tab_key(thread)).size(widths[index], TAB).px(6.0).items_center();
+            let first = tabs(app).partner(thread).is_none_or(|(_, is_right)| is_right);
+            let ground = ground(app, index, first, &places, &widths);
+            return line.shrink_by(0.0).children(ground).child(field);
         }
-        let tab = tab(app, thread, active, widths);
-        draggable(app, tab, thread, index, widths, active_index, page)
+        let tab = tab(app, thread, index, &places, &widths, share);
+        draggable(app, tab, thread, index, &widths)
     });
     let follow = |app: &mut App, scroll: ScrollPos, tx: &mut Tx| {
         app.get_mut::<ThreadTabs>().strip.scrolled = scroll.offset[0];
@@ -160,32 +235,76 @@ pub fn strip(app: &App, cx: &mut Cx<App>) -> Option<El> {
         .on_hover_change(release)
         .role("tablist")
         .label(t(app, "Open threads", &[]))
-        .child(row().gap(GAP).h_full().items_center().children(all));
+        .child(row().px(FOOT).h_full().items_center().children(all));
     let add = Button::icon(Icon::Plus, t(app, "New tab", &[]))
         .key("thread-tab-new")
         .size(ButtonSize::Compact)
         .on_press(new_tab);
-    let add = match keys::label(app, "tabs.new") {
-        Some(keys) => add.shortcut(keys),
-        None => add,
-    };
+    let add = with_keys(app, add, "tabs.new").build(app);
     let room = row()
         .key(ROOM)
         .grow(1.0)
         .min_w(0.0)
-        .gap(GAP)
+        .gap(2.0)
         .items_center()
         .child(list)
-        .child(add.build(app).no_window_drag().shrink_by(0.0));
+        .child(add.no_window_drag().shrink_by(0.0));
     let available = cx.layout_size("thread-tab-line").map_or(cx.window_width(), |[w, _]| w);
-    let tools = shown
-        .as_ref()
-        .filter(|_| !bot(app) && !app.is_elsewhere())
-        .and_then(|thread| t3_header::tab_tools(app, cx, thread, available));
-    let line =
-        row().key("thread-tab-line").w_full().h(TAB).items_center().child(room).children(tools);
+    let threads = shown.as_ref().filter(|_| has_tools(app));
+    let tools = threads.and_then(|thread| t3_header::tab_tools(app, cx, thread, available));
+    // Always here, so that the panel is closed where it was opened.
+    let panel = threads.map(|thread| {
+        let button = Button::icon(Icon::PanelRight, t(app, "Toggle right panel", &[]))
+            .key("rightPanel.toggle")
+            .kind(ButtonKind::GhostMuted)
+            .size(ButtonSize::Compact)
+            .pressed(t3_right_panel::is_open_beside(app, thread))
+            .on_press(|app, tx| {
+                app.run_command("rightPanel.toggle", tx);
+            });
+        with_keys(app, button, "rightPanel.toggle").build(app).no_window_drag().shrink_by(0.0)
+    });
+    let halves = threads.map(|_| {
+        let is_split = Split::thread(app).is_some();
+        let label = if is_split { "Close split view" } else { "Split view" };
+        let button = Button::icon(Icon::Columns2, t(app, label, &[]))
+            .key("thread-tab-split")
+            .size(ButtonSize::Compact)
+            .pressed(is_split)
+            .on_press(toggle_split);
+        with_keys(app, button, "tabs.split").build(app).no_window_drag().shrink_by(0.0)
+    });
+    let mut ends = row()
+        .gap(2.0)
+        .items_center()
+        .shrink_by(0.0)
+        .children(tools)
+        .children(panel)
+        .children(halves);
+    if cfg!(windows) {
+        // Level with the window's own buttons beside them, which are in the middle of the strip.
+        ends = ends.pb(TOP);
+    }
+    let line = row()
+        .key("thread-tab-line")
+        .w_full()
+        .h(TAB)
+        .gap(2.0)
+        .items_center()
+        .child(room)
+        .child(ends);
+    menu(app);
+    carried(app);
     let bar = row().w_full().h(HEIGHT).pt(TOP).items_start().child(line);
-    Some(t3_sidebar_chrome::fit_bar(app, cx, "thread-tabs", [12.0; 2], bar))
+    // The first tab's foot meets the page after its rounded corner.
+    Some(t3_sidebar_chrome::fit_bar(app, cx, "thread-tabs", [10.0, 12.0], bar))
+}
+
+fn with_keys(app: &App, button: Button, command: &str) -> Button {
+    match keys::label(app, command) {
+        Some(keys) => button.shortcut(keys),
+        None => button,
+    }
 }
 
 pub fn title(app: &App, thread: &ThreadRef) -> String {
@@ -199,17 +318,77 @@ pub fn title(app: &App, thread: &ThreadRef) -> String {
     t(app, if is_new { "New thread" } else { "Thread" }, &[])
 }
 
-fn tab(app: &App, thread: &ThreadRef, active: bool, widths: Widths) -> El {
-    let width = widths.of(active);
-    let c = &app.colors;
-    let preview = tabs(app).preview.as_ref() == Some(thread);
-    let title = title(app, thread);
-    let key = tab_key(thread);
+/// The icon of a thread's project.
+pub fn lead(app: &App, thread: &ThreadRef) -> El {
     let store = app.get::<Store>();
     let project = project_of(app, thread).and_then(|id| store.project(&thread.environment, &id));
-    let lead = match project {
-        Some(project) => t3_images::project(app, &thread.environment, project, 14.0),
-        None => icon(Icon::MessageSquare, 14.0).color(c.text_muted),
+    match project {
+        Some(project) => t3_images::project(app, &thread.environment, project, 16.0),
+        None => icon(Icon::MessageSquare, 16.0).color(app.colors.text_muted),
+    }
+}
+
+/// The active tab: round at the top, and spreading at the foot where it meets the page.
+fn opening(app: &App, width: f32) -> El {
+    let ink = app.colors.canvas;
+    // What turns a cubic curve into a quarter of a circle.
+    const BEND: f32 = 0.5523;
+    let draw = move |[w, h]: [f32; 2], _| {
+        let (foot, round) = (FOOT * BEND, ROUND * BEND);
+        let (left, right) = (FOOT, w - FOOT);
+        let outline = Path::new()
+            .move_to([0.0, h])
+            .cubic_to([foot, h], [left, h - FOOT + foot], [left, h - FOOT])
+            .line_to([left, ROUND])
+            .cubic_to([left, ROUND - round], [left + ROUND - round, 0.0], [left + ROUND, 0.0])
+            .line_to([right - ROUND, 0.0])
+            .cubic_to([right - ROUND + round, 0.0], [right, ROUND - round], [right, ROUND])
+            .line_to([right, h - FOOT])
+            .cubic_to([right, h - FOOT + foot], [w - foot, h], [w, h])
+            .close();
+        Shape::new().fill_path(&outline, ink)
+    };
+    let shape = el().key("opening").absolute(-FOOT, 0.0).size(width + 2.0 * FOOT, TAB);
+    shape.shape_with(draw).a11y_hidden()
+}
+
+/// What is under a tab that is on screen or half of a split view. The left half draws it for both.
+/// A tab on its way somewhere else has its own.
+fn ground(app: &App, index: usize, first: bool, places: &[Place], widths: &[f32]) -> Option<El> {
+    let place = places[index];
+    let unit = if place.half { index..(index + 2).min(widths.len()) } else { index..index + 1 };
+    let held = app.get::<ThreadTabs>().strip.dragging.as_ref().map(|held| held.from);
+    if !first || held.is_some_and(|held| unit.contains(&held)) {
+        return None;
+    }
+    let width = widths[unit].iter().sum();
+    if place.shown {
+        return Some(opening(app, width));
+    }
+    place.half.then(|| fill(0.0, width).key("pair").fill(app.colors.hover()))
+}
+
+fn fill(x: f32, width: f32) -> El {
+    el().absolute(x + INSET, INSET).size(width - 2.0 * INSET, FILL).radius(7.0).a11y_hidden()
+}
+
+fn tab(
+    app: &App,
+    thread: &ThreadRef,
+    index: usize,
+    places: &[Place],
+    widths: &[f32],
+    share: f32,
+) -> El {
+    let (place, width) = (places[index], widths[index]);
+    let c = &app.colors;
+    // In a split view, the half the page's own thread is in.
+    let focused = t3_composer::current(app).as_ref() == Some(thread);
+    let title = title(app, thread);
+    let partner = tabs(app).partner(thread);
+    let (first, last) = match partner {
+        Some((_, is_right)) => (is_right, !is_right),
+        None => (true, true),
     };
     let on = |run: fn(&mut App, &mut Tx, &ThreadRef)| {
         let target = thread.clone();
@@ -217,161 +396,262 @@ fn tab(app: &App, thread: &ThreadRef, active: bool, widths: Widths) -> El {
     };
     let target = thread.clone();
     let close_here = move |app: &mut App, tx: &mut Tx| {
-        app.get_mut::<ThreadTabs>().strip.held = Some(widths);
+        app.get_mut::<ThreadTabs>().strip.held = Some(share);
         close(app, tx, std::slice::from_ref(&target));
     };
-    // The sign for news gives way to the button under the pointer.
-    let mark = t3_sidebar_row::mark(app, thread);
-    let rest = if active && mark.is_none() { 1.0 } else { 0.0 };
-    let button = row()
-        .key(format!("{key}-close"))
-        .absolute(-2.0, -2.0)
-        .size(20.0, 20.0)
-        .center()
-        .radius(6.0)
-        .group_opacity(rest, 1.0)
-        .hover_fill(c.hover())
-        .role("button")
-        .label(t3_prefs::t!(app, "Close {title}", title = title.clone()))
-        .child(icon(Icon::X, 12.0).color(c.text_muted))
-        .on_press(close_here.clone());
-    let end = el().key("end").size(16.0, 16.0).shrink_by(0.0);
-    let end = end.children(mark.map(|mark| mark.group_opacity(1.0, 0.0))).child(button);
-    let style = if active { font::SMALL_MEDIUM } else { font::SMALL };
-    let tip = match project {
-        Some(project) => format!("{title}\n{}", project.title),
-        None => title.clone(),
-    };
-    let actions = (active && !bot(app)).then(|| {
-        let label = t3_prefs::t!(app, "Thread actions for {title}", title = title.clone());
-        let trigger = Button::icon(Icon::ChevronDown, label)
-            .size(ButtonSize::Xs)
-            .pressed(t3_ui::is_open(app, ACTIONS))
-            .build(app);
-        t3_ui::menu(app, ACTIONS, trigger, |menu| {
-            let menu = menu.placement(Placement::BottomEnd);
-            let menu = t3_header::tab_actions(app, menu, thread);
-            tab_menu(app, thread, menu, true)
-        })
-        .on_unmount(|app: &mut App, tx: &mut Tx| {
-            // A different tab can take the same trigger key while this menu is open.
-            if t3_ui::is_open(app, ACTIONS) {
-                t3_ui::close(app, tx, ACTIONS);
-            }
-        })
+
+    let keyboard = focused && !t3_right_panel::has_focus(app);
+    let chip_color = if keyboard { c.accent_soft() } else { c.row_highlight };
+    let chip = (place.half && focused).then(|| fill(0.0, width).key("chip").fill(chip_color));
+    let hover =
+        (!focused).then(|| fill(0.0, width).key("hover").fill(c.hover()).group_opacity(0.0, 1.0));
+    let next_shown = places.get(index + 1).is_some_and(|next| next.shown);
+    let line = (!place.shown && !next_shown && (last || !place.half)).then(|| {
+        let line = el().key("line").absolute(width - 0.5, 9.0).size(1.0, 16.0);
+        line.fill(c.text.alpha(0.16)).group_opacity(1.0, 0.0).a11y_hidden()
     });
-    let words = text(title.clone())
-        .key("title")
-        .font(if preview { style.italic() } else { style })
-        .color(if active { c.text } else { c.text_muted })
-        .truncate()
-        .grow(1.0)
-        .w(0.0)
-        .help(tip);
+
+    let lead = if place.half { t3_sidebar_row::split_mark(app, last) } else { lead(app, thread) };
+    let small = place.pinned || width < CLOSES;
+    let lead = match t3_sidebar_row::news(app, thread).filter(|_| small) {
+        Some((color, _)) => {
+            let ground = match (place.half && focused, place.shown) {
+                (true, _) => chip_color,
+                (_, true) => c.canvas,
+                _ => c.frame(),
+            };
+            let dot = el().key("news").absolute(8.0, 8.0).size(11.0, 11.0).radius(5.5);
+            el().size(16.0, 16.0).child(lead).child(dot.fill(color).border(2.0, ground))
+        }
+        None => lead,
+    };
+    let end = (!small).then(|| {
+        let mark = t3_sidebar_row::mark(app, thread);
+        let rest = if keyboard && mark.is_none() { 1.0 } else { 0.0 };
+        let button = row()
+            .key(format!("{}-close", card_key(thread)))
+            .absolute(-1.0, -1.0)
+            .size(18.0, 18.0)
+            .center()
+            .radius(5.0)
+            .group_opacity(rest, 1.0)
+            .hover_fill(c.text.alpha(0.12))
+            .role("button")
+            .label(t3_prefs::t!(app, "Close {title}", title = title.clone()))
+            .child(icon(Icon::X, 12.0).color(c.text_muted))
+            .on_press(close_here.clone());
+        // The sign for news gives way to the button under the pointer.
+        let mark = mark.map(|mark| mark.group_opacity(1.0, 0.0));
+        el().key("end").size(16.0, 16.0).shrink_by(0.0).children(mark).child(button)
+    });
+    let style = if focused { font::SMALL_MEDIUM } else { font::SMALL };
+    let titled = width >= TITLED;
+    let words = titled.then(|| text(title.clone())).map(|words| {
+        words
+            .key("title")
+            .font(style)
+            .color(if focused { c.text } else { c.text_muted })
+            .truncate_fade()
+            .grow(1.0)
+            .w(0.0)
+    });
     let tab = row()
-        .key(key.clone())
         .size(width, TAB)
         .shrink_by(0.0)
-        .pl(9.0)
-        .pr(7.0)
-        .gap(7.0)
+        .px(INSET + if place.half { 6.0 } else { 8.0 })
+        .gap(if place.half { 6.0 } else { 8.0 })
         .items_center()
         .radius(8.0)
         .hover_group()
         .role("tab")
-        .a11y_selected(active)
+        .a11y_selected(focused)
         .label(title)
         .focusable(true)
         .press_on_return()
-        .focus_ring(1.5, -1.5, c.focus)
+        .focus_ring(1.5, -INSET, c.focus)
         .no_window_drag()
         .click_slop(DRAG_START)
-        .on_press(on(show))
-        .on_double_press(on(keep))
-        .on_middle_press(close_here);
-    // One ground under both halves of a split view, drawn by the left one.
-    let still = app.get::<ThreadTabs>().strip.dragging.is_none();
-    let ground =
-        tabs(app).partner(thread).filter(|(_, is_right)| still && *is_right).map(|(partner, _)| {
-            let other = widths.of(t3_composer::current(app).as_ref() == Some(partner));
-            let both =
-                el().key("pair").absolute(0.0, 0.0).size(width + other + GAP, TAB).radius(8.0);
-            both.fill(c.hover()).border(1.0, c.hairline).a11y_hidden()
-        });
-    let tab = tab.children(ground);
-    let tab = if active {
-        tab.child(t3_ui::motion::selection(app, STRIP, 8.0))
-    } else {
-        tab.hover_fill(c.hover())
-    };
-    let tab = tab
+        .on_press(on(if focused && !keyboard { focus_pane } else { press }))
+        .on_middle_press(close_here)
+        .on_secondary_press(on_secondary(thread))
+        .children(ground(app, index, first, places, widths))
+        .children(chip)
+        .children(hover)
+        .children(line)
         .child(el().key("lead").shrink_by(0.0).child(lead))
-        .child(words)
-        .children(actions)
-        .child(end);
-    t3_ui::context_menu(app, &format!("{key}-menu"), tab, |menu| tab_menu(app, thread, menu, false))
+        .children(words)
+        .children(end);
+    let tab = if titled { tab } else { tab.justify_center() };
+    let dragging = app.get::<ThreadTabs>().strip.dragging.is_some();
+    if dragging || t3_ui::is_open(app, MENU) {
+        return tab.key(tab_key(thread));
+    }
+    let details = || details(app, thread);
+    t3_ui::hover_card(app, &card_key(thread), tab, Placement::BottomStart, details)
 }
 
-fn tab_menu(app: &App, thread: &ThreadRef, menu: Menu, compact: bool) -> Menu {
-    let closes = |label: &str, closing: Vec<ThreadRef>| {
-        let item = MenuItem::new(t(app, label, &[])).disabled(closing.is_empty());
-        item.on_select(move |app, tx| close(app, tx, &closing))
+/// Marks the half of the page a thread dragged from the sidebar is over. False where it is over none.
+pub fn hold_thread(app: &mut App, at: Option<[f32; 2]>) -> bool {
+    if t3_composer::hold_thread(app, at) {
+        app.get_mut::<ThreadTabs>().strip.beside = None;
+        return true;
+    }
+    let strip = &mut app.get_mut::<ThreadTabs>().strip;
+    strip.beside = at.and_then(|at| strip.half_from_list(at));
+    strip.beside.is_some()
+}
+
+pub fn drop_thread(app: &mut App, tx: &mut Tx, thread: &ThreadRef, at: [f32; 2]) {
+    if t3_composer::drop_thread(app, tx, thread, at) {
+        return;
+    }
+    if let Some(right) = app.get::<ThreadTabs>().strip.half_from_list(at) {
+        drop_on(app, tx, thread, right);
+    }
+}
+
+/// The tab under the pointer while it is away from the others.
+fn carried(app: &App) {
+    let Some(held) = &app.get::<ThreadTabs>().strip.dragging else { return };
+    let Some(thread) = tabs(app).open.get(held.from).filter(|_| held.over.is_some()) else {
+        return;
     };
-    let close_this = closes(if compact { "Close tab" } else { "Close" }, vec![thread.clone()]);
-    let close_this = match keys::label(app, "tabs.close") {
-        Some(keys) if t3_composer::current(app).as_ref() == Some(thread) => {
-            close_this.shortcut(keys)
-        }
-        _ => close_this,
+    let c = &app.colors;
+    let [x, y] = held.pointer;
+    let words = text(title(app, thread)).font(font::SMALL_MEDIUM).color(c.text);
+    let tab = row()
+        .key("thread-tab-carried")
+        .absolute(x - WIDE / 3.0, y - TAB / 2.0)
+        .size(WIDE, TAB)
+        .offset_motion(Anim::INSTANT)
+        .frame_motion(Anim::INSTANT)
+        .px(11.0)
+        .gap(8.0)
+        .items_center()
+        .child(lead(app, thread))
+        .child(words.truncate_fade().grow(1.0).w(0.0));
+    let tab = t3_ui::surface(app, tab, 9.0).a11y_hidden();
+    app.popups(|layer| layer.push(tab));
+}
+
+fn on_secondary(thread: &ThreadRef) -> impl Fn(&mut App, rune::PointerPress, &mut Tx) + 'static {
+    let thread = thread.clone();
+    move |app, _, tx| toggle_menu(app, tx, &thread)
+}
+
+/// Goes to a tab. The one gone to already opens its menu, and Alt puts one beside it.
+fn press(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
+    t3_ui::close_hover_card(app);
+    let here = t3_composer::current(app);
+    if here.as_ref() == Some(thread) {
+        toggle_menu(app, tx, thread);
+    } else if Split::thread(app) == Some(thread) {
+        focus_pane(app, tx, thread);
+    } else if tx.mods().alt {
+        split(app, tx, thread, true);
+    } else {
+        show(app, tx, thread);
+    }
+}
+
+/// What the pointer finds out by resting on a tab, which may be too small to say it.
+fn details(app: &App, thread: &ThreadRef) -> El {
+    let c = &app.colors;
+    let store = app.get::<Store>();
+    let project = project_of(app, thread).and_then(|id| store.project(&thread.environment, &id));
+    let branch = store.thread(thread).and_then(|thread| thread.branch.as_deref());
+    let place: Vec<&str> =
+        project.map(|project| &*project.title).into_iter().chain(branch).collect();
+    let place = (!place.is_empty())
+        .then(|| text(place.join(" / ")).font(font::SMALL).color(c.text_muted).truncate().shrink());
+    let news = t3_sidebar_row::news(app, thread).map(|(color, words)| {
+        let dot = el().size(7.0, 7.0).radius(3.5).fill(color);
+        let words = text(words).font(font::SMALL).color(c.text_prose).nowrap();
+        row().pt(6.0).gap(7.0).items_center().child(dot).child(words)
+    });
+    let title = text(title(app, thread)).font(font::SMALL_MEDIUM).color(c.text).wrap();
+    col().w(226.0).gap(2.0).child(title).children(place).children(news)
+}
+
+/// Opens a thread's menu beside an element, or closes it.
+fn toggle_menu(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
+    t3_ui::close_hover_card(app);
+    let menu = Some(thread.clone());
+    if t3_ui::is_open(app, MENU) && app.get::<ThreadTabs>().strip.menu == menu {
+        return t3_ui::close(app, tx, MENU);
+    }
+    app.get_mut::<ThreadTabs>().strip.menu = menu;
+    t3_ui::open_search_menu(app, tx, MENU);
+}
+
+fn menu(app: &App) {
+    let Some(thread) = &app.get::<ThreadTabs>().strip.menu else { return };
+    let words = t(app, "Search actions", &[]);
+    t3_ui::search_menu(app, MENU, &tab_key(thread), words, Placement::BottomStart, |menu| {
+        tab_menu(app, thread, menu)
+    });
+}
+
+fn tab_menu(app: &App, thread: &ThreadRef, menu: Menu) -> Menu {
+    let say = |label: &str| t(app, label, &[]);
+    let on = |run: fn(&mut App, &mut Tx, &ThreadRef)| {
+        let target = thread.clone();
+        move |app: &mut App, tx: &mut Tx| run(app, tx, &target)
     };
     let is_shown = t3_composer::current(app).as_ref() == Some(thread);
-    let label = match tabs(app).partner(thread) {
-        Some(_) => "Close split view",
-        None if is_shown => "Split with a new tab",
-        None => "Open in split view",
+    // The keys are for the tab they would act on.
+    let keyed = |item: MenuItem, command: &str| match keys::label(app, command) {
+        Some(keys) if is_shown => item.shortcut(keys),
+        _ => item,
     };
-    let target = thread.clone();
-    let halves = MenuItem::new(t(app, label, &[])).on_select(move |app, tx| {
-        if tabs(app).partner(&target).is_some() {
-            separate(app, tx, &target);
-        } else if is_shown {
-            split_with_new(app, tx, &target);
-        } else {
-            crate::split(app, tx, &target, true);
+    let partner = tabs(app).partner(thread);
+    let pin = if tabs(app).is_pinned(thread) {
+        MenuItem::new(say("Unpin tab")).icon(Icon::PinOff)
+    } else {
+        MenuItem::new(say("Pin tab")).icon(Icon::Pin)
+    };
+    let halves = match partner {
+        Some(_) => MenuItem::new(say("Separate into two tabs")).on_select(on(separate)),
+        None if is_shown => {
+            MenuItem::new(say("Split with a new tab")).on_select(on(split_with_new))
         }
-    });
-    let halves = match keys::label(app, "tabs.split").filter(|_| is_shown) {
-        Some(keys) => halves.shortcut(keys),
-        None => halves,
+        None => MenuItem::new(say("Open in split view"))
+            .on_select(on(|app, tx, thread| split(app, tx, thread, true))),
     };
-    if compact {
-        return menu.item(halves.icon(Icon::Columns2)).item(close_this.icon(Icon::X));
-    }
-    let open = &tabs(app).open;
-    let at = open.iter().position(|tab| tab == thread).unwrap_or_default();
-    let kept = thread.clone();
-    let keep_open = (tabs(app).preview.as_ref() == Some(thread)).then(|| {
-        MenuItem::new(t(app, "Keep open", &[])).on_select(move |app, tx| keep(app, tx, &kept))
+    let trade = partner.map(|(_, is_right)| {
+        let item = MenuItem::new(say("Swap sides")).icon(Icon::ArrowRightLeft).on_select(on(swap));
+        keyed(item, if is_right { "tabs.moveRight" } else { "tabs.moveLeft" })
     });
-    let others = open.iter().filter(|tab| *tab != thread).cloned().collect();
-    menu.maybe(keep_open)
-        .item(halves)
-        .separator()
-        .item(close_this)
-        .item(closes("Close others", others))
-        .item(closes("Close to the right", open[at + 1..].to_vec()))
+    let open = &tabs(app).open;
+    let at = tabs(app).index(thread).unwrap_or_default();
+    // As in a browser, closing many leaves the pinned ones.
+    let several = |label: &str, closing: &mut dyn Iterator<Item = &ThreadRef>| {
+        let closing: Vec<_> = closing.filter(|tab| !tabs(app).is_pinned(tab)).cloned().collect();
+        (!closing.is_empty()).then(|| {
+            let item = MenuItem::new(say(label)).icon(Icon::X);
+            item.on_select(move |app, tx| close(app, tx, &closing))
+        })
+    };
+    let close_this = MenuItem::new(say("Close tab")).icon(Icon::X);
+    let close_this =
+        close_this.on_select(on(|app, tx, thread| close(app, tx, std::slice::from_ref(thread))));
+    let menu = menu
+        .label(say("Tab"))
+        .item(keyed(pin.on_select(on(toggle_pinned)), "tabs.pin"))
+        .item(keyed(halves.icon(Icon::Columns2), "tabs.split"))
+        .maybe(trade)
+        .item(keyed(close_this, "tabs.close"))
+        .maybe(several("Close others", &mut open.iter().filter(|tab| *tab != thread)))
+        .maybe(several("Close to the right", &mut open.iter().skip(at + 1)));
+    if t3_bots::is_bot_thread(app, thread) {
+        return menu;
+    }
+    t3_header::tab_actions(app, menu, thread)
 }
 
-fn draggable(
-    app: &App,
-    tab: El,
-    thread: &ThreadRef,
-    index: usize,
-    widths: Widths,
-    active: Option<usize>,
-    page: Option<[f32; 4]>,
-) -> El {
-    let count = tabs(app).open.len();
+fn draggable(app: &App, tab: El, thread: &ThreadRef, index: usize, widths: &Rc<[f32]>) -> El {
+    let pinned = tabs(app).pinned.len();
+    let among = if index < pinned { 0..pinned } else { pinned..widths.len() };
     let strip = &app.get::<ThreadTabs>().strip;
     // A closed tab goes at once, or the next one would slide over its fading title.
     let tab = tab
@@ -384,11 +664,12 @@ fn draggable(
         }
         Some(held) if held.from == index => {
             // Solid, as it passes over the others.
-            let tab = tab.fill(app.colors.canvas).border(1.0, app.colors.hairline);
+            let c = &app.colors;
+            let tab = tab.fill(c.raised).border(1.0, c.overlay_border);
             tab.offset(held.dx, 0.0).offset_motion(Anim::INSTANT).paint_order(1)
         }
         Some(held) => {
-            let shift = widths.of(Some(held.from) == active) + GAP;
+            let shift = widths[held.from];
             let aside = if held.from < index && index <= held.to {
                 -shift
             } else if held.to <= index && index < held.from {
@@ -400,7 +681,7 @@ fn draggable(
         }
         None => tab.offset(0.0, 0.0).offset_motion(motion::CONTROL),
     };
-    let thread = thread.clone();
+    let (thread, widths) = (thread.clone(), widths.clone());
     tab.on_drag(move |app: &mut App, pointer: &mut Drag, tx: &mut Tx| {
         let strip = &mut app.get_mut::<ThreadTabs>().strip;
         match pointer.phase {
@@ -410,17 +691,19 @@ fn draggable(
                 if strip.dragging.is_none() && travel < DRAG_START {
                     return tx.live_only();
                 }
-                let scroll = strip.scrolled;
+                let (scroll, over) = (strip.scrolled, strip.half_at(pointer.window));
                 let held = strip.dragging.get_or_insert(Dragging {
                     from: index,
                     to: index,
                     dx: 0.0,
                     scroll,
                     over: None,
+                    pointer: pointer.window,
                 });
+                held.pointer = pointer.window;
                 held.dx = pointer.dx + scroll - held.scroll;
-                held.to = widths.destination(held.from, held.dx, count, active);
-                held.over = page.and_then(|page| split::half_at(page, pointer.window));
+                held.to = destination(held.from, held.dx, &widths, among.clone());
+                held.over = over;
                 if held.over.is_some() {
                     held.to = held.from;
                 }
@@ -433,7 +716,7 @@ fn draggable(
                     return;
                 }
                 if let Some(right) = held.over {
-                    return crate::split(app, tx, &thread, right);
+                    return drop_on(app, tx, &thread, right);
                 }
                 if held.to != held.from {
                     update(app, tx, |tabs| {
@@ -441,7 +724,6 @@ fn draggable(
                         if let Some(from) = tabs.index(&thread) {
                             tabs.move_to(from, held.to);
                         }
-                        tabs.keep(&thread);
                     });
                 }
             }
@@ -451,14 +733,31 @@ fn draggable(
 
 #[cfg(test)]
 mod tests {
-    use super::Widths;
+    use super::*;
+
+    const TAB: Place = Place { pinned: false, half: false, shown: false };
 
     #[test]
     fn reordering_crosses_each_neighbour_at_its_own_midpoint() {
-        let widths = Widths { normal: 140.0, active: 300.0 };
-        assert_eq!(widths.destination(0, 100.0, 3, Some(1)), 0);
-        assert_eq!(widths.destination(0, 155.0, 3, Some(1)), 1);
-        assert_eq!(widths.destination(2, -380.0, 3, Some(1)), 0);
-        assert_eq!(widths.destination(1, -75.0, 3, Some(1)), 0);
+        let widths = [140.0, 300.0, 140.0];
+        assert_eq!(destination(0, 140.0, &widths, 0..3), 0);
+        assert_eq!(destination(0, 155.0, &widths, 0..3), 1);
+        assert_eq!(destination(2, -380.0, &widths, 0..3), 0);
+        assert_eq!(destination(1, -75.0, &widths, 0..3), 0);
+        // Not past the pinned tabs.
+        assert_eq!(destination(2, -380.0, &widths, 1..3), 1);
+    }
+
+    #[test]
+    fn tabs_shrink_together_while_the_one_on_screen_stays_readable() {
+        let shown = Place { shown: true, ..TAB };
+        let pinned = Place { pinned: true, ..TAB };
+        assert_eq!(fit(1000.0, &[shown, TAB, pinned]), WIDE);
+        let crowd = [vec![shown, pinned], vec![TAB; 8]].concat();
+        let share = fit(800.0, &crowd);
+        let total: f32 = crowd.iter().map(|place| place.width(share)).sum();
+        assert!((790.0..=800.0).contains(&total), "{total}");
+        assert_eq!((shown.width(share), pinned.width(share)), (ACTIVE, PINNED));
+        assert_eq!(fit(200.0, &crowd), NARROW);
     }
 }

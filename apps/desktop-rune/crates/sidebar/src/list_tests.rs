@@ -231,3 +231,20 @@ fn rebuild_large_sidebar() {
         println!("{label} p50 {:?} p95 {:?}", times[8], times[16]);
     }
 }
+
+#[test]
+fn sweeping_either_way_stays_in_the_original_section() {
+    let list = Setup::default().list(vec![
+        pinned("pin", None),
+        entry("a", 3, |_| {}),
+        entry("b", 2, |_| {}),
+        entry("c", 1, |_| {}),
+        settled("done", 0),
+    ]);
+    let sweep = |from, to| crate::sweep::range(&list, &id(from), Section::Active, to);
+    assert_eq!(sweep("a", "home:c"), [id("a"), id("b"), id("c")]);
+    assert_eq!(sweep("b", "home:pin"), [id("a"), id("b")]);
+    assert_eq!(sweep("b", "home:b"), [id("b")]);
+    assert!(sweep("pin", "home:c").is_empty());
+    assert!(sweep("a", "gone").is_empty());
+}

@@ -219,7 +219,16 @@ impl Mind {
     pub fn show(&mut self, next: Snapshot, now: f64) {
         let resized = next.scale != self.shown.scale;
         let before = std::mem::replace(&mut self.shown, next);
-        if before.key != self.shown.key {
+        if before.key != self.shown.key || before.thread != self.shown.thread {
+            self.stop(Timer::Hold);
+            self.stop(Timer::Click);
+            self.holding = false;
+            self.typing = false;
+            self.sent = None;
+            self.showing = None;
+            self.unread = None;
+            self.seen.clear();
+            self.queue.clear();
             // The old one dozes off and fades; the new one says hello in the same spot.
             self.leaving = Some(before.art);
             self.stop(Timer::Swap);
@@ -407,7 +416,7 @@ impl Mind {
     }
 
     fn can_roam(&self) -> bool {
-        self.resting() && !self.hovered() && self.walk.is_none()
+        self.resting() && !self.shown.watching && !self.hovered() && self.walk.is_none()
     }
 
     /// Waiting on another bot holds still, with one calling motion every ten seconds.
@@ -548,7 +557,7 @@ impl Mind {
                 // Keeps its pace after a late frame, without catching up on missed ones.
                 self.start(Timer::Frame, (at + FRAME).max(now + FRAME / 2.0));
             }
-            Timer::Click => self.clicked(),
+            Timer::Click => self.act(Action::Click),
             Timer::Hold => {
                 self.holding = true;
                 self.chat_open = false;

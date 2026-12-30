@@ -1,5 +1,6 @@
-//! Servers that are older than this app, and updating them from here. Every place that shows one
-//! reads the same state: the sidebar, the composer, the connection settings and the machines page.
+//! Servers that are older than the one this app brings along, and updating them from here. Every
+//! place that shows one reads the same state: the sidebar, the composer, the connection settings
+//! and the machines page.
 
 mod offer;
 mod run;
@@ -40,10 +41,10 @@ struct Servers {
 }
 
 pub fn register(app: &mut App) {
-    register_as(app, app_version());
+    register_as(app, t3_backend::server_version());
 }
 
-/// [`register`] for an app of another version, for tests and examples.
+/// [`register`] for an app with another server version, for tests and examples.
 #[doc(hidden)]
 pub fn register_as(app: &mut App, version: &str) {
     app.insert(Servers {
@@ -74,7 +75,7 @@ fn servers(app: &App) -> Option<&Servers> {
     app.try_get()
 }
 
-/// A server's version, when it is older than this app.
+/// A server's version, when it is older than the one this app brings along.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Behind {
     pub server: String,
@@ -112,7 +113,7 @@ fn is_own(app: &App, environment: &str) -> bool {
     })
 }
 
-/// Connected servers that are older than this app, by name.
+/// Connected servers that are behind, by name.
 fn all_behind(app: &App) -> Vec<(EnvironmentId, Behind)> {
     let ids = app.environments.keys();
     let mut all: Vec<_> = ids.filter_map(|id| Some((id.clone(), behind(app, id)?))).collect();
@@ -196,6 +197,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// This app is released more often than the server, so its own version may name no server.
+    #[test]
+    fn servers_are_updated_to_a_server_release_and_not_to_this_apps_version() {
+        let manifest = include_str!("../../../../server/package.json");
+        let manifest: Value = serde_json::from_str(manifest).unwrap();
+        let mut app = App::default();
+        register(&mut app);
+        assert_eq!(target(&app), manifest["version"]);
+    }
 
     #[test]
     fn permission_comes_from_the_scope_or_what_stood_for_it() {

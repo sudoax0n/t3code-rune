@@ -114,7 +114,7 @@ fn label_at(text: &str, from: usize) -> Option<(String, usize)> {
     None
 }
 
-fn decode(text: &str, plus_is_space: bool) -> String {
+pub(super) fn decode(text: &str, plus_is_space: bool) -> String {
     let bytes = text.as_bytes();
     let hex = |at: usize| Some((*bytes.get(at)? as char).to_digit(16)? as u8);
     let mut out = Vec::with_capacity(bytes.len());

@@ -6,13 +6,13 @@ mod checkouts;
 mod defaults;
 mod file_picker;
 mod folders;
-mod icon_data;
 mod icon_picker;
 mod layout;
 mod overview;
 mod scripts;
 
 use rune::{Cx, El, Tx, col, row, text};
+use t3_backend::ThreadCopy;
 use t3_core::intent::Navigate;
 use t3_core::{App, EnvironmentId, Route, RpcError};
 use t3_prefs::{server, t};
@@ -172,18 +172,53 @@ fn all(app: &App) -> El {
     page(sections)
 }
 
-/// Threads other tools left on a server, brought in on the welcome page.
 fn import(app: &App) -> Option<El> {
-    let environment = scope::environment(app)?;
+    let environment = scope::environment(app);
+    let rows = [
+        environment.as_ref().map(|environment| import_projects(app, environment)),
+        copy_threads(app, environment.as_ref()),
+    ];
+    let offers_any = rows.iter().any(Option::is_some);
+    offers_any.then(|| untitled(app, rows.into_iter().flatten()))
+}
+
+/// Threads other tools left on a server, brought in on the welcome page.
+fn import_projects(app: &App, environment: &EnvironmentId) -> El {
     let title = t(app, "Import projects and their threads", &[]);
     let open = Button::new(t3_prefs::t_in(app, "verb, opens a page", "Open", &[]))
         .key("projects-import-open")
         .size(ButtonSize::Sm)
         .on_press(|app, tx| app.emit(tx, Navigate(Route::Page("welcome"))));
-    let row = SettingsRow::new("import-projects", title)
-        .description(scope::environment_label(app, &environment))
-        .control(open.build(app));
-    Some(untitled(app, [row.build(app)]))
+    SettingsRow::new("import-projects", title)
+        .description(scope::environment_label(app, environment))
+        .control(open.build(app))
+        .build(app)
+}
+
+/// Threads of the official T3 Code app, for the computer this app runs on.
+fn copy_threads(app: &App, environment: Option<&EnvironmentId>) -> Option<El> {
+    let local = t3_backend::connection(app, t3_backend::LOCAL)?;
+    let status = t3_backend::thread_copy(app)?;
+    let copying = status == ThreadCopy::Copying;
+    // Its server is down while it copies, so no environment is chosen then.
+    if !copying && (environment.is_none() || environment != local.environment.as_ref()) {
+        return None;
+    }
+    let about = if copying {
+        "This can take a few minutes."
+    } else {
+        "The first time, your settings are copied too."
+    };
+    let words = if copying { "Copying…" } else { "Copy" };
+    let copy = Button::new(t(app, words, &[]))
+        .key("projects-copy-threads")
+        .size(ButtonSize::Sm)
+        .busy(copying)
+        .on_press(t3_backend::copy_threads);
+    let row = SettingsRow::new("copy-threads", t(app, "Copy threads from T3 Code", &[]))
+        .description(t(app, about, &[]))
+        .control(copy.build(app));
+    Some(row.build(app))
 }
 
 fn list(app: &App) -> Option<El> {
@@ -217,6 +252,7 @@ fn listed(app: &App, group: &ProjectGroup, all: &[ProjectGroup]) -> El {
             move |app, tx| checkouts::ask_to_remove(app, tx, &chosen)
         });
     let key = group.key.clone();
+    let details = scope::project_details(app, group, all, true);
     let open = row()
         .key(format!("open:{}", group.key))
         .grow(1.0)
@@ -227,7 +263,8 @@ fn listed(app: &App, group: &ProjectGroup, all: &[ProjectGroup]) -> El {
         .items_center()
         .radius(8.0)
         .role("button")
-        .label(group.title.clone())
+        // Two projects can share a name, and only the path tells them apart.
+        .label(format!("{} {details}", group.title))
         .focusable(true)
         .press_on_return()
         .cursor(rune::Cursor::Pointer)
@@ -237,16 +274,9 @@ fn listed(app: &App, group: &ProjectGroup, all: &[ProjectGroup]) -> El {
             let selection = scope::selection(app).with_project(Some(key.clone()));
             scope::select(app, tx, selection);
         })
-        .child(chrome::group_icon(app, group, 16.0))
+        .child(chrome::group_icon(app, group, 16.0).a11y_hidden())
         .child(text(group.title.clone()).font(font::BODY).color(c.text).truncate().shrink())
-        .child(
-            text(scope::project_details(app, group, all, true))
-                .grow(1.0)
-                .w(0.0)
-                .font(font::SMALL)
-                .color(c.text_muted)
-                .truncate(),
-        );
+        .child(text(details).grow(1.0).w(0.0).font(font::SMALL).color(c.text_muted).truncate());
     let line = row()
         .key(format!("project:{}", group.key))
         .w_full()

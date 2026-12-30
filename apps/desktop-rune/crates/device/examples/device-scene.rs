@@ -1,7 +1,8 @@
 //! The device panel over a made-up server and its generated video:
 //! `cargo run -p t3-device --example device-scene -- --settle --snap out.png`.
-//! `SCENE=list|empty|setup|failed|notices|ios|android|loading|refused` picks the state, and
-//! `HEARD=file` writes down what the server was asked.
+//! `SCENE=list|empty|setup|failed|notices|ios|android|webrtc|loading|refused` picks the state, and
+//! `HEARD=file` writes down what the server was asked. For `SCENE=webrtc`, set `TURN_SERVERS`
+//! to a JSON array of local ICE servers to require a relay.
 
 mod server;
 
@@ -16,6 +17,14 @@ static SERVER: OnceLock<Arc<server::Fake>> = OnceLock::new();
 fn main() {
     let scene = std::env::var("SCENE").unwrap_or_else(|_| "list".into());
     let fake = server::start(state(&scene), if scene == "loading" { 0 } else { 40 });
+    if scene == "webrtc" {
+        let mut settings = json!({"transport":"webrtc"});
+        if let Ok(servers) = std::env::var("TURN_SERVERS") {
+            settings["iceServers"] = serde_json::from_str(&servers).unwrap();
+            settings["iceTransportPolicy"] = json!("relay");
+        }
+        *fake.webrtc.lock().unwrap() = Some(settings);
+    }
     if scene == "refused" {
         let body = json!({ "error": "No such simulator." }).to_string();
         *fake.refuse.lock().unwrap() = Some((404, body));
@@ -44,7 +53,12 @@ fn setup(app: &mut App) {
 }
 
 fn view(app: &App, cx: &mut Cx<App>) -> El {
-    el().w_full().h_full().on_mount(connect).child(t3_device::panel(app, cx, &thread()))
+    el().w_full().h_full().on_mount(connect).child(t3_device::panel(
+        app,
+        cx,
+        &thread(),
+        t3_device::active_key(app, &thread()).as_ref(),
+    ))
 }
 
 fn connect(app: &mut App, _: &mut Tx) {
@@ -103,7 +117,7 @@ fn state(scene: &str) -> Value {
             });
             state["bootingDevices"] = json!([{ "threadId": "thread-1", "name": "iPhone Air" }]);
         }
-        "ios" | "loading" | "refused" => open(&mut state, "pro", "ios"),
+        "ios" | "webrtc" | "loading" | "refused" => open(&mut state, "pro", "ios"),
         "android" => open(&mut state, "pixel", "android"),
         _ => {}
     }

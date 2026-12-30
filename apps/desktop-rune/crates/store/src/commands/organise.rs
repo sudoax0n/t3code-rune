@@ -4,6 +4,7 @@ use rune::Tx;
 use serde_json::json;
 use t3_core::{App, ThreadRef};
 
+use super::triage::{self, Action};
 use super::{dispatch, dispatch_shown, some, then_archive};
 use crate::model::{
     IssueLink, LinkedPullRequest, PullRequestLink, RequestKind, Status, Thread, ThreadGroup,
@@ -54,10 +55,14 @@ pub fn delete_if_unused(app: &mut App, tx: &mut Tx, thread: &ThreadRef, done: im
 
 /// Marks the thread as done with.
 pub fn settle(app: &mut App, tx: &mut Tx, thread: &ThreadRef, done: impl Done) {
+    if triage::offline(app, thread) {
+        let result = triage::queue(app, tx, thread, Action::Settle);
+        return done(app, tx, result);
+    }
     dispatch_shown(app, tx, thread, "thread.settle", json!({}), show_settled, done);
 }
 
-fn show_settled(thread: &mut Thread, now: Timestamp, accepted: bool) {
+pub(super) fn show_settled(thread: &mut Thread, now: Timestamp, accepted: bool) {
     // The server may refuse a thread with work or a question in progress.
     if !accepted && (thread.pending_runtime_request.is_some() || thread.status.is_active()) {
         return;
@@ -75,6 +80,11 @@ fn show_settled(thread: &mut Thread, now: Timestamp, accepted: bool) {
 }
 
 pub fn unsettle(app: &mut App, tx: &mut Tx, thread: &ThreadRef, done: impl Done) {
+    match triage::cancel(app, tx, thread, true) {
+        Ok(true) => return done(app, tx, Ok(())),
+        Err(error) => return done(app, tx, Err(error)),
+        Ok(false) => {}
+    }
     let change = |thread: &mut Thread, now, _| {
         if thread.settled_override.as_deref() != Some("active") {
             thread.unsettled_at = Some(now);
@@ -103,19 +113,31 @@ pub fn set_auto_settle(
 
 /// Hides the thread until a time, or until it needs the user. Check [`crate::Shell::can_snooze`].
 pub fn snooze(app: &mut App, tx: &mut Tx, thread: &ThreadRef, until: Timestamp, done: impl Done) {
-    let change = move |thread: &mut Thread, now: Timestamp, accepted: bool| {
-        let request = thread.pending_runtime_request.as_ref();
-        let refused = request.is_some_and(|request| request.kind != RequestKind::UserInput)
-            || matches!(thread.status, Status::Preparing | Status::Queued | Status::Starting);
-        if (accepted || !refused) && until > now {
-            (thread.snoozed_until, thread.snoozed_at) = (Some(until), Some(now));
-        }
-    };
+    if triage::offline(app, thread) {
+        let result = triage::queue(app, tx, thread, Action::Snooze(until));
+        return done(app, tx, result);
+    }
+    let change =
+        move |thread: &mut Thread, now, accepted| show_snoozed(thread, now, accepted, until);
     let fields = json!({ "snoozedUntil": until });
     dispatch_shown(app, tx, thread, "thread.snooze", fields, change, done);
 }
 
+pub(super) fn show_snoozed(thread: &mut Thread, now: Timestamp, accepted: bool, until: Timestamp) {
+    let request = thread.pending_runtime_request.as_ref();
+    let refused = request.is_some_and(|request| request.kind != RequestKind::UserInput)
+        || matches!(thread.status, Status::Preparing | Status::Queued | Status::Starting);
+    if (accepted || !refused) && until > now {
+        (thread.snoozed_until, thread.snoozed_at) = (Some(until), Some(now));
+    }
+}
+
 pub fn unsnooze(app: &mut App, tx: &mut Tx, thread: &ThreadRef, done: impl Done) {
+    match triage::cancel(app, tx, thread, false) {
+        Ok(true) => return done(app, tx, Ok(())),
+        Err(error) => return done(app, tx, Err(error)),
+        Ok(false) => {}
+    }
     let change = |thread: &mut Thread, _, _| {
         (thread.snoozed_until, thread.snoozed_at) = (None, None);
     };

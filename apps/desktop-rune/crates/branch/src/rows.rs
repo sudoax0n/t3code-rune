@@ -2,10 +2,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rune::Tx;
 use serde_json::json;
-use t3_core::{App, EnvironmentId, ThreadRef};
+use t3_core::{App, EnvironmentId, ThreadRef, intent};
 use t3_prefs::{server, t, t_in};
 use t3_store::{Id, Project, Store};
 use t3_ui::{Icon, Toast, toast};
@@ -30,6 +31,8 @@ pub(crate) enum Act {
     Move(EnvironmentId, Id),
     /// Without a project, one is made there for threads that have none.
     Machine(EnvironmentId, Option<Id>),
+    /// Clones the project to a machine that does not have it.
+    AddToMachine,
     Balance,
 }
 
@@ -165,6 +168,37 @@ fn badge(app: &App, place: &Place, item: &Ref) -> Option<String> {
     Some(t_in(app, context, word, &[]))
 }
 
+pub(crate) fn cycle_host(app: &mut App, tx: &mut Tx) {
+    if tx.key_repeat() {
+        return;
+    }
+    let Some(thread) =
+        t3_core::ChatPane::focused(tx).thread(app).cloned().or_else(|| actions::on_screen(app))
+    else {
+        return;
+    };
+    let Some(place) = Place::of(app, &thread) else { return };
+    // Skip the picker's automatic balancing and clone actions.
+    let hosts: Vec<_> = machines(app, &place)
+        .into_iter()
+        .filter_map(|row| match row.act {
+            Act::Machine(id, project)
+                if !row.disabled
+                    && (&id == place.environment() || app.environments.contains_key(&id)) =>
+            {
+                Some((id, project))
+            }
+            _ => None,
+        })
+        .collect();
+    if hosts.len() < 2 {
+        return;
+    }
+    let Some(at) = hosts.iter().position(|(id, _)| id == place.environment()) else { return };
+    let (id, project) = hosts[(at + 1) % hosts.len()].clone();
+    run(app, tx, &thread, Act::Machine(id, project));
+}
+
 fn machines(app: &App, place: &Place) -> Vec<Row> {
     let all = place::machines(app, place);
     let kept = place::keeps_machine(app, place.thread);
@@ -186,7 +220,12 @@ fn machines(app: &App, place: &Place) -> Vec<Row> {
         let row = Row::new("auto-balance", label, Lead::Icon(Icon::Scale), Act::Balance);
         Row { selected: balanced, ..row }
     });
-    auto.into_iter().chain(all.into_iter().map(row)).collect()
+    let add = place::can_add_to_machine(app, place).then(|| {
+        let label = t(app, "Add to another machine", &[]);
+        let row = Row::new("add-to-machine", label, Lead::Icon(Icon::Plus), Act::AddToMachine);
+        Row { disabled: kept, ..row }
+    });
+    auto.into_iter().chain(all.into_iter().map(row)).chain(add).collect()
 }
 
 /// One row for each repository, whatever machines have it, the busiest first. Picking one keeps
@@ -220,6 +259,7 @@ fn projects(app: &App, place: &Place) -> Vec<Row> {
     }
     groups.sort_by_key(|group| std::cmp::Reverse(group.latest));
     let kept = place::keeps_machine(app, place.thread);
+    let pinned = place::keeps_project(app, place.thread);
     let row = |group: Group| {
         let here = |(environment, _): &&(&EnvironmentId, _)| *environment == place.environment();
         let is_own = |(environment, project): &&(&EnvironmentId, &std::sync::Arc<Project>)| {
@@ -234,7 +274,7 @@ fn projects(app: &App, place: &Place) -> Vec<Row> {
         let row = Row::new(key, project.title.to_string(), lead, act);
         Some(Row {
             selected: own.is_some(),
-            disabled: kept && *environment != place.environment(),
+            disabled: (kept && *environment != place.environment()) || (pinned && own.is_none()),
             ..row
         })
     };
@@ -263,14 +303,15 @@ fn no_project(app: &App, place: &Place) -> Option<Row> {
     let lead = Lead::Icon(Icon::MessageSquareDashed);
     Some(Row {
         selected: place.is_scratch(app),
-        disabled: environment != own && place::keeps_machine(app, place.thread),
+        disabled: (environment != own && place::keeps_machine(app, place.thread))
+            || (!place.is_scratch(app) && place::keeps_project(app, place.thread)),
         ..Row::new("no-project", t(app, "No project", &[]), lead, act)
     })
 }
 
 pub(crate) fn run(app: &mut App, tx: &mut Tx, thread: &ThreadRef, act: Act) {
     if !matches!(act, Act::LoadMore) {
-        app.get_mut::<Branches>().making_scratch = None;
+        app.get_mut::<Branches>().making_scratch.remove(thread);
     }
     match act {
         Act::Mode(mode) => {
@@ -298,6 +339,11 @@ pub(crate) fn run(app: &mut App, tx: &mut Tx, thread: &ThreadRef, act: Act) {
             pick_machine(app, tx, thread, environment, &project);
         }
         Act::Machine(environment, None) => make_scratch(app, tx, thread, environment),
+        Act::AddToMachine => {
+            // Left open, it would take a press on the dialog as one outside itself.
+            picker::close(app, tx);
+            app.emit(tx, intent::AddToMachine(thread.clone()));
+        }
         Act::Balance => {
             picker::close(app, tx);
             draft::unsettle(app, tx, thread);
@@ -318,42 +364,91 @@ fn pick_machine(
     actions::focus_composer(app, tx, &target);
 }
 
-/// Moves a draft to the folder for threads without a project on a machine that never used it,
-/// unless the draft went somewhere else, was sent or got another pick meanwhile.
+pub(crate) struct ScratchPick {
+    ticket: u64,
+    environment: EnvironmentId,
+    project: Option<Id>,
+}
+
+/// The destination of a switch still waiting for its workspace.
+pub fn pending_machine<'a>(app: &'a App, thread: &ThreadRef) -> Option<&'a EnvironmentId> {
+    Some(&app.try_get::<Branches>()?.making_scratch.get(thread)?.environment)
+}
+
 fn make_scratch(app: &mut App, tx: &mut Tx, thread: &ThreadRef, environment: EnvironmentId) {
     picker::close(app, tx);
     actions::focus_composer(app, tx, thread);
-    let Some((asked, machine)) =
-        draft::draft(app, thread).map(|draft| (draft.generation, draft.machine))
-    else {
+    if draft::draft(app, thread).is_none() {
         return;
-    };
-    // Load balancing would move the draft away before the folder is there.
-    draft::settle(app, thread, Machine::Picked);
+    }
     let state = app.get_mut::<Branches>();
-    let pick = state.ticket();
-    state.making_scratch = Some(pick);
-    let (thread, target) = (thread.clone(), environment.clone());
+    let ticket = state.ticket();
+    let pick = ScratchPick { ticket, environment: environment.clone(), project: None };
+    state.making_scratch.insert(thread.clone(), pick);
+    let from = thread.clone();
+    t3_ui::after(app, Duration::from_secs(10), move |app, tx| {
+        let detail = t(app, "The workspace took too long to load. Try again.", &[]);
+        scratch_failed(app, tx, &from, ticket, detail);
+    });
+    let from = thread.clone();
     let method = "projects.ensureScratch";
     actions::request(app, tx, &environment, method, json!({}), move |app, tx, answer| {
-        let is_waiting = Place::of(app, &thread).is_some_and(|place| {
-            place.is_editable() && place.draft.is_some_and(|draft| draft.generation == asked)
-        });
-        if !is_waiting || app.get::<Branches>().making_scratch != Some(pick) {
-            return;
-        }
-        match answer {
-            Ok(value) => {
-                let project = value["projectId"].as_str().unwrap_or_default().into();
-                pick_machine(app, tx, &thread, target, &project);
-            }
-            Err(error) => {
-                draft::settle(app, &thread, machine);
-                let title = t(app, "Could not start without a project", &[]);
-                toast(app, tx, Toast::error(title).description(logic::failure(&error)));
-            }
-        }
+        let value = match answer {
+            Ok(value) => value,
+            Err(error) => return scratch_failed(app, tx, &from, ticket, logic::failure(&error)),
+        };
+        let Some(id) = value["projectId"].as_str().filter(|id| !id.is_empty()) else {
+            let detail = t(app, "The machine did not return a workspace.", &[]);
+            return scratch_failed(app, tx, &from, ticket, detail);
+        };
+        scratch_created(app, tx, &from, ticket, id.into());
     });
+}
+
+fn scratch_created(app: &mut App, tx: &mut Tx, from: &ThreadRef, ticket: u64, project: Id) {
+    let Some(pick) = app.get_mut::<Branches>().making_scratch.get_mut(from) else { return };
+    if pick.ticket != ticket {
+        return;
+    }
+    pick.project = Some(project);
+    let target = pick.environment.clone();
+    scratch_listed(app, tx, &target);
+}
+
+fn scratch_failed(app: &mut App, tx: &mut Tx, from: &ThreadRef, ticket: u64, detail: String) {
+    let pending = &mut app.get_mut::<Branches>().making_scratch;
+    if pending.get(from).is_some_and(|pick| pick.ticket == ticket) {
+        pending.remove(from);
+        let title = t(app, "Could not start without a project", &[]);
+        toast(app, tx, Toast::error(title).description(detail));
+    }
+}
+
+/// The RPC and the project list can arrive in either order. Moving before both arrive
+/// leaves the draft without a workspace, so its manual machine choice cannot be saved.
+pub(crate) fn scratch_listed(app: &mut App, tx: &mut Tx, environment: &EnvironmentId) {
+    let pending = &app.get::<Branches>().making_scratch;
+    if pending.is_empty() || !app.environments.contains_key(environment) {
+        return;
+    }
+    let ready = pending
+        .iter()
+        .filter_map(|(from, pick)| {
+            let project = pick.project.as_ref()?;
+            if pick.environment != *environment
+                || app.get::<Store>().project(environment, project).is_none()
+            {
+                return None;
+            }
+            Some((from.clone(), project.clone()))
+        })
+        .collect::<Vec<_>>();
+    for (from, project) in ready {
+        app.get_mut::<Branches>().making_scratch.remove(&from);
+        if Place::of(app, &from).is_some_and(|place| place.is_editable()) {
+            pick_machine(app, tx, &from, environment.clone(), &project);
+        }
+    }
 }
 
 fn go(
@@ -372,5 +467,154 @@ fn go(
         ThreadRef { environment, thread: thread.thread.clone() }
     } else {
         thread.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use serde_json::Value;
+    use t3_core::Environment;
+    use t3_store::fixtures::fill_machine;
+
+    use super::*;
+
+    /// Connects to a stand-in that never answers. What the machine has comes from the fixtures.
+    fn connect(app: &mut App, id: &str) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            while socket.read().is_ok() {}
+        });
+        let client = t3_rpc::Client::connect(&url, |_| {}).unwrap();
+        let (http_base, access_token) = (String::new(), String::new());
+        let machine = Environment { label: id.into(), http_base, access_token, client };
+        app.environments.insert(id.into(), machine);
+        app.emit(&mut Tx::default(), intent::Connected(id.into()));
+    }
+
+    #[test]
+    fn only_a_local_checkout_that_differs_from_the_thread_warns_on_input() {
+        use t3_store::fixtures;
+        let mut app = App::default();
+        t3_store::register(&mut app);
+        t3_prefs::register_in(&mut app, &std::env::temp_dir().join(t3_store::new_id().as_ref()));
+        crate::register(&mut app);
+        let thread = fixtures::fill(&mut app).long;
+        connect(&mut app, &thread.environment);
+        let mut tx = Tx::default();
+        let key = (thread.environment.clone(), "/home/dev/atlas".to_owned());
+        let checkout = |app: &mut App, branch: &str| {
+            let checkout = app.get_mut::<Branches>().checkouts.entry(key.clone()).or_default();
+            let status = checkout.status.get_or_insert_default();
+            status.is_repo = true;
+            status.branch = Some(branch.to_owned());
+        };
+        checkout(&mut app, "main");
+        let notice = |app: &App, typed| crate::branch_notice(app, &thread, typed).is_some();
+        assert!(!notice(&app, true)); // Own worktree.
+        fixtures::patch(
+            &mut app,
+            &mut tx,
+            &thread.thread,
+            json!({"worktreePath":null,"branch":"topic"}),
+        );
+        assert!(!notice(&app, false));
+        assert!(notice(&app, true));
+        checkout(&mut app, "topic");
+        assert!(!notice(&app, true));
+        checkout(&mut app, "other");
+        assert!(notice(&app, true));
+    }
+
+    #[test]
+    fn a_machine_pick_waits_for_its_scratch_project_and_respects_a_newer_pick() {
+        let mut app = App::default();
+        let tx = &mut Tx::default();
+        t3_store::register(&mut app);
+        t3_ui::register(&mut app);
+        crate::register(&mut app);
+        connect(&mut app, "remote");
+        let folder =
+            |id: &str| json!([{ "id": id, "title": "No project", "workspaceRoot": "/scratch" }]);
+        fill_machine(&mut app, "studio", folder("local"));
+        let from = ThreadRef { environment: "studio".into(), thread: "draft".into() };
+        let to = ThreadRef { environment: "remote".into(), ..from.clone() };
+        draft::begin_draft(&mut app, tx, &from, "local".into());
+        let choose = |app: &mut App, tx: &mut Tx| {
+            run(app, tx, &from, Act::Machine(to.environment.clone(), None));
+            app.get::<Branches>().making_scratch[&from].ticket
+        };
+        let first = choose(&mut app, tx);
+        let second = choose(&mut app, tx);
+        scratch_created(&mut app, tx, &from, first, "old".into());
+        fill_machine(&mut app, "remote", folder("old"));
+        app.emit(tx, t3_store::ShellChanged(to.environment.clone()));
+        scratch_created(&mut app, tx, &from, second, "new".into());
+        assert_eq!(pending_machine(&app, &from), Some(&to.environment));
+        assert!(draft::draft(&app, &to).is_none());
+
+        fill_machine(&mut app, "remote", folder("new"));
+        app.emit(tx, t3_store::ShellChanged(to.environment.clone()));
+        assert!(pending_machine(&app, &from).is_none());
+        let moved = draft::draft(&app, &to).unwrap();
+        assert_eq!(moved.machine, Machine::Picked);
+        assert_eq!(&*moved.project, "new");
+    }
+
+    #[test]
+    fn a_project_can_be_added_to_another_machine_then_cycled_between_them() {
+        let mut app = App::default();
+        t3_store::register(&mut app);
+        t3_ui::register(&mut app);
+        crate::register(&mut app);
+        let project = |id: &str, identity: Value| {
+            json!({ "id": id, "title": id, "workspaceRoot": format!("/code/{id}"),
+                "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z",
+                "repositoryIdentity": identity })
+        };
+        let url = "https://github.com/acme/atlas.git";
+        let atlas =
+            json!({ "canonicalKey": "github.com/acme/atlas", "locator": { "remoteUrl": url } });
+        let here = json!([project("atlas", atlas.clone()), project("notes", Value::Null)]);
+        connect(&mut app, "home");
+        fill_machine(&mut app, "home", here);
+        let thread = |id: &str| ThreadRef { environment: "home".into(), thread: id.into() };
+        let (on_atlas, on_notes) = (thread("one"), thread("two"));
+        draft::begin_draft(&mut app, &mut Tx::default(), &on_atlas, "atlas".into());
+        draft::begin_draft(&mut app, &mut Tx::default(), &on_notes, "notes".into());
+        let labels = |app: &App, thread: &ThreadRef| -> Vec<String> {
+            let place = Place::of(app, thread).unwrap();
+            machines(app, &place).into_iter().map(|row| row.label).collect()
+        };
+        assert_eq!(labels(&app, &on_atlas), ["home"]);
+
+        connect(&mut app, "new");
+        assert_eq!(labels(&app, &on_atlas), ["home"]);
+        fill_machine(&mut app, "new", json!([]));
+        assert_eq!(labels(&app, &on_atlas), ["home", "Add to another machine"]);
+        assert_eq!(place::machines_to_add(&app, &on_atlas), [&EnvironmentId::from("new")]);
+        // There is nothing to clone it from.
+        assert_eq!(labels(&app, &on_notes), ["home"]);
+
+        fill_machine(&mut app, "new", json!([project("atlas-2", atlas)]));
+        assert_eq!(labels(&app, &on_atlas), ["home", "new"]);
+
+        app.route = t3_core::Route::Thread(on_atlas.clone());
+        let mut tx = Tx::default();
+        assert!(app.run_command("composer.cycleHost", &mut tx));
+        let moved = ThreadRef { environment: "new".into(), ..on_atlas.clone() };
+        assert_eq!(draft::draft(&app, &moved).unwrap().project, Id::from("atlas-2"));
+        app.route = t3_core::Route::Thread(moved);
+        app.run_command("composer.cycleHost", &mut tx);
+        assert_eq!(draft::draft(&app, &on_atlas).unwrap().project, Id::from("atlas"));
+
+        // The project is still cached after the other machine disconnects.
+        app.route = t3_core::Route::Thread(on_atlas.clone());
+        app.environments.remove("new");
+        app.run_command("composer.cycleHost", &mut tx);
+        assert!(draft::draft(&app, &on_atlas).is_some());
     }
 }

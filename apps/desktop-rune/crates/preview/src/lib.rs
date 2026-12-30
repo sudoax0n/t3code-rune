@@ -1,7 +1,6 @@
-//! The browser panel. On this computer's own server, the pages the person opens run in the
-//! system's web view, right in the window. All others run in the server's own headless browser and
-//! arrive as pictures. Agents drive only those, through the server, so this client registers no
-//! automation host.
+//! The browser panel. Where the system web view can reach the thread's localhost, the person
+//! can browse directly in the window. Other pages stream from the server browser. Agents can
+//! drive only the latter, so this client registers no automation host.
 
 mod address;
 mod agents;
@@ -12,11 +11,15 @@ mod float;
 mod float_layout;
 mod frames;
 mod history;
+mod indicators;
 mod keyboard;
 mod live;
 mod note;
 mod overlays;
 mod pages;
+#[cfg(any(target_os = "macos", test))]
+mod passkeys;
+mod picture;
 #[doc(hidden)]
 pub mod scene;
 mod sessions;
@@ -34,17 +37,38 @@ use t3_core::{App, ThreadRef};
 use t3_prefs::keys;
 
 pub use annotate::{NoteTools, Written, comment, comment_mut, connect_notes};
-pub use float::{FloatRequested, Revealed, float, float_current, panel_closed, view as floating};
+pub use float::{
+    DockDevice, FloatRequested, Revealed, float, float_current, float_device, hide_device,
+    panel_closed, view as floating,
+};
 use state::{Browser, browser};
 pub use state::{PageClosed, is_incognito, reopen};
 pub use state::{select_tab, start_tab};
 
 #[cfg(any(target_os = "macos", windows))]
 pub use web_tabs::clear_profile;
+pub use web_tabs::{ImportSummary, import_sources};
+#[cfg(any(target_os = "macos", windows))]
+pub use web_tabs::{can_import, import_cookies};
+
+/// The browsers installed on this computer that can be imported from, with their profiles.
+pub use t3_browser_import::{
+    ImportError, Source as ImportSource, SourceProfile as ImportSourceProfile,
+};
+
+pub fn can_find_in_page(app: &App, thread: &ThreadRef) -> bool {
+    app.try_get::<Browser>()
+        .is_some_and(|browser| browser.shown.as_ref() == Some(thread) && browser.over.is_none())
+        && web_tabs::is_drawn(app)
+}
 
 pub fn register(app: &mut App) {
     app.insert(Browser::default());
     app.on(state::profiles_changed);
+    app.on::<t3_port_forward::Changed>(|app, tx, _| web_tabs::routes_changed(app, tx));
+    app.on::<t3_device::Ended>(|app, tx, ended| {
+        hide_device(app, tx, &ended.thread, Some(&ended.device))
+    });
     app.on::<Connected>(|app, _, Connected(environment)| state::follow(app, environment));
     app.on::<Disconnected>(|app, _, Disconnected(environment)| state::unfollow(app, environment));
     app.on::<OpenPanel>(|app, tx, open| {
@@ -86,6 +110,15 @@ pub fn open_url(app: &mut App, tx: &mut Tx, thread: &ThreadRef, url: &str) {
     }
 }
 
+/// The address of the selected tab, excluding a blank tab or a floating browser.
+pub fn active_url<'a>(app: &'a App, thread: &ThreadRef) -> Option<&'a str> {
+    let browser = app.try_get::<Browser>()?;
+    if browser.shown.as_ref() != Some(thread) || browser.over.is_some() {
+        return None;
+    }
+    browser.tab()?.url()
+}
+
 pub fn panel(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
     let key = format!("browser-{}-{}", thread.environment, thread.thread);
     let (shown, hidden) = (thread.clone(), thread.clone());
@@ -113,4 +146,18 @@ pub fn panel(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
         root = root.child(control).child(line("control"));
     }
     root.child(pages::body(app, thread))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blank_browser_has_no_page_to_search() {
+        let mut app = App::default();
+        let thread = ThreadRef { environment: "server".into(), thread: "thread".into() };
+        app.insert(Browser::default());
+        app.get_mut::<Browser>().shown = Some(thread.clone());
+        assert!(!can_find_in_page(&app, &thread));
+    }
 }

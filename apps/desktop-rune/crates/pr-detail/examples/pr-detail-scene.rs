@@ -1,7 +1,8 @@
 //! The panel over made-up pull requests, without a server:
 //! `cargo run -p t3-pr-detail --example pr-detail-scene -- --settle --snap out.png`.
 //! `STATE=failing|ready|conflict|draft|merged|closed|behind|workflows|queue|stack|gitlab|missing`
-//! picks the pull request, `TAB=2` opens the timeline, `TAB=4 OPEN=1` an artifact, `BESIDE=1` puts it next to a thread.
+//! picks the pull request. `LINK` supplies a path or fragment to open. `TAB=2` opens the timeline,
+//! `TAB=4 OPEN=1` an artifact, `BESIDE=1` puts it next to a thread.
 
 #[path = "../../images/examples/support/pictures.rs"]
 mod pictures;
@@ -45,6 +46,14 @@ fn setup(app: &mut App) {
     if state != "missing" {
         let layers = if state == "stack" { stack() } else { Value::Null };
         let threads = json!({ "threads": [] });
+        t3_pr_code::feed(
+            app,
+            &mut Tx::default(),
+            &environment,
+            url,
+            "pullRequests.detail",
+            detail(&state, url),
+        );
         let parts = [detail(&state, url), activity(), layers, threads];
         t3_pr_detail::seed(app, &environment, url, parts);
         if state != "no-artifacts" {
@@ -57,13 +66,23 @@ fn setup(app: &mut App) {
 
 fn view(app: &App, cx: &mut Cx<App>) -> El {
     let scene = app.get::<Scene>();
-    let tab = std::env::var("TAB").ok().and_then(|tab| tab.parse::<usize>().ok()).unwrap_or(0);
+    let tab = std::env::var("TAB").ok().and_then(|tab| tab.parse::<usize>().ok());
     el().w_full()
         .h_full()
         .on_mount(move |app: &mut App, tx: &mut Tx| {
             let Scene { environment, url } = app.get::<Scene>();
             let (environment, url) = (environment.clone(), url.clone());
-            t3_pr_detail::show(app, tx, &environment, &url, tab);
+            if let Ok(suffix) = std::env::var("LINK") {
+                let thread =
+                    t3_core::ThreadRef { environment: environment.clone(), thread: "demo".into() };
+                let panel = t3_core::intent::Panel::PullRequest {
+                    environment,
+                    url: format!("{url}{suffix}"),
+                };
+                app.emit(tx, t3_core::intent::OpenPanel { thread, panel });
+            } else if let Some(tab) = tab {
+                t3_pr_detail::show(app, tx, &environment, &url, tab);
+            }
         })
         .child(t3_pr_detail::panel(app, cx, &scene.environment, &scene.url))
 }
@@ -201,7 +220,7 @@ fn activity() -> Value {
             "path": null, "reviewState": state, "reactions": [] })
     };
     let mut liked = comment(
-        "c1",
+        "issuecomment-111",
         "issue-comment",
         "priya",
         "22T10:00",
@@ -238,7 +257,7 @@ fn activity() -> Value {
               ] },
             { "id": "t2", "path": "apps/server/src/drafts/store.ts", "line": 12,
               "isResolved": true, "isOutdated": true, "canResolve": true, "commentCount": 1,
-              "comments": [comment("t2a", "review-comment", "jonas", "23T09:02", "This **import** is unused.", None)] },
+              "comments": [comment("discussion_r222", "review-comment", "jonas", "23T09:02", "This **import** is unused.", None)] },
         ],
         "overviewThreads": [],
         "commits": [

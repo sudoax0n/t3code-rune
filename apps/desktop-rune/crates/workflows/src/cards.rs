@@ -2,8 +2,6 @@
 
 use rune::{Cx, El, col, row, text};
 use t3_core::App;
-use t3_core::Route;
-use t3_core::intent::Navigate;
 use t3_prefs::{t, t_in, tr};
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, agent_icon, font, icon, motion};
 
@@ -306,12 +304,28 @@ fn reply(app: &App, cx: &mut Cx<App>, shown: &Shown, beat: &Beat, length: String
     }
     if let Some(on) = &step.environment_id {
         let label = environment_label(app, on);
-        let label = if label.is_empty() { on.to_string() } else { label };
+        let label = if label.is_empty() {
+            shown
+                .list
+                .server
+                .as_ref()
+                .and_then(|server| server.peers.get(on))
+                .cloned()
+                .unwrap_or_else(|| on.to_string())
+        } else {
+            label
+        };
         sub.push(t(app, "on {environment}", &[("environment", label.into())]));
     }
     let action = agent.map(|agent| {
         let thread = agent.thread;
-        if !app.environments.contains_key(&thread.environment) {
+        if !app.environments.contains_key(&thread.environment)
+            && !shown
+                .list
+                .server
+                .as_ref()
+                .is_some_and(|server| server.peers.contains_key(&thread.environment))
+        {
             let on = [("environment", thread.environment.to_string().into())];
             let line = t(app, "Thread on {environment}", &on);
             return text(line).font(font::SMALL).color(c.text_muted);
@@ -325,7 +339,7 @@ fn reply(app: &App, cx: &mut Cx<App>, shown: &Shown, beat: &Beat, length: String
             .kind(ButtonKind::GhostMuted)
             .size(ButtonSize::Sm)
             .trail(Icon::ArrowRight)
-            .on_press(move |app, tx| app.emit(tx, Navigate(Route::Thread(thread.clone()))))
+            .on_press(move |app, tx| page::open_thread(app, tx, thread.clone()))
             .build(app)
     });
     let mut card = col().key(format!("agent-{}", step.name)).w_full().child(head(

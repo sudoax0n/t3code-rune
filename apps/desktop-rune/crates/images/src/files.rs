@@ -10,7 +10,7 @@ use rune::image::{ImageLimits, SvgRasterOptions};
 use rune::{AppHandle, Tx};
 use t3_core::App;
 
-use crate::{Source, find_icon, settle, show};
+use crate::{Source, find, settle, show};
 
 /// Covers the largest size a picture is drawn at, on a dense display. A power of two, so halving it
 /// lands exactly on 32 and 16, the sizes most of them are drawn at.
@@ -58,13 +58,18 @@ pub fn run(handle: &AppHandle<App>, job: Job) {
                 }
                 Source::Project { .. } => handle.update(move |app: &mut App, tx: &mut Tx| {
                     show(app, tx, &source, saved);
-                    find_icon(app, source);
+                    find(app, source);
                 }),
+                Source::File { .. } => {
+                    handle.update(move |app: &mut App, _: &mut Tx| find(app, source));
+                }
             }
         }
         Job::Fetch { source, address, version } => {
             let new = fetch(&address, version);
-            if let Some(new) = &new {
+            if let Some(new) = &new
+                && !matches!(source, Source::File { .. })
+            {
                 save(&file(&source), new);
             }
             done(handle, source, new);

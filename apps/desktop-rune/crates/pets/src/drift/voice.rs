@@ -66,9 +66,13 @@ impl Transcriber {
     /// `None` until the person set up voice input, or while its server is away.
     pub fn new(app: &App, home: &EnvironmentId) -> Option<Self> {
         let destination = consent::choice(app).unwrap_or_else(|| consent::local_default(app))?;
-        app.environments.get(destination.environment())?;
+        if let Some(id) = destination.environment() {
+            app.environments.get(id)?;
+        } else if t3_settings_system::voice::apple_locales(app).is_empty() {
+            return None;
+        }
         let realtime =
-            destination.provider() == Some("openai") && destination.environment() == &**home;
+            destination.provider() == Some("openai") && destination.environment() == Some(&**home);
         let options = speech::Options::new(client::settings(app), &[], "", None);
         Some(Self { destination, options, realtime })
     }
@@ -77,11 +81,12 @@ impl Transcriber {
         self.realtime
     }
 
-    /// Answers with the text of one piece of speech, empty when it could not be had.
+    /// A device failure ends this session so Drift cannot act on a partial utterance.
     pub fn transcribe(
         &self,
         app: &App,
         home: &EnvironmentId,
+        session: u64,
         sound: Vec<f32>,
         answer: impl FnOnce(&mut App, &mut Tx, String) + Send + 'static,
     ) {
@@ -95,7 +100,31 @@ impl Transcriber {
             return;
         }
         let answer: Answer = Box::new(answer);
-        let environment = self.destination.environment();
+        let (environment, path, patience, model) = match &self.destination {
+            Destination::Device => {
+                return t3_settings_system::voice::transcribe_device(
+                    app,
+                    sound,
+                    &self.options.speech_language,
+                    move |app, tx, result| match result {
+                        Ok(text) => answer(app, tx, text),
+                        Err(why) => {
+                            let message = t3_prefs::t(app, why, &[]);
+                            microphone_lost(app, tx, session, message);
+                        }
+                    },
+                );
+            }
+            Destination::Environment { environment_id } => {
+                (environment_id.as_str(), "transcribe".into(), 30 * 60, None)
+            }
+            Destination::Cloud { environment_id, provider, model } => (
+                environment_id.as_str(),
+                format!("cloud/{provider}/transcribe"),
+                130,
+                model.clone(),
+            ),
+        };
         let (Some(server), Some(signer), Some(handle)) = (
             app.environments.get(environment),
             t3_cloud::signer(app, environment),
@@ -103,16 +132,8 @@ impl Transcriber {
         ) else {
             return;
         };
-        let (path, patience) = match &self.destination {
-            Destination::Environment { .. } => ("transcribe".into(), 30 * 60),
-            Destination::Cloud { provider, .. } => (format!("cloud/{provider}/transcribe"), 130),
-        };
         let url = format!("{}/api/voice/{path}", server.http_base.trim_end_matches('/'));
         let half = server::capability(app, environment, "voicePcm16");
-        let model = match &self.destination {
-            Destination::Cloud { model, .. } => model.clone(),
-            Destination::Environment { .. } => None,
-        };
         let options = self.options.clone();
         std::thread::spawn(move || {
             let send = || -> Result<Value, ureq::Error> {
@@ -150,7 +171,38 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::base64;
+    use super::*;
+
+    #[test]
+    fn switching_to_apple_speech_ends_a_live_cloud_session() {
+        let mut app = App::default();
+        let mut tx = Tx::default();
+        let dir = std::env::temp_dir().join(format!("drift-consent-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        t3_prefs::register_in(&mut app, &dir);
+        t3_settings_system::register(&mut app);
+        super::super::register(&mut app);
+        let destination = Destination::Cloud {
+            environment_id: "local".into(),
+            provider: "openai".into(),
+            model: None,
+        };
+        consent::choose(&mut app, &mut tx, Some(destination.clone()));
+        app.get_mut::<Drift>().session = Some(super::super::Session {
+            id: 1,
+            environment: "local".into(),
+            transcriber: Transcriber { destination, options: Default::default(), realtime: true },
+            microphone: None,
+            listener: Default::default(),
+            said: Default::default(),
+            ready: true,
+            saying: false,
+        });
+        consent::choose(&mut app, &mut tx, Some(Destination::Device));
+        assert!(app.get::<Drift>().session.is_none());
+        t3_prefs::flush(&app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn base64_pads_what_is_left_over() {

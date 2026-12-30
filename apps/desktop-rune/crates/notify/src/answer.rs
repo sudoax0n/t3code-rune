@@ -38,7 +38,6 @@ pub(super) enum Ask {
     Approval {
         request: Id,
         kind: &'static str,
-        what: String,
     },
     Question {
         request: Id,
@@ -67,7 +66,8 @@ impl Ask {
 
     pub fn body(&self, app: &App, thread: String) -> String {
         match self {
-            Self::Approval { kind, what, .. } => format!("{thread}\n{}: {what}", t(app, kind, &[])),
+            // A command or its arguments can contain credentials. Review it in the app.
+            Self::Approval { kind, .. } => format!("{thread}\n{}", t(app, kind, &[])),
             Self::Question { what, .. } => format!("{thread}\n{what}"),
             _ => thread,
         }
@@ -127,7 +127,10 @@ pub(super) fn post_when_known(app: &mut App, mut waiting: Waiting) {
     open_thread(app, &thread);
     let notices = app.get_mut::<Notices>();
     // A session and the bot that watches it can both tell of one request.
-    let same = notices.waiting.iter().position(|other| other.request == waiting.request);
+    let same = notices
+        .waiting
+        .iter()
+        .position(|other| other.banner.thread == thread && other.request == waiting.request);
     let earlier = same.map(|at| notices.waiting.remove(at).banner.thread);
     notices.tickets += 1;
     waiting.ticket = notices.tickets;
@@ -168,7 +171,10 @@ fn finish(app: &mut App, mut ask: impl FnMut(&Waiting) -> Option<Ask>) {
     let Waiting { mut banner, request, detail, .. } = all.remove(at);
     close_thread(app, &banner.thread);
     let open = is_open(app, &banner.thread, &request);
-    if open && !is_focused(app) {
+    if open
+        && !is_focused(app)
+        && t3_sidebar_chrome::scope(app).contains_thread(app, &banner.thread)
+    {
         if let (Ask::Nothing, Some(detail)) = (&ask, detail) {
             banner.body = format!("{}\n{detail}", banner.body);
         }
@@ -193,11 +199,9 @@ fn ask(detail: &ThreadDetail, request: &str) -> Option<Ask> {
         let live = &*found.request.response_capability.kind == "live";
         let ItemBody::ApprovalRequest(body) = &found.item.body else { return Some(Ask::Nothing) };
         let asked = approval(body).filter(|_| live);
-        return Some(asked.map_or(Ask::Nothing, |(kind, what)| Ask::Approval {
-            request: request.into(),
-            kind,
-            what,
-        }));
+        return Some(
+            asked.map_or(Ask::Nothing, |kind| Ask::Approval { request: request.into(), kind }),
+        );
     }
     let questions = detail.pending_questions();
     let found = questions.iter().find(|pending| &*pending.id == request)?;
@@ -210,9 +214,8 @@ fn ask(detail: &ThreadDetail, request: &str) -> Option<Ask> {
     }))
 }
 
-/// What kind of approval it is and all it is about, where a banner can show that: short, with no
-/// character that does not show, and with nothing the thread would warn of.
-fn approval(request: &ApprovalRequest) -> Option<(&'static str, String)> {
+/// Only short, plain requests without warnings offer a Decline button outside the app.
+fn approval(request: &ApprovalRequest) -> Option<&'static str> {
     let kind = match request.request_kind {
         RequestKind::Command => "Command approval",
         RequestKind::FileRead => "File read approval",
@@ -236,8 +239,8 @@ fn approval(request: &ApprovalRequest) -> Option<(&'static str, String)> {
     if !shows(prompt) || !reason.is_none_or(shows) {
         return None;
     }
-    let what = reason.map_or_else(|| prompt.to_owned(), |reason| format!("{prompt}\n{reason}"));
-    (what.chars().count() <= MOST).then_some((kind, what))
+    let length = prompt.chars().count() + reason.map_or(0, |line| 1 + line.chars().count());
+    (length <= MOST).then_some(kind)
 }
 
 /// The one question that words can answer.
@@ -351,19 +354,18 @@ mod tests {
 
     #[test]
     fn only_short_plain_requests_get_banner_actions() {
-        let shown = |request: &ApprovalRequest| approval(request).map(|(_, what)| what);
-        assert_eq!(shown(&asks("bun run build")).as_deref(), Some("bun run build"));
-        assert_eq!(shown(&asks(&"x".repeat(MOST + 1))), None);
-        assert_eq!(shown(&asks("ls\nrm -rf ~")), None);
-        assert_eq!(shown(&asks("ls \u{202E}~ fr- mr")), None);
-        assert_eq!(shown(&asks("")), None);
+        assert_eq!(approval(&asks("bun run build")), Some("Command approval"));
+        assert_eq!(approval(&asks(&"x".repeat(MOST + 1))), None);
+        assert_eq!(approval(&asks("ls\nrm -rf ~")), None);
+        assert_eq!(approval(&asks("ls \u{202E}~ fr- mr")), None);
+        assert_eq!(approval(&asks("")), None);
         let why = |reason: &str| ApprovalRequest { reason: Some(reason.into()), ..asks("make") };
-        assert_eq!(shown(&why("Builds it.")).as_deref(), Some("make\nBuilds it."));
-        assert_eq!(shown(&why(&"x".repeat(MOST))), None);
+        assert_eq!(approval(&why("Builds it.")), Some("Command approval"));
+        assert_eq!(approval(&why(&"x".repeat(MOST))), None);
         let full_access_override = Some("provider_check".into());
-        assert_eq!(shown(&ApprovalRequest { full_access_override, ..asks("rm -r $X") }), None);
+        assert_eq!(approval(&ApprovalRequest { full_access_override, ..asks("rm -r $X") }), None);
         let request_kind = RequestKind::Permission;
-        assert_eq!(shown(&ApprovalRequest { request_kind, ..asks("Mail") }), None);
+        assert_eq!(approval(&ApprovalRequest { request_kind, ..asks("Mail") }), None);
     }
 
     #[test]
@@ -372,11 +374,12 @@ mod tests {
         t3_store::register(&mut app);
         let thread = t3_store::fixtures::fill(&mut app).asking;
         let detail = app.get::<Store>().detail(&thread).expect("the thread is open");
-        let Some(Ask::Approval { request, what, .. }) = ask(detail, "approval") else {
+        let banner = ask(detail, "approval").unwrap();
+        let Ask::Approval { request, .. } = &banner else {
             panic!("its approval is short and plain");
         };
-        assert_eq!(&*request, "approval");
-        assert!(what.starts_with("bun run migrate:sessions"));
+        assert_eq!(request.as_ref(), "approval");
+        assert_eq!(banner.body(&app, "Build".into()), "Build\nCommand approval");
         // Two questions, one with several answers, need the thread.
         assert_eq!(ask(detail, "questions"), Some(Ask::Nothing));
         assert_eq!(ask(detail, "one that is not here yet"), None);

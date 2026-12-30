@@ -149,7 +149,12 @@ fn fit(app: &mut App, tx: &Tx, key: &Key) {
 pub fn view(app: &App, cx: &mut Cx<App>, key: &Key) -> El {
     let element = key.element();
     let base = el().key(element.clone()).grow(1.0).min_w(0.0).min_h(0.0).clip_rounded(0.0);
-    let base = base.fill(app.colors.terminal).focusable(true).no_focus_ring().cursor(Cursor::Text);
+    let base = base
+        .fill(app.colors.terminal)
+        .focusable(true)
+        .landmark_entry()
+        .no_focus_ring()
+        .cursor(Cursor::Text);
     let base = lifecycle(base, key);
     let (Some(session), Some(metrics)) = (session::get(app, key), metrics(app, cx.env().scale))
     else {

@@ -12,15 +12,15 @@ use crate::data::{self, BotRef, bot, thread_of};
 use crate::model::Bot;
 use crate::{pets, rules};
 
-const DIALOG: &str = "bot-watch";
+pub(super) const DIALOG: &str = "bot-watch";
 const GOAL: usize = 2000;
 
 #[derive(Default)]
 pub struct Watching {
-    thread: Option<ThreadRef>,
+    pub(super) thread: Option<ThreadRef>,
     /// The bot whose goal is edited. None hands the thread to one.
-    editing: Option<BotRef>,
-    picked: Option<BotRef>,
+    pub(super) editing: Option<BotRef>,
+    pub(super) picked: Option<BotRef>,
     goal: TextEdit,
     saving: bool,
 }

@@ -353,6 +353,7 @@ pub fn show(app: &mut App, tx: &mut Tx) {
 pub fn hide(app: &mut App) {
     let list = state_mut(app);
     list.open = false;
+    list.link_turn += 1;
     list.watching.clear();
 }
 

@@ -16,8 +16,57 @@ pub struct NewTab {
     pub project: Arc<str>,
 }
 
+pub enum DraftTarget {
+    /// Open a fresh draft in this project folder on this machine.
+    Project { environment: EnvironmentId, project: Arc<str> },
+    /// Append to the open composer without replacing any selected text.
+    Thread(ThreadRef),
+}
+
+/// Prepare a task for the user to review and send.
+pub struct ComposeTask {
+    pub target: DraftTarget,
+    pub context: Vec<(String, String)>,
+    pub prompt: String,
+}
+
 /// Another page is open over the main one, or none is any more.
 pub struct ModalChanged(pub Option<Route>);
+
+/// A delayed link lookup must not replace a newer choice in this window.
+#[derive(Default)]
+pub struct PanelRevision(std::cell::Cell<u64>);
+
+impl PanelRevision {
+    pub fn current(app: &crate::App) -> u64 {
+        app.try_get::<Self>().map_or(0, |revision| revision.0.get())
+    }
+
+    pub fn advance(app: &crate::App) {
+        if let Some(revision) = app.try_get::<Self>() {
+            revision.0.set(revision.0.get() + 1);
+        }
+    }
+}
+
+/// Runs a command from a reply in that thread's terminal.
+pub struct RunShellCommand {
+    pub thread: ThreadRef,
+    pub command: String,
+}
+
+/// Follows a file link from chat using the current file link preference.
+#[derive(Clone)]
+pub struct OpenFileLink {
+    pub thread: ThreadRef,
+    pub path: String,
+    pub line: Option<u32>,
+}
+/// Whether the system rejected Drift's shortcut because another app holds it.
+pub struct DriftShortcutTaken(pub bool);
+
+/// Let the shortcut recorder receive the current global chord without starting the microphone.
+pub struct RecordingDriftShortcut(pub bool);
 
 /// Shows something in the right panel, opening the panel if it is closed.
 pub struct OpenPanel {
@@ -32,6 +81,7 @@ pub enum Panel {
         turn: Option<Arc<str>>,
         path: Option<String>,
     },
+    Commit(Arc<str>),
     Files,
     File {
         path: String,
@@ -118,8 +168,29 @@ pub struct AttachFiles {
     pub paths: Vec<std::path::PathBuf>,
 }
 
+/// A captured window and the context that belongs to this picture only.
+pub struct AttachSnapshot {
+    pub thread: ThreadRef,
+    pub path: std::path::PathBuf,
+    pub source: serde_json::Value,
+}
+
+/// The person sent a picture, which its server keeps under `id`. These are its bytes.
+pub struct PictureSent {
+    pub environment: EnvironmentId,
+    pub id: Arc<str>,
+    pub bytes: Arc<[u8]>,
+}
+
+/// Asks which machine to clone the project of a thread nobody has sent yet onto, then moves the
+/// thread there.
+pub struct AddToMachine(pub ThreadRef);
+
 /// Opens the dialog that makes a guest link for a thread.
 pub struct ShareWithGuest(pub ThreadRef);
+
+/// Opens the pull request dialog for the thread shown when the action was offered.
+pub struct LinkPullRequest(pub ThreadRef);
 
 /// Scrolls the timeline to an item and marks it briefly.
 pub struct RevealItem {
@@ -131,3 +202,6 @@ pub struct RevealItem {
 pub struct Connected(pub EnvironmentId);
 
 pub struct Disconnected(pub EnvironmentId);
+
+/// The desktop pet can take clicks, including its menu's Quit command.
+pub struct DesktopPetVisible(pub bool);

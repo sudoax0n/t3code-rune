@@ -32,6 +32,7 @@ fn setup(app: &mut App) {
     t3_prefs::register_in(app, &state);
     t3_store::register(app);
     t3_ui::register(app);
+    t3_markdown::register(app);
     t3_documents::register(app);
     t3_timeline_user::register(app);
     app.insert(Asked::default());

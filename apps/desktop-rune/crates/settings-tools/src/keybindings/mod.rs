@@ -3,6 +3,7 @@
 mod labels;
 mod row;
 mod rows;
+mod warning;
 mod when_editor;
 
 use std::collections::{HashMap, HashSet};
@@ -21,6 +22,7 @@ use crate::scope;
 use rows::Row;
 
 const PAGE: &str = "keybindings";
+const SEARCH: &str = "keybindings-search";
 /// Stands in for a row's id while a new shortcut is written.
 const NEW: &str = "new";
 /// Where the header keeps the editor chosen last.
@@ -35,6 +37,7 @@ struct Draft {
 
 #[derive(Default)]
 struct Keybindings {
+    warning: Option<warning::Warning>,
     query: TextEdit,
     rows: Rc<[Row]>,
     drafts: HashMap<String, Draft>,
@@ -68,6 +71,7 @@ fn state(app: &mut App) -> &mut Keybindings {
 
 pub fn register(app: &mut App) {
     app.insert(Keybindings::default());
+    warning::register(app);
     app.fill(Slot::Settings(PAGE), view);
     keys::suspend(app, |app, tx| {
         let shown = app.shows(&Route::Settings(PAGE));
@@ -241,6 +245,10 @@ fn tools(app: &App, blocked: bool) -> El {
     let keybindings = app.get::<Keybindings>();
     let search = search_input(&keybindings.query, t(app, "Search keybindings", &[]), FieldSize::Md)
         .on_edit(|app: &mut App| &mut state(app).query)
+        .on_action(|app: &mut App, tx| {
+            state(app).query.clear();
+            tx.focus(SEARCH, false);
+        })
         .on_key(|app: &mut App, event: &KeyEvent, tx: &mut Tx| {
             if event.key != Key::Escape {
                 return false;
@@ -252,9 +260,9 @@ fn tools(app: &App, blocked: bool) -> El {
                 query.clear()
             }
             true
-        });
-    let search = if keybindings.query.text.is_empty() { search } else { search.clear_button() };
-    let search = search.build(&app.kit).key("keybindings-search");
+        })
+        .build(&app.kit)
+        .key(SEARCH);
     let add = Button::new(t(app, "Add keybinding", &[]))
         .key("add-keybinding")
         .kind(ButtonKind::Outline)
@@ -274,9 +282,9 @@ fn tools(app: &App, blocked: bool) -> El {
         .w_full()
         .gap(8.0)
         .items_center()
-        .child(el().grow(1.0).shrink().min_w(0.0).child(search))
-        .child(add)
-        .child(open)
+        .flex_wrap()
+        .child(el().grow(1.0).shrink().flex_basis(176.0).min_w(0.0).child(search))
+        .child(across().gap(8.0).child(add).child(open))
 }
 
 fn view(app: &App, _: &mut Cx<App>) -> El {

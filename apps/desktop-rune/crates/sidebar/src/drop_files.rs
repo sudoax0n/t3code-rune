@@ -32,7 +32,7 @@ pub fn sidebar(app: &App, content: El) -> El {
                 .pin(Some(6.0), Some(6.0), Some(6.0), Some(6.0))
                 .inert()
                 .radius(12.0)
-                .fill(c.canvas.alpha(0.94))
+                .fill(t3_sidebar_chrome::ground(app).alpha(0.94))
                 .border(1.0, c.accent.alpha(0.7))
                 .center()
                 .items_center()

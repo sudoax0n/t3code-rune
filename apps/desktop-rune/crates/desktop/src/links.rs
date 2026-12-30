@@ -27,6 +27,13 @@ pub(crate) const fn scheme() -> &'static str {
 /// Listen with `app.on::<AppLink>(..)`. The text comes from outside, so treat it as such.
 pub struct AppLink(pub String);
 
+/// Only Finder supplies file paths. A URL from another app cannot grant file access.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WebLink {
+    Url(String),
+    File(String),
+}
+
 /// The pairing link that opened `Route::Page("pair")`, once. It holds a one-time token and any
 /// web page can open one, so the page shows the host and asks before using it.
 pub fn take_pairing_link(app: &mut App) -> Option<String> {
@@ -60,6 +67,7 @@ pub(crate) fn configure(app: rune::App<App>) -> rune::App<App> {
 
 #[derive(Debug, PartialEq)]
 enum Link {
+    Web(String),
     Pair(String),
     Thread { thread: ThreadRef, prompt: Option<String> },
     Other,
@@ -90,6 +98,9 @@ impl Refused {
 
 fn parse(link: &str) -> Option<Result<Link, Refused>> {
     let url = Url::parse(link).ok()?;
+    if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() {
+        return Some(Ok(Link::Web(url.to_string())));
+    }
     if url.scheme() != "t3code" && !url.scheme().starts_with("t3code-") {
         return None;
     }
@@ -168,8 +179,15 @@ pub fn show_thread(app: &mut App, tx: &mut Tx, thread: ThreadRef) {
 
 fn open(app: &mut App, link: &str, tx: &mut Tx) {
     let Some(found) = parse(link) else { return };
-    crate::raise(app);
+    if !matches!(found, Ok(Link::Web(_))) {
+        crate::raise(app);
+    }
     match found {
+        Ok(Link::Web(url)) => {
+            if cfg!(target_os = "macos") {
+                app.emit(tx, WebLink::Url(url));
+            }
+        }
         Ok(Link::Pair(url)) => {
             app.get_mut::<Links>().pairing = Some(url);
             app.emit(tx, Navigate(Route::Page("pair")));
@@ -206,7 +224,16 @@ mod tests {
         );
         assert_eq!(parse("t3code://new?prompt=hi"), Some(Ok(Link::Other)));
         assert_eq!(parse("t3codes://pair?pairingUrl=x"), None);
-        assert_eq!(parse("https://example.com/pair?pairingUrl=x"), None);
+    }
+
+    #[test]
+    fn web_links_cannot_pair_or_open_files() {
+        for url in ["https://example.com/pair?pairingUrl=x", "http://localhost:8080/a%20b#c"] {
+            assert_eq!(parse(url), Some(Ok(Link::Web(url.into()))));
+        }
+        for url in ["file:///tmp/a.html", "javascript:alert(1)", "https://", "data:text/html,hi"] {
+            assert_eq!(parse(url), None);
+        }
     }
 
     #[test]

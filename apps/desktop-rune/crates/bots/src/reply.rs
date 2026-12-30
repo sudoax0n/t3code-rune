@@ -72,6 +72,16 @@ fn context_id(message: &str) -> String {
 
 impl Reply {
     pub fn new(bubble: &crate::rows::Bubble, words: &str, passage: Option<(&str, usize)>) -> Self {
+        Self::from_message(&bubble.item, &bubble.message, bubble.mine, words, passage)
+    }
+
+    fn from_message(
+        item: &Id,
+        message: &Id,
+        mine: bool,
+        words: &str,
+        passage: Option<(&str, usize)>,
+    ) -> Self {
         let whole = squash(&t3_markdown::plain_text(words));
         let selected = passage.map(|(words, offset)| (squash(words), offset));
         let (before, text) = match selected.as_ref() {
@@ -97,15 +107,20 @@ impl Reply {
             prefix = at;
         }
         Self {
-            item: bubble.item.clone(),
-            message: bubble.message.clone(),
-            mine: bubble.mine,
+            item: item.clone(),
+            message: message.clone(),
+            mine,
             text: text.to_owned(),
             start,
             prefix: before[prefix..].to_owned(),
             suffix: first(rest, CONTEXT).to_owned(),
         }
     }
+}
+
+/// Reply to an assistant message from the timeline.
+pub fn response_record(thread: &ThreadRef, item: &Id, message: &Id, words: &str) -> Value {
+    record(thread, &Reply::from_message(item, message, false, words, None))
 }
 
 /// How a message names the one it answers.

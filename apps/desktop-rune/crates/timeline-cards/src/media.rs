@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 use t3_core::{App, ThreadRef};
 use t3_prefs::t;
 use t3_store::{DynamicTool, Item};
-use t3_timeline_user::{Media, Picture, Source, image, open_media, retry, thumbnail};
+use t3_timeline_user::{
+    Media, Picture, Source, image, natural_size, open_media, retry, thumbnail, thumbnail_side,
+};
 use t3_ui::{Icon, text_button};
 
 use crate::line::{self, Line};
@@ -90,9 +92,11 @@ fn picture(
     source: &Source,
     told: Option<&Value>,
 ) -> El {
-    // The side the thumbnail asks for, so both share one decode.
-    let loaded = image(app, source, Some(WIDEST * 1.5));
-    if let Picture::Failed(_) = loaded {
+    let told = told
+        .and_then(|size| Some([size["width"].as_f64()? as f32, size["height"].as_f64()? as f32]));
+    let size = fit(natural_size(app, source).or(told));
+    // The side the thumbnail asks for, so both share one download.
+    if let Picture::Failed(_) = image(app, source, Some(thumbnail_side(size))) {
         let source = source.clone();
         let again = text_button(app, format!("{key}-again-{index}"), t(app, "Try again", &[]), {
             move |app: &mut App, tx: &mut Tx| {
@@ -103,9 +107,6 @@ fn picture(
         let why = line::words(app, t(app, "Image unavailable", &[]));
         return row().gap(8.0).items_center().child(why).child(again);
     }
-    let told = told
-        .and_then(|size| Some([size["width"].as_f64()? as f32, size["height"].as_f64()? as f32]));
-    let size = fit(loaded.natural_size().or(told));
     let (all, thread) = (all.to_vec(), thread.clone());
     thumbnail(app, &all[index], size, 8.0).on_press(move |app: &mut App, tx: &mut Tx| {
         open_media(app, tx, all.clone(), index, Some(thread.clone()));

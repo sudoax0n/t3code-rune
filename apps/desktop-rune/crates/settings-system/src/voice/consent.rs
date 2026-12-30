@@ -1,5 +1,6 @@
 //! Where dictated sound may go. Nothing leaves the microphone until the person picks this.
 
+use rune::Tx;
 use serde::{Deserialize, Serialize};
 use t3_core::App;
 use t3_prefs::{server, ui_state};
@@ -11,6 +12,7 @@ const RAW_AUDIO: &str = "t3code:voice-raw-audio:v1";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Destination {
+    Device,
     Environment {
         environment_id: String,
     },
@@ -24,17 +26,18 @@ pub enum Destination {
 }
 
 impl Destination {
-    pub fn environment(&self) -> &str {
+    pub fn environment(&self) -> Option<&str> {
         match self {
+            Self::Device => None,
             Self::Environment { environment_id } | Self::Cloud { environment_id, .. } => {
-                environment_id
+                Some(environment_id)
             }
         }
     }
 
     pub fn provider(&self) -> Option<&str> {
         match self {
-            Self::Environment { .. } => None,
+            Self::Device | Self::Environment { .. } => None,
             Self::Cloud { provider, .. } => Some(provider),
         }
     }
@@ -47,14 +50,20 @@ pub fn choice(app: &App) -> Option<Option<Destination>> {
     Some(Destination::deserialize(&saved["destination"]).ok())
 }
 
-/// Ends a recording that was meant for the previous destination.
-pub fn choose(app: &mut App, destination: Option<Destination>) {
+/// Live listeners must release the microphone when consent changes.
+pub struct DestinationChanged;
+
+pub fn choose(app: &mut App, tx: &mut Tx, destination: Option<Destination>) {
+    if choice(app).as_ref() == Some(&destination) {
+        return;
+    }
     let saved = match destination {
         Some(destination) => serde_json::json!({ "destination": destination }),
         None => "off".into(),
     };
     ui_state::set(app, AUDIO, &saved);
     super::destination_changed(app);
+    app.emit(tx, DestinationChanged);
 }
 
 /// Whether finished transcripts are tidied up by a language model on the draft's server.

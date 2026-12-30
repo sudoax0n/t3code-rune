@@ -313,7 +313,66 @@ struct Picker<Get, Changed> {
     changed: Changed,
 }
 
+/// One in-place edit. Switching views keeps the text, selection and undo history together.
+#[derive(Default)]
+pub struct Editing {
+    pub text: TextEdit,
+    pub preview: bool,
+    pub saving: bool,
+}
+
+impl Editing {
+    pub fn new(text: String) -> Self {
+        let mut text = TextEdit::new(text);
+        text.focused = true;
+        Self { text, ..Self::default() }
+    }
+}
+
 impl Field<'_> {
+    /// The same Write and Preview controls for descriptions and comments.
+    pub fn editor(
+        self,
+        app: &App,
+        preview: bool,
+        saving: bool,
+        get: impl Fn(&mut App) -> Option<&mut Editing> + Clone + 'static,
+        render: impl FnOnce(&str) -> El,
+        keys: impl Fn(&mut App, &KeyEvent, &mut Tx) -> bool + Clone + 'static,
+    ) -> El {
+        let labels = [
+            t3_prefs::t_in(app, "verb, markdown editor mode", "Write", &[]),
+            t3_prefs::t_in(app, "markdown editor mode", "Preview", &[]),
+        ];
+        let field = self.key.clone();
+        let select = get.clone();
+        let tabs = t3_ui::Segmented::new(format!("{field}-mode"), &labels, preview.into())
+            .disabled(saving)
+            .on_change(move |app, index, tx| {
+                let Some(edit) = select(app) else { return };
+                edit.preview = index == 1;
+                if !edit.preview {
+                    tx.focus(field.clone(), false);
+                }
+                tx.instant();
+            })
+            .build(app);
+        let body = if preview {
+            let words = if self.edit.text.trim().is_empty() {
+                text(t(app, "Nothing to preview.", &[]))
+                    .font(font::SMALL)
+                    .color(app.colors.text_muted)
+            } else {
+                render(&self.edit.text)
+            };
+            el().w_full().radius(8.0).border(1.0, app.colors.hairline).px(12.0).py(8.0).child(words)
+        } else {
+            self.build(app, move |app| Some(&mut get(app)?.text), |_| {}, keys.clone())
+        };
+        let view = col().w_full().gap(8.0).child(row().child(tabs)).child(body);
+        if preview && !saving { view.on_key_preview(keys) } else { view }
+    }
+
     /// `get` finds the text, `changed` runs once a suggestion was put in it, and `keys` gets every
     /// key the list does not take.
     pub fn build(

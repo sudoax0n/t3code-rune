@@ -38,7 +38,7 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn opening(reply: &str) -> String {
+pub fn first_paragraph(reply: &str) -> String {
     let mut paragraph = Vec::new();
     for line in reply.lines() {
         if !line.trim().is_empty() {
@@ -47,7 +47,11 @@ fn opening(reply: &str) -> String {
             break;
         }
     }
-    let paragraph = one_line(&paragraph.join(" "));
+    one_line(&paragraph.join(" "))
+}
+
+fn opening(reply: &str) -> String {
+    let paragraph = first_paragraph(reply);
     let mut end = 0;
     for sentence in sentence_ends(&paragraph) {
         if end > 0 && paragraph[..sentence].trim_end().chars().count() > MEDIUM {

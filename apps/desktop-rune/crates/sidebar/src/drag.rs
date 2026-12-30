@@ -1,4 +1,5 @@
-//! Dragging a thread or a group: where it would land, and the commands a drop sends.
+//! Dragging a thread or a group: where it would land, and the commands a drop sends. A thread can
+//! also be dragged off the list, onto the page beside it.
 
 use rune::{Drag, Phase, Picked, Tx};
 use t3_core::{App, ThreadRef};
@@ -12,6 +13,13 @@ use crate::{order, select};
 
 /// Pointer travel that turns a press into a drag.
 const START: f32 = 6.0;
+
+/// Supplied by the tabs, which show a thread dropped on the page beside the open one.
+pub struct PageDrop {
+    /// Hears where a dragged thread is, or None once it is let go. True while the page would take it.
+    pub hold: fn(&mut App, Option<[f32; 2]>) -> bool,
+    pub drop: fn(&mut App, &mut Tx, &ThreadRef, [f32; 2]),
+}
 
 /// What is being dragged.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,9 +59,15 @@ pub struct Dragging {
     pub at: [f32; 2],
     pub size: [f32; 2],
     grab: [f32; 2],
+    /// It is held over the page, so nothing moves in the list.
+    on_page: bool,
 }
 
 impl Dragging {
+    fn pointer(&self) -> [f32; 2] {
+        [self.at[0] + self.grab[0], self.at[1] + self.grab[1]]
+    }
+
     pub fn has_begun(&self) -> bool {
         self.lift.is_some() || self.folder.is_some()
     }
@@ -87,6 +101,7 @@ pub fn on_drag(app: &mut App, tx: &mut Tx, key: &str, drag: &Drag) {
                 at: [drag.window[0] - drag.x, drag.window[1] - drag.y],
                 size: [drag.w, drag.h],
                 grab: [drag.x, drag.y],
+                on_page: false,
             });
             tx.live_only();
         }
@@ -124,7 +139,25 @@ fn on_move(app: &mut App, tx: &mut Tx, drag: &Drag) {
     let Some(dragging) = &mut app.get_mut::<Sidebar>().drag else { return };
     let [x, y] = drag.window;
     dragging.at = [x - dragging.grab[0], y - dragging.grab[1]];
-    tx.elements_at_in(LIST, x, y, aim);
+    let is_thread = dragging.lift.as_ref().is_some_and(|lift| lift.group.is_none());
+    let on_page = is_thread && hold(app, Some(drag.window));
+    let sidebar = app.get_mut::<Sidebar>();
+    let Some(dragging) = &mut sidebar.drag else { return };
+    if on_page && !dragging.on_page {
+        dragging.place = None;
+        sidebar.touch();
+        state::glide(tx);
+    }
+    let Some(dragging) = &mut sidebar.drag else { return };
+    dragging.on_page = on_page;
+    if !on_page {
+        tx.elements_at_in(LIST, x, y, aim);
+    }
+}
+
+fn hold(app: &mut App, at: Option<[f32; 2]>) -> bool {
+    let hold = app.try_get::<PageDrop>().map(|page| page.hold);
+    hold.is_some_and(|hold| hold(app, at))
 }
 
 fn sorts_by_hand(app: &App) -> bool {
@@ -147,14 +180,14 @@ fn lift(list: &List, key: &str) -> Option<Lift> {
 
 /// Turns the row under the pointer into a place. Over a gap the last place stays.
 fn aim(app: &mut App, picked: Vec<Picked>, tx: &mut Tx) {
-    let Some(dragging) = active(app) else {
+    let Some(dragging) = active(app).filter(|dragging| !dragging.on_page) else {
         return tx.live_only();
     };
     let hit = picked.iter().find_map(|hit| Some((hit.data::<RowTag>()?, hit.rect())));
     let Some((RowTag(key), [_, top, _, height])) = hit else {
         return tx.live_only();
     };
-    let below = dragging.at[1] + dragging.grab[1] > top + height / 2.0;
+    let below = dragging.pointer()[1] > top + height / 2.0;
     let list = state::list(app);
     let (mut place, mut folder) = (dragging.place.clone(), dragging.folder.clone());
     match (&dragging.lift, &mut folder) {
@@ -231,6 +264,7 @@ pub fn place_at(list: &List, lift: &Lift, key: &str, below: bool) -> Option<Plac
 }
 
 fn cancel(app: &mut App, tx: &mut Tx) {
+    hold(app, None);
     let sidebar = app.get_mut::<Sidebar>();
     sidebar.drag = None;
     sidebar.touch();
@@ -248,6 +282,14 @@ fn finish(app: &mut App, tx: &mut Tx) {
     else {
         return cancel(app, tx);
     };
+    if dragging.on_page {
+        let at = dragging.pointer();
+        cancel(app, tx);
+        if let Some(drop) = app.try_get::<PageDrop>().map(|page| page.drop) {
+            drop(app, tx, &lift.threads[0], at);
+        }
+        return;
+    }
     let dropped = state::list(app);
     let rest = state::list_at_rest(app);
     cancel(app, tx);

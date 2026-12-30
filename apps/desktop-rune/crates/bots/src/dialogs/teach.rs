@@ -12,7 +12,7 @@ use crate::data::{BotRef, bot, bots, load_pets};
 use crate::model::PetJob;
 use crate::{pet_jobs, pets};
 
-const DIALOG: &str = "bot-teach";
+pub(super) const DIALOG: &str = "bot-teach";
 const MOTION: usize = 80;
 
 /// Motions to suggest, for each kind of animal.
@@ -29,7 +29,7 @@ const STARTERS: [(&str, &[&str]); 8] = [
 
 #[derive(Default)]
 pub struct Teaching {
-    environment: Option<EnvironmentId>,
+    pub(super) environment: Option<EnvironmentId>,
     pet: Id,
     motion: TextEdit,
     busy: bool,

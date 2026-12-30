@@ -45,6 +45,8 @@ pub struct NewMessage {
     pub continues_run: Option<Id>,
     /// Starts a new provider session. Needs the server's `freshContext` capability.
     pub fresh_context: bool,
+    /// This is the standalone /compact sent before returning to an idle chat.
+    pub compact_on_return: bool,
     /// The message's id, when attachments were stored under it. None picks one.
     pub id: Option<Id>,
 }
@@ -151,6 +153,7 @@ pub(crate) fn message_fields(id: &Id, message: &NewMessage) -> Value {
         "sourcePlanRef": plan.map(|(thread, plan)| json!({ "threadId": thread, "planId": plan })),
         "manualContinuationOfRunId": message.continues_run,
         "freshContext": message.fresh_context.then_some(true),
+        "idleCompaction": message.compact_on_return.then_some("onReturn"),
         "deliveryIntent": intent,
         "dispatchMode": { "type": dispatch },
     }))

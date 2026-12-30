@@ -31,7 +31,7 @@ pub fn start(app: &mut App, tx: &mut Tx, target: Target) {
                 let Some(local) = consent::local_default(app) else {
                     return app.emit(tx, intent::Navigate(Route::Settings("voice")));
                 };
-                consent::choose(app, Some(local.clone()));
+                consent::choose(app, tx, Some(local.clone()));
                 Some(local)
             }
         }
@@ -69,12 +69,14 @@ pub fn start(app: &mut App, tx: &mut Tx, target: Target) {
     let options = speech::Options::new(client::settings(app), &project_words, name, cue);
     // The microphone would hear it.
     crate::read_aloud::stop(app);
+    let window = app.window().cloned();
     let voice = app.get_mut::<Voice>();
     voice.next += 1;
     voice.levels.clear();
     let id = voice.next;
     voice.session = Some(Session {
         id,
+        window,
         target,
         destination: destination.clone(),
         phase: Phase::Preparing,
@@ -91,7 +93,10 @@ pub fn start(app: &mut App, tx: &mut Tx, target: Target) {
         submit: None,
     });
     match destination {
-        None => open_microphone(app, id),
+        Some(Destination::Device) if apple_locales(app).is_empty() => {
+            fail(app, id, "Apple Speech is not available on this Mac.");
+        }
+        None | Some(Destination::Device) => open_microphone(app, id),
         Some(Destination::Cloud { provider, model, environment_id }) => {
             if provider == "openrouter" && model.is_none() {
                 return fail(app, id, "Choose an OpenRouter model in Settings → Voice.");
@@ -135,7 +140,7 @@ fn retry(app: &mut App, target: &Target, to: Option<&Destination>) -> bool {
 }
 
 fn check_status(app: &mut App, id: u64, environment: String) {
-    if !app.environments.contains_key(environment.as_str()) {
+    if Endpoint::of(app, &environment).is_none() {
         return fail(app, id, "Voice input is not available");
     }
     let to = environment.clone();
@@ -154,36 +159,48 @@ fn check_status(app: &mut App, id: u64, environment: String) {
             if let Ok(status) = &status {
                 app.get_mut::<Voice>().status.insert(environment.as_str().into(), status.clone());
             }
-            if !current(app, id).is_some_and(Session::busy) {
-                return;
-            }
-            match status {
-                Err(why) => {
-                    // A recording already under way finds out for itself when it is sent.
-                    if current_mut(app, id).is_some_and(|session| session.recording.is_none()) {
-                        end(app);
-                        let title = t(app, "Could not start voice input", &[]);
-                        toast(app, tx, Toast::error(title).description(why.message));
-                    }
-                }
-                Ok(status) if !status.supported => {
-                    end(app);
-                    let title = t(app, "Voice input is not available", &[]);
-                    toast(app, tx, Toast::error(title).description(status.reason));
-                }
-                Ok(status) if status.missing_model() => {
-                    let target = current(app, id).map(|session| session.target.clone());
-                    end(app);
-                    setup::begin(app, tx, environment.as_str().into(), &status, target);
-                }
-                Ok(_) => {
-                    if current_mut(app, id).is_some_and(|session| session.recording.is_none()) {
-                        open_microphone(app, id);
-                    }
-                }
-            }
+            in_window(app, id, |app| apply_status(app, tx, id, &environment, status));
         },
     );
+}
+
+fn apply_status(
+    app: &mut App,
+    tx: &mut Tx,
+    id: u64,
+    environment: &str,
+    status: Result<speech::SpeechStatus, Failure>,
+) {
+    // A cached status may have started the recording immediately. Once stopped,
+    // a late status response must never open the microphone a second time.
+    if !current(app, id).is_some_and(|s| matches!(s.phase, Phase::Preparing | Phase::Recording)) {
+        return;
+    }
+    match status {
+        Err(why) => {
+            // A recording already under way finds out for itself when it is sent.
+            if current_mut(app, id).is_some_and(|session| session.recording.is_none()) {
+                end(app);
+                let title = t(app, "Could not start voice input", &[]);
+                toast(app, tx, Toast::error(title).description(why.message));
+            }
+        }
+        Ok(status) if !status.supported => {
+            end(app);
+            let title = t(app, "Voice input is not available", &[]);
+            toast(app, tx, Toast::error(title).description(status.reason));
+        }
+        Ok(status) if status.missing_model() => {
+            let target = current(app, id).map(|session| session.target.clone());
+            end(app);
+            setup::begin(app, tx, environment.into(), &status, target);
+        }
+        Ok(_) => {
+            if current_mut(app, id).is_some_and(|session| session.recording.is_none()) {
+                open_microphone(app, id);
+            }
+        }
+    }
 }
 
 fn current(app: &App, id: u64) -> Option<&Session> {
@@ -192,6 +209,19 @@ fn current(app: &App, id: u64) -> Option<&Session> {
 
 fn current_mut(app: &mut App, id: u64) -> Option<&mut Session> {
     app.get_mut::<Voice>().session.as_mut().filter(|session| session.id == id)
+}
+
+/// Voice is shared, but an editor and its queued send can live in a pop-out.
+fn in_window(app: &mut App, id: u64, run: impl FnOnce(&mut App)) {
+    let Some(session) = current(app, id).filter(|s| s.busy()) else { return };
+    let window = session.window.clone();
+    app.within(window.as_ref(), |app| {
+        if app.window() == window.as_ref() {
+            run(app);
+        } else {
+            end(app);
+        }
+    });
 }
 
 fn open_microphone(app: &mut App, id: u64) {
@@ -256,7 +286,7 @@ fn recorded(app: &mut App, tx: &mut Tx, id: u64, event: microphone::Event) {
         microphone::Event::Finished(samples) => {
             session.samples = samples;
             if session.samples.is_empty() {
-                return fail(app, id, "No speech was detected.");
+                return transcription_failed(app, tx, id, "No speech was detected.");
             }
             if session.raw() {
                 return attach(app, tx, id);
@@ -276,7 +306,7 @@ fn streamed(app: &mut App, tx: &mut Tx, id: u64, event: stream::Event) {
         stream::Event::Text(preview) => session.preview = preview,
         stream::Event::Done(Ok(transcript)) => {
             session.live = None;
-            finish(app, tx, id, transcript)
+            in_window(app, id, |app| finish(app, tx, id, transcript))
         }
         stream::Event::Done(Err(_)) => {
             // The whole recording is still here, so it is sent the slower way.
@@ -391,37 +421,52 @@ fn transcribe(app: &mut App, id: u64) {
     let Some(destination) = session.destination.clone() else {
         return;
     };
-    let environment = destination.environment().to_owned();
-    let half = server::capability(app, &environment, "voicePcm16");
-    let session = current(app, id).expect("checked above");
-    let body = Body::Bytes(speech::upload(&session.samples, &session.options, half));
-    let (path, timeout) = match &destination {
-        Destination::Environment { .. } => ("/api/voice/transcribe".to_owned(), LONG),
-        Destination::Cloud { provider, model, .. } => {
+    let (environment, path, timeout) = match destination {
+        Destination::Device => {
+            session.options.speech_translate_to_english = false;
+            let samples = session.samples.clone();
+            // A retry can follow a change to the language in Voice settings.
+            let language = &client::settings(app).speech_language;
+            return transcribe_device(app, samples, language, move |app, tx, result| {
+                in_window(app, id, |app| match result {
+                    Ok(text) => finish(app, tx, id, text),
+                    Err(why) => transcription_failed(app, tx, id, why),
+                })
+            });
+        }
+        Destination::Environment { environment_id } => {
+            (environment_id, "/api/voice/transcribe".to_owned(), LONG)
+        }
+        Destination::Cloud { environment_id, provider, model } => {
             let model = model.as_ref().map(|model| format!("?model={}", http::encode(model)));
             let model = model.unwrap_or_default();
             let path = format!("/api/voice/cloud/{provider}/transcribe{model}");
-            (path, Duration::from_secs(130))
+            (environment_id, path, Duration::from_secs(130))
         }
     };
-    http::call(
-        app,
-        &environment,
-        "POST",
-        path,
-        body,
-        timeout,
-        move |app, tx, result| match result {
+    if Endpoint::of(app, &environment).is_none() {
+        return fail(app, id, "Voice input is not available");
+    }
+    let half = server::capability(app, &environment, "voicePcm16");
+    let session = current(app, id).expect("checked above");
+    let body = Body::Bytes(speech::upload(&session.samples, &session.options, half));
+    http::call(app, &environment, "POST", path, body, timeout, move |app, tx, result| {
+        in_window(app, id, |app| match result {
             Ok(value) => {
                 let text = value["text"].as_str().unwrap_or_default().to_owned();
                 finish(app, tx, id, text);
             }
-            Err(why) if why.message.is_empty() => {
-                fail(app, id, "Could not transcribe this recording.");
-            }
-            Err(why) => fail(app, id, &why.message),
-        },
-    );
+            Err(why) => transcription_failed(app, tx, id, &why.message),
+        })
+    });
+}
+
+fn transcription_failed(app: &mut App, tx: &mut Tx, id: u64, why: &str) {
+    let fallback = "Could not transcribe this recording.";
+    fail(app, id, if why.trim().is_empty() { fallback } else { why });
+    // Compact comment editors have no error line. Keep service details out of notifications.
+    let title = t(app, fallback, &[]);
+    toast(app, tx, Toast::error(title).key("voice-transcription-failed"));
 }
 
 fn can_clean_up(app: &App, target: &Target) -> bool {
@@ -435,14 +480,14 @@ fn finish(app: &mut App, tx: &mut Tx, id: u64, transcript: String) {
     };
     if transcript.trim().is_empty() {
         session.samples.clear();
-        return fail(app, id, "No speech was detected.");
+        return transcription_failed(app, tx, id, "No speech was detected.");
     }
     session.transcript.clone_from(&transcript);
     let target = session.target.clone();
     if !target.cleanup || !consent::cleanup(app) {
         return insert(app, tx, id, &transcript);
     }
-    if !can_clean_up(app, &target) {
+    if !can_clean_up(app, &target) || Endpoint::of(app, &target.environment).is_none() {
         let why = "The draft's environment is unavailable for transcript cleanup.";
         cleanup_failed(app, tx, t(app, why, &[]));
         return insert(app, tx, id, &transcript);
@@ -479,7 +524,7 @@ fn finish(app: &mut App, tx: &mut Tx, id: u64, transcript: String) {
                 None
             }
         };
-        insert(app, tx, id, &cleaned.unwrap_or(transcript));
+        in_window(app, id, |app| insert(app, tx, id, &cleaned.unwrap_or(transcript)));
     });
 }
 
@@ -524,7 +569,7 @@ fn insert(app: &mut App, tx: &mut Tx, id: u64, transcript: &str) {
         &session.options.speech_language
     };
     let Some(after) = insert::commit(&session.captured, &draft, transcript, language) else {
-        return fail(app, id, "No speech was detected.");
+        return transcription_failed(app, tx, id, "No speech was detected.");
     };
     let submit = session.submit.clone();
     end(app);
@@ -552,6 +597,92 @@ fn attach(app: &mut App, tx: &mut Tx, id: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recording() -> (App, std::sync::mpsc::Receiver<microphone::Event>) {
+        let mut app = App::default();
+        t3_ui::register(&mut app);
+        super::super::register(&mut app);
+        let (send, receive) = channel();
+        let (recording, _sound) = Recording::from_sound(16_000, None, move |event| {
+            let _ = send.send(event);
+        });
+        let target = Target {
+            owner: "quote".into(),
+            environment: "local".into(),
+            project: None,
+            project_name: None,
+            read_draft: Rc::new(|_| Some(Draft::default())),
+            commit_draft: Rc::new(|_, _, _, _| panic!("unexpected transcript")),
+            attach: None,
+            cleanup: false,
+        };
+        app.get_mut::<Voice>().session = Some(Session {
+            id: 1,
+            window: None,
+            target,
+            destination: Some(Destination::Environment { environment_id: "local".into() }),
+            phase: Phase::Recording,
+            error: String::new(),
+            options: Default::default(),
+            captured: Draft::default(),
+            recording: Some(recording),
+            live: None,
+            upload: true,
+            preview: Preview::default(),
+            samples: Vec::new(),
+            transcript: String::new(),
+            started_at: None,
+            submit: None,
+        });
+        (app, receive)
+    }
+
+    #[test]
+    fn cancelling_the_owner_drops_the_microphone_and_ignores_late_text() {
+        let (mut app, events) = recording();
+        comment::cancel(&mut app, "other");
+        assert!(busy(&app, "quote"));
+        comment::cancel(&mut app, "quote");
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(2)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+        streamed(&mut app, &mut Tx::default(), 1, stream::Event::Done(Ok("late".into())));
+        assert_eq!(phase(&app, "quote"), Phase::Idle);
+    }
+
+    #[test]
+    fn send_stops_recording_and_a_late_status_cannot_reopen_it_or_drop_the_error() {
+        let (mut app, events) = recording();
+        let mut tx = Tx::default();
+        submit_after(&mut app, &mut tx, "quote", |_, _| panic!("sent after failure"));
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(2)),
+            Ok(microphone::Event::Finished(_))
+        ));
+        apply_status(&mut app, &mut tx, 1, "local", Err(Failure::default()));
+        assert_eq!(phase(&app, "quote"), Phase::Transcribing);
+        assert!(submit_pending(&app, "quote"));
+        finish(&mut app, &mut tx, 1, String::new());
+        assert_eq!(phase(&app, "quote"), Phase::Error);
+        assert!(!submit_pending(&app, "quote"));
+        assert!(t3_ui::is_toast_shown(&app, "voice-transcription-failed"));
+        streamed(&mut app, &mut tx, 1, stream::Event::Done(Ok("late".into())));
+        assert_eq!(phase(&app, "quote"), Phase::Error);
+    }
+
+    #[test]
+    fn closing_the_recording_window_cancels_its_session() {
+        let (mut app, _events) = recording();
+        let mut tx = Tx::default();
+        let window: std::sync::Arc<str> = "popout".into();
+        app.add_window(&mut tx, window.clone(), Route::Page("chat"));
+        current_mut(&mut app, 1).unwrap().window = Some(window.clone());
+        in_window(&mut app, 1, |app| assert_eq!(app.window(), Some(&window)));
+        assert!(app.window().is_none());
+        app.remove_window(&mut tx, &window);
+        assert_eq!(phase(&app, "quote"), Phase::Idle);
+    }
 
     #[test]
     fn cleanup_sees_only_the_text_around_the_caret() {

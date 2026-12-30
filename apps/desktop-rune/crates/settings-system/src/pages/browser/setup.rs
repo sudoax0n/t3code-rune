@@ -1,9 +1,9 @@
 //! Browser Use and Computer Use: agents on the person's own browser and Mac, and their setup.
 
-use rune::{El, Tx, col, row};
+use rune::{Cx, El, Tx, col, row};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use t3_core::{App, EnvironmentId, RpcError};
+use t3_core::{App, EnvironmentId, RpcError, Slot};
 use t3_prefs::{server, t, t_in};
 use t3_settings_general::scope;
 use t3_ui::{
@@ -90,6 +90,7 @@ struct Setups {
 
 pub fn register(app: &mut App) {
     app.insert(Setups::default());
+    app.fill(Slot::Settings("drift-setup"), drift_setup);
 }
 
 fn browser(app: &mut App) -> Option<&mut Setup<Browsers>> {
@@ -105,13 +106,9 @@ const COMPUTER_USE: &str = "enableAgentComputerUse";
 
 /// The chosen servers that have the setting `key`.
 fn machines(app: &App, key: &str, only_macs: bool) -> Vec<Machine> {
-    let is_mac = |id: &EnvironmentId| {
-        let environment = server::config(app, id).and_then(|config| config.get("environment"));
-        environment.is_some_and(|environment| environment["platform"]["os"] == "darwin")
-    };
     let connected = Scoped::new(app).having(app, key).map(|scoped| scoped.environments());
     let connected = connected.unwrap_or_default();
-    let wanted = connected.into_iter().filter(|id| !only_macs || is_mac(id));
+    let wanted = connected.into_iter().filter(|id| !only_macs || server::has_computer_use(app, id));
     wanted.map(|id| (id.clone(), scope::environment_label(app, &id))).collect()
 }
 
@@ -210,8 +207,35 @@ fn open_browser(app: &mut App, tx: &mut Tx) {
     }
 }
 
+/// Drift always runs on the primary Mac, even with another machine selected in Settings.
+fn drift_setup(app: &App, _: &mut Cx<App>) -> El {
+    if let Some(setup) = &app.get::<Setups>().computer
+        && server::primary_environment(app).as_ref() == Some(&setup.chosen)
+    {
+        computer_dialog(app, setup);
+    }
+    Button::new(t_in(app, "verb", "Set up", &[]))
+        .key("drift-computer-use-open")
+        .kind(ButtonKind::Outline)
+        .size(ButtonSize::Xs)
+        .on_press(|app, tx| {
+            let Some(mac) =
+                server::primary_environment(app).filter(|mac| server::has_computer_use(app, mac))
+            else {
+                return;
+            };
+            let label = scope::environment_label(app, &mac);
+            start_computer(app, tx, vec![(mac, label)]);
+        })
+        .build(app)
+}
+
 fn open_computer(app: &mut App, tx: &mut Tx) {
-    app.get_mut::<Setups>().computer = Setup::new(machines(app, COMPUTER_USE, true));
+    start_computer(app, tx, machines(app, COMPUTER_USE, true));
+}
+
+fn start_computer(app: &mut App, tx: &mut Tx, machines: Vec<Machine>) {
+    app.get_mut::<Setups>().computer = Setup::new(machines);
     if computer(app).is_some() {
         t3_ui::open(app, tx, COMPUTER);
         read_mac(app);
@@ -238,6 +262,9 @@ fn read_browsers(app: &mut App) {
 fn read_mac(app: &mut App) {
     let Some(setup) = computer(app) else { return };
     let asked = setup.chosen.clone();
+    if !server::has_computer_use(app, &asked) {
+        return;
+    }
     app.call(&asked.clone(), "computerUse.status", json!({}), move |app, _, answer| {
         let answer = answer.map_err(|error| words::why(app, &error));
         let state = answer.and_then(|it| Mac::deserialize(it).map_err(|error| error.to_string()));
@@ -343,10 +370,12 @@ pub fn dialogs(app: &App) {
 }
 
 fn done(app: &App, key: &'static str, dialog: &'static str) -> Button {
-    Button::new(t(app, "Done", &[]))
-        .key(key)
-        .primary()
-        .on_press(move |app, tx| t3_ui::close(app, tx, dialog))
+    Button::new(t(app, "Done", &[])).key(key).primary().on_press(move |app, tx| {
+        t3_ui::close(app, tx, dialog);
+        if dialog == COMPUTER {
+            refresh_drift(app, tx);
+        }
+    })
 }
 
 fn browser_dialog(app: &App, setup: &Setup<Browsers>) {
@@ -459,12 +488,18 @@ fn browser_choice(app: &App, setup: &Setup<Browsers>, browsers: &[Browser]) -> E
         .child(select.build(app))
 }
 
+fn refresh_drift(app: &mut App, tx: &mut Tx) {
+    if app.shows(&t3_core::Route::Settings("drift")) {
+        app.run_command("drift-check-computer-use", tx);
+    }
+}
+
 fn computer_dialog(app: &App, setup: &Setup<Mac>) {
     let machine = setup.name();
     let about = "Agents use the apps on {machine} through Cua Driver, a free, open source app. It \
                  works in the background, even with apps on other Spaces.";
     let about = t(app, about, &[("machine", machine.clone().into())]);
-    let dialog = Dialog::new(COMPUTER, t(app, "Set up Computer Use", &[]));
+    let dialog = Dialog::new(COMPUTER, t(app, "Set up Computer Use", &[])).on_close(refresh_drift);
     dialog.description(about).width(512.0).build(app, |dialog| {
         let picker = steps::machines(
             app,

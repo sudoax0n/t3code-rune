@@ -43,7 +43,7 @@ const EXAMPLES: [(&str, &str); 3] = [
 #[derive(Default)]
 pub struct Making {
     /// None is the first machine that can have bots.
-    environment: Option<EnvironmentId>,
+    pub(super) environment: Option<EnvironmentId>,
     /// None is the first pet.
     pet: Option<Id>,
     name: TextEdit,

@@ -11,6 +11,7 @@ use t3_ui::{
 use crate::actions;
 use crate::load::environment_label;
 use crate::model::{Checks, Entry, Label, Mergeability, Review, Row, State};
+use crate::peek::{self, Kind};
 use crate::state::{state, state_mut};
 
 pub const MENU: &str = "pull-request-row-menu";
@@ -34,18 +35,19 @@ impl Shape {
 }
 
 /// What an open pull request waits on, the most pressing first.
-pub fn status(app: &App, row: &Entry) -> Option<(Icon, String, Tone)> {
+fn status(app: &App, row: &Entry) -> Option<(Icon, String, Tone, bool)> {
     if row.state != State::Open {
         return None;
     }
-    let say = |icon, words, tone| Some((icon, t(app, words, &[]), tone));
+    let say = |icon, words, tone| Some((icon, t(app, words, &[]), tone, false));
+    let report = |icon, words, tone| Some((icon, t(app, words, &[]), tone, true));
     let decided = |review| row.review_decision == Some(review);
     let checks = |state| row.checks_state == Some(state);
     if checks(Checks::Failing) {
-        say(Icon::CircleX, "Checks failing", Tone::Error)
+        report(Icon::CircleX, "Checks failing", Tone::Error)
     } else if row.mergeability == Mergeability::Conflicting {
         let words = t(app, "Conflicts with {base}", &[("base", row.base_branch.as_str().into())]);
-        Some((Icon::TriangleAlert, words, Tone::Warning))
+        Some((Icon::TriangleAlert, words, Tone::Warning, false))
     } else if decided(Review::ChangesRequested) {
         say(Icon::PenLine, "Changes requested", Tone::Warning)
     } else if row.is_draft {
@@ -53,14 +55,17 @@ pub fn status(app: &App, row: &Entry) -> Option<(Icon, String, Tone)> {
     } else if row.viewer_review_requested {
         say(Icon::Eye, "Your review", Tone::Warning)
     } else if checks(Checks::Pending) {
-        say(Icon::Clock, "Checks running", Tone::Neutral)
+        report(Icon::Clock, "Checks running", Tone::Neutral)
     } else if decided(Review::Required) {
         say(Icon::Eye, "Review required", Tone::Neutral)
     } else if decided(Review::Approved) {
-        let words = if row.checks_state.is_some() { "Ready to merge" } else { "Approved" };
-        say(Icon::CircleCheck, words, Tone::Success)
+        if row.checks_state.is_some() {
+            report(Icon::CircleCheck, "Ready to merge", Tone::Success)
+        } else {
+            say(Icon::CircleCheck, "Approved", Tone::Success)
+        }
     } else if checks(Checks::Passing) {
-        say(Icon::CircleCheck, "Checks passing", Tone::Success)
+        report(Icon::CircleCheck, "Checks passing", Tone::Success)
     } else {
         None
     }
@@ -102,14 +107,24 @@ fn lines_changed(app: &App, entry: &Entry) -> Option<El> {
     let style = font::SMALL;
     let format = |count: i64| tr(app).count(count);
     (entry.size() > 0).then(|| {
-        row()
+        let totals = row()
             .gap(5.0)
             .child(text(format!("+{}", format(entry.additions))).font(style).color(c.added))
-            .child(text(format!("-{}", format(entry.deletions))).font(style).color(c.removed))
+            .child(text(format!("-{}", format(entry.deletions))).font(style).color(c.removed));
+        t3_pr_detail::breakdown::on_changes(
+            totals,
+            format!("list-lines-{}", entry.key()),
+            &entry.environment,
+            actions::reference(entry),
+            t3_pr_detail::breakdown::Lines {
+                additions: entry.additions as u64,
+                deletions: entry.deletions as u64,
+            },
+        )
     })
 }
 
-fn stack(app: &App, entry: &Entry) -> Option<El> {
+fn stack(app: &App, entry: &Row) -> Option<El> {
     let c = &app.colors;
     let stack = entry.stack.as_ref()?;
     let (position, size) = (stack.position, stack.size);
@@ -118,14 +133,18 @@ fn stack(app: &App, entry: &Entry) -> Option<El> {
         "{position} of {size} in a stack",
         &[("position", position.into()), ("size", size.into())],
     );
-    Some(
+    Some(peek::trigger(
+        app,
+        entry,
+        Kind::Stack,
+        words.clone(),
         row()
             .gap(3.0)
             .items_center()
             .help(words)
             .child(icon(Icon::Layers, 12.0).color(c.text_faint))
             .child(text(format!("{position}/{size}")).font(font::SMALL).color(c.text_muted)),
-    )
+    ))
 }
 
 fn labels(app: &App, entry: &Entry, most: usize) -> Vec<El> {
@@ -146,20 +165,19 @@ fn labels(app: &App, entry: &Entry, most: usize) -> Vec<El> {
     chips
 }
 
-fn waiting_on(app: &App, entry: &Entry) -> Option<El> {
-    let (mark, words, tone) = status(app, entry)?;
+fn waiting_on(app: &App, entry: &Row) -> Option<El> {
+    let (mark, words, tone, checks) = status(app, entry)?;
     let muted = app.colors.text_muted;
     let color = if tone == Tone::Neutral { muted } else { tone.color(app) };
     // Only what waits on someone is worth a coloured word.
     let ink = if tone == Tone::Success { muted } else { color };
-    Some(
-        row()
-            .gap(6.0)
-            .items_center()
-            .max_w(144.0)
-            .child(icon(mark, 12.0).color(color))
-            .child(text(words).font(font::SMALL).color(ink).truncate().shrink()),
-    )
+    let part = row()
+        .gap(6.0)
+        .items_center()
+        .max_w(144.0)
+        .child(icon(mark, 12.0).color(color))
+        .child(text(words.clone()).font(font::SMALL).color(ink).truncate().shrink());
+    Some(if checks { peek::trigger(app, entry, Kind::Checks, words, part) } else { part })
 }
 
 /// Why a search found a row whose own words do not say.
@@ -220,6 +238,7 @@ fn ending(app: &App, entry: &Row, key: &str, now: i64) -> El {
 
 fn show_menu(app: &mut App, tx: &mut Tx, entry: &Row, at: [f32; 2]) {
     state_mut(app).menu_row = Some(entry.clone());
+    state_mut(app).checkout = None;
     open_menu_at(app, tx, MENU, at);
 }
 

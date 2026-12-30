@@ -15,6 +15,9 @@ if command -v cygpath >/dev/null; then
   WORK_WIN=$(cygpath -w "$WORK")
   SETUP_WIN=$(cygpath -w "$SETUP")
 fi
-makensis -V2 "-DVERSION=$VERSION" "-DVERSION_NUMBERS=${VERSION%%-*}.0" "-DFILES=${WORK_WIN:-$WORK}" \
+# Keep the faster compressor for branch builds.
+options=()
+if [[ ${GITHUB_REF:-} == refs/tags/v* ]]; then options+=(-DRELEASE); fi
+makensis -V2 "${options[@]}" "-DVERSION=$VERSION" "-DVERSION_NUMBERS=${VERSION%%-*}.0" "-DFILES=${WORK_WIN:-$WORK}" \
   "-DSETUP=${SETUP_WIN:-$SETUP}" "$HERE/installer.nsi"
 write_manifest "" "$SETUP"

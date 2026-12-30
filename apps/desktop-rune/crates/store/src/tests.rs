@@ -413,3 +413,57 @@ fn bench_visibility() {
     eprintln!("refresh={:?}", start.elapsed());
     assert_eq!(detail.rows().len(), 11_990);
 }
+
+#[test]
+#[ignore = "performance measurement"]
+fn bench_child_lookups() {
+    let mut snapshot = empty_snapshot();
+    let threads = (0..10_000).map(|i| {
+        let mut row = json!({"id":format!("thread-{i}")});
+        if i % 100 == 0 {
+            row["lineage"] = json!({"parentThreadId":format!("parent-{}",i/100)});
+        }
+        row
+    });
+    snapshot["snapshot"]["threads"] = Value::Array(threads.collect());
+    let mut store = Store::default();
+    store.environments.insert("local".into(), shell([snapshot]));
+    let parents: Vec<_> = (0..200)
+        .map(|i| ThreadRef { environment: "local".into(), thread: format!("parent-{i}").into() })
+        .collect();
+    let start = std::time::Instant::now();
+    let mut total = 0;
+    for _ in 0..5 {
+        for parent in &parents {
+            total += std::hint::black_box(store.children(parent)).len();
+        }
+    }
+    eprintln!("1,000 queries including first lookup in {:?}", start.elapsed());
+    assert_eq!(total, 500);
+}
+
+#[test]
+fn children_follow_live_moves_and_optimistic_archives() {
+    let mut snapshot = empty_snapshot();
+    snapshot["snapshot"]["threads"] = json!([
+        {"id":"t1","createdAt":"2026-12-24T09:00:00.000Z","lineage":{"parentThreadId":"p"}},
+        {"id":"t2","createdAt":"2026-12-24T08:00:00.000Z","lineage":{"parentThreadId":"p"}},
+        {"id":"t3","createdAt":"2026-12-24T08:00:00.000Z","lineage":{"parentThreadId":"p"}}
+    ]);
+    let mut shell = shell([snapshot]);
+    let ids = |shell: &Shell| {
+        shell.children("p").into_iter().map(|row| row.id.to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&shell), ["t2", "t3", "t1"]);
+    shell.show(9, "t2".into(), |row, now, _| row.archived_at = Some(now));
+    assert_eq!(ids(&shell), ["t3", "t1"]);
+    shell.settled(9, None);
+    assert_eq!(ids(&shell), ["t2", "t3", "t1"]);
+    let mut moved = thread_updated();
+    moved["thread"]["lineage"] = json!({"parentThreadId":"q"});
+    apply(&mut shell, moved);
+    assert_eq!(ids(&shell), ["t2", "t3"]);
+    assert_eq!(&*shell.children("q")[0].id, "t1");
+    apply(&mut shell, json!({"kind":"thread.removed","threadId":"t1","sequence":3}));
+    assert!(shell.children("q").is_empty());
+}

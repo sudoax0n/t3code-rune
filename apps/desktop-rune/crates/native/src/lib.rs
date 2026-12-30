@@ -1,6 +1,7 @@
 //! The app's places in the system around it: the Dock's menu, a menu bar icon, Spotlight, folders
 //! opened with it, opening at login and a shortcut that works from any app.
 
+pub mod cli;
 mod dock;
 mod folder;
 mod hotkey;
@@ -44,25 +45,28 @@ pub fn configure(app: rune::App<App>) -> rune::App<App> {
     #[cfg(any(windows, target_os = "linux"))]
     let app = app.on_close_request(tray::close);
     app.on_ready(move |_| {
-        handle.update_if(|app: &mut App, _| {
-            start(app);
-            false
-        });
+        handle.update(start);
     })
     .on_power(|app: &mut App, event, _| {
         if matches!(event, PowerEvent::DidWake { .. }) {
             t3_backend::wake(app);
         }
     })
+    .on_open_args(|app, launch, tx| {
+        t3_desktop::raise(app);
+        cli::open(app, &launch.args, launch.cwd, tx);
+    })
     .on_open_files(folder::open)
     .on_spotlight_open(|app: &mut App, id, tx| spotlight::open(app, tx, &id))
 }
 
 /// Runs for each window that opens.
-fn start(app: &mut App) {
+fn start(app: &mut App, tx: &mut Tx) {
     if std::mem::replace(&mut app.get_mut::<Started>().0, true) {
         return;
     }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    cli::open(app, &args, std::env::current_dir().ok(), tx);
     hotkey::listen(app);
     login::look(app);
     tray::show(app);

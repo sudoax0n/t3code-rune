@@ -106,6 +106,8 @@ impl PairingLink {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectDevice {
+    #[serde(default, deserialize_with = "maybe_time")]
+    pub approved_at: Option<i64>,
     pub proof_key_thumbprint: String,
     pub client: Option<Client>,
 }
@@ -120,6 +122,27 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Keep the first list as the baseline even if settings are still loading or
+    /// a new sign-in arrives in the same batch.
+    pub fn apply_batch(
+        current: &mut Option<Self>,
+        events: Vec<Value>,
+    ) -> Result<Option<i64>, serde_json::Error> {
+        let mut baseline = None;
+        for event in events {
+            let first = current.as_ref().is_none_or(|lists| lists.connect_devices.is_none());
+            Self::apply(current, event)?;
+            if first
+                && baseline.is_none()
+                && let Some(devices) =
+                    current.as_ref().and_then(|lists| lists.connect_devices.as_ref())
+            {
+                baseline = Some(devices.iter().filter_map(|d| d.approved_at).max().unwrap_or(0));
+            }
+        }
+        Ok(baseline)
+    }
+
     /// Applies one stream event to what is known so far. An event of an unknown type changes nothing.
     pub fn apply(current: &mut Option<Self>, mut event: Value) -> Result<(), serde_json::Error> {
         let payload = event["payload"].take();

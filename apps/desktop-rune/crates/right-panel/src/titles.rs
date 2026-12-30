@@ -17,9 +17,11 @@ pub fn title(app: &App, owner: &ThreadRef, surface: &Surface) -> String {
         Surface::File { path } => path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned(),
         Surface::Attachment { name, .. } => name.clone(),
         Surface::Browser => t(app, "Browser", &[]),
+        Surface::DeviceTab { target, title } => {
+            title.clone().unwrap_or_else(|| target.name.clone())
+        }
         Surface::Device => crate::tabs(app, owner)
             .and_then(|tabs| tabs.device_title.as_deref())
-            .or_else(|| t3_device::active_name(app, owner))
             .map_or_else(|| t(app, "Device", &[]), str::to_owned),
         Surface::Terminal => t(app, "Terminal", &[]),
         Surface::WorkflowRun { environment, run } => t3_workflows::run_title(app, environment, run)
@@ -50,6 +52,13 @@ pub fn mark(app: &App, owner: &ThreadRef, surface: &Surface, size: f32) -> El {
         Surface::Attachment { name, mime_type, .. } => attachment_icon(name, mime_type, size),
         Surface::Browser => plain(Icon::Globe),
         Surface::Device => plain(Icon::Smartphone),
+        Surface::DeviceTab { target, .. } => {
+            let brand = match target.platform {
+                t3_device::Platform::Ios => t3_ui::Brand::Apple,
+                t3_device::Platform::Android => t3_ui::Brand::Android,
+            };
+            t3_ui::brand(app, brand, size)
+        }
         Surface::Terminal => plain(Icon::SquareTerminal),
         Surface::WorkflowRun { .. } => plain(Icon::Workflow),
         Surface::LinkedItems => plain(Icon::Link2),

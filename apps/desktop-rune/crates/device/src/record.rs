@@ -47,6 +47,10 @@ impl Recorder {
         if self.started.is_none() {
             let find = |kind| nals(unit).find(|nal| nal.first().is_some_and(|b| b & 0x1f == kind));
             let (true, Some(sps), Some(pps)) = (key, find(7), find(8)) else { return };
+            // The MP4 configuration needs three bytes after the SPS type and 16-bit lengths.
+            if sps.len() < 4 || sps.len() > u16::MAX as usize || pps.len() > u16::MAX as usize {
+                return;
+            }
             self.started = Some(Header { size, sps: sps.to_vec(), pps: pps.to_vec() });
         }
         let mut sample = Vec::with_capacity(unit.len() + 8);

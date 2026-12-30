@@ -70,6 +70,10 @@ fn main() -> Result<(), Error> {
     rt.state.handle = Some(handle);
     t3_store::register(&mut rt.state);
     t3_prefs::register_in(&mut rt.state, &folder);
+    // Folders only show six rows. The drag and jump checks need the full list.
+    rt.update(|app, tx| {
+        t3_prefs::client::update(app, tx, |settings| settings.boring_sidebar_enabled = false)
+    });
     t3_ui::register(&mut rt.state);
     t3_bots::register(&mut rt.state);
     t3_branch::register(&mut rt.state);
@@ -168,6 +172,38 @@ fn main() -> Result<(), Error> {
     rt.update(t3_sidebar_chrome::go_back);
     rest(&mut rt);
     println!("back returns to it: {}", rt.state.route == Route::Thread(before[4].clone()));
+
+    // The full window has tab shortcuts on the same digits.
+    t3_prefs::keys::when(&mut rt.state, "threadTabs", |_, _| true);
+    let mods = rune::Mods { cmd: true, ctrl: !cfg!(target_os = "macos"), ..rune::Mods::NONE };
+    let key = move || rune::KeyEvent { key: rune::Key::Command('1'), mods };
+    rt.set_wall_time(rt.wall_time());
+    rt.update(move |app, tx| {
+        app.emit(tx, mods);
+        assert_eq!(t3_prefs::keys::command_for(app, &key(), tx).as_deref(), Some("tabs.jump.1"));
+    });
+    rt.advance_wall_time(Duration::from_millis(200));
+    rt.update(move |app, tx| {
+        assert_eq!(t3_prefs::keys::command_for(app, &key(), tx).as_deref(), Some("thread.jump.1"));
+        app.emit(tx, rune::Mods::NONE);
+        assert_eq!(t3_prefs::keys::command_for(app, &key(), tx).as_deref(), Some("tabs.jump.1"));
+    });
+    let target = before[0].clone();
+    rt.update(move |app, tx| {
+        let draft = t3_composer::new_thread(app, tx, &target.environment, &project);
+        t3_composer::set_text(app, tx, &draft, "Check the first draft");
+        app.emit(tx, Navigate(Route::Thread(target.clone())));
+        app.run_command("thread.jump.1", tx);
+        assert_eq!(t3_composer::current(app), Some(draft.clone()));
+        app.run_command("thread.next", tx);
+        assert_eq!(app.route, Route::Thread(target.clone()));
+        app.run_command("thread.previous", tx);
+        assert_eq!(t3_composer::current(app), Some(draft.clone()));
+        app.run_command("thread.jump.2", tx);
+        assert_eq!(app.route, Route::Thread(target));
+        t3_composer::discard_unsent(app, tx, &draft);
+    });
+    rest(&mut rt);
 
     let (from, over) = (rect(&rt, &before[6])?, rect(&rt, &before[3])?);
     let (x, start, end) = (from[0] + 60.0, from[1] + 20.0, over[1] + 4.0);

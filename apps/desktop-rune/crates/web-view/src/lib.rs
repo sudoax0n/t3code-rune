@@ -13,6 +13,11 @@
 // Each system uses a part of it, and the stand-in the least.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+#[cfg(any(target_os = "macos", test))]
+mod certificate;
+#[cfg(target_os = "macos")]
+pub use certificate::{Certificate, clear as forget_certificates};
+
 #[cfg(any(windows, test))]
 mod framed;
 mod live;
@@ -20,6 +25,8 @@ mod live;
 mod mac;
 #[cfg(not(any(target_os = "macos", windows)))]
 mod pretend;
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+mod relay;
 mod rules;
 mod shortcuts;
 #[cfg(windows)]
@@ -40,16 +47,17 @@ pub use live::{Live, Room};
 #[cfg(target_os = "macos")]
 use mac as system;
 #[cfg(target_os = "macos")]
-pub use mac::clear_profile;
+pub use mac::{clear_profile, keeps_named_profiles, open_in_safari, set_cookies};
 #[cfg(not(any(target_os = "macos", windows)))]
 use pretend as system;
 #[cfg(not(any(target_os = "macos", windows)))]
 pub use pretend::{pretend, pretend_popup};
+pub use relay::{Proxy, proxy_handshake, proxy_supported};
 pub use shortcuts::app_shortcuts;
 #[cfg(windows)]
 use win as system;
 #[cfg(windows)]
-pub use win::clear_profile;
+pub use win::{clear_profile, set_cookies, supported as keeps_named_profiles};
 
 /// Whether this computer can show web pages in the app.
 pub fn supported() -> bool {
@@ -73,12 +81,26 @@ pub enum Content {
 /// address, open windows, or load anything from this machine or its network.
 #[derive(Clone, Debug)]
 pub struct Framed {
-    /// The signed address of the page's file, with its query and fragment.
+    /// The signed address of the page's file, or about:srcdoc for an offline document.
     pub url: String,
+    pub srcdoc: Option<String>,
     pub title: String,
     pub permissions: Permissions,
     /// Set for a tool app: what its document proves itself with before it is heard.
     pub proof: Option<String>,
+}
+
+impl Framed {
+    /// A file preview has no server URL, scripts, forms or network resources.
+    pub fn document(title: String, html: String) -> Self {
+        Self {
+            url: "about:srcdoc".into(),
+            srcdoc: Some(html),
+            title,
+            permissions: Permissions::default(),
+            proof: None,
+        }
+    }
 }
 
 /// What a tool app says it needs. Everything else is refused without asking.
@@ -89,8 +111,9 @@ pub struct Permissions {
 }
 
 /// A page the person browses to themselves.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Browser {
+    pub proxy: Option<Proxy>,
     pub url: String,
     pub profile: Profile,
 }
@@ -112,6 +135,32 @@ pub enum Stored {
     /// Sign-ins and the site storage cleared with them.
     Cookies,
     Cache,
+}
+
+/// How a cookie limits itself to sites that may send it back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CookieSameSite {
+    #[default]
+    Unspecified,
+    NoRestriction,
+    Lax,
+    Strict,
+}
+
+/// One cookie to write into a profile's jar, as [`set_cookies`] takes it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Cookie {
+    pub url: String,
+    pub name: String,
+    pub value: String,
+    /// `None` for a host-only cookie. A leading-dot domain widens it to subdomains.
+    pub domain: Option<String>,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    /// Unix seconds, or `None` for a session cookie.
+    pub expiration: Option<i64>,
+    pub same_site: CookieSameSite,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -137,7 +186,7 @@ pub enum Event {
     Message(String),
     /// A trusted context click in a document. The window supplies the pointer position.
     Selection(String, (f32, f32)),
-    /// The framed page finished loading.
+    /// The page finished loading.
     Loaded,
     /// A tool app's document is no longer the one that was loaded.
     Gone(Gone),
@@ -148,6 +197,12 @@ pub enum Event {
     /// The pointer came over the page or left it, which the element under it may not hear.
     Hovered(bool),
     State(State),
+    /// A rejected self-signed certificate for a browser navigation.
+    #[cfg(target_os = "macos")]
+    Untrusted {
+        url: String,
+        certificate: Certificate,
+    },
     Failed {
         url: String,
         message: String,
@@ -276,6 +331,11 @@ impl WebView {
         self.page.run(&format!("t3Send({message})"));
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn retry(&self, url: &str, certificate: Certificate) {
+        self.page.retry(url, certificate);
+    }
+
     pub fn open(&self, url: &str) {
         self.page.open(url);
     }
@@ -324,6 +384,25 @@ impl WebView {
         self.page.take_picture(request);
     }
 
+    /// Reads presses since the last recorded frame. Returns JSON through the same script
+    /// callback as the picker, identified by the recording's request id.
+    pub fn recording_input(&self, request: Arc<str>, keys: bool, clicks: bool) {
+        let script = include_str!("recording.js");
+        let id = json!(&*request);
+        self.page.evaluate(request, &format!("{script}({id}, {keys}, {clicks})"));
+    }
+
+    pub fn stop_recording_input(&self, request: Arc<str>) {
+        // Use the same script context as recording_input. On Windows run() is for framed pages.
+        let id = json!(&*request);
+        self.page.evaluate(
+            request,
+            &format!(
+                "if (window.__t3RecordingInput?.id === {id}) window.__t3RecordingInput.stop()"
+            ),
+        );
+    }
+
     /// Finds the element at a point, in the page's own pixels. Answers with [`Event::Picked`].
     pub fn pick(&self, request: Arc<str>, [x, y]: [f32; 2]) {
         let script = include_str!("pick.js").trim_end().trim_end_matches(';');
@@ -369,6 +448,15 @@ iframe{display:block;width:100%;height:100%;border:0;background:transparent}</st
 </head><body></body></html>";
 
 fn shell_script(page: &Framed) -> String {
+    if let Some(html) = &page.srcdoc {
+        // Install the policy before any supplied markup. The frame has an opaque origin,
+        // and this shell does not forward messages or grant permissions.
+        let config = json!({ "title": page.title, "html": html });
+        return format!(
+            "({})({config})",
+            include_str!("document.js").trim_end().trim_end_matches(';')
+        );
+    }
     let allowed = [
         // A tool app asks the app instead.
         (page.proof.is_none(), "fullscreen"),
@@ -398,6 +486,10 @@ pub fn free_download_path(name: &str) -> Option<PathBuf> {
 
 /// `https://host:port/`, the server a page comes from.
 fn origin(url: &str) -> Option<String> {
+    if url == "about:srcdoc" {
+        // The web view needs a base for its own shell. Never borrow the app's origin.
+        return Some("https://preview.invalid/".into());
+    }
     let (scheme, rest) = url.split_once("://")?;
     let host = rest.split(['/', '?', '#']).next().filter(|host| !host.is_empty())?;
     Some(format!("{scheme}://{host}/"))

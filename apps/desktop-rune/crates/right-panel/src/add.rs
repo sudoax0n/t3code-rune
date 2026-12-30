@@ -12,12 +12,35 @@ use crate::{Shown, current, show, subagents, tabs};
 pub const LAUNCHER: &str = "right-panel-launcher";
 const MENU: &str = "panel-add";
 
+#[derive(Clone, PartialEq)]
+enum Target {
+    Tab(Surface),
+    SideChat,
+}
+
 struct Action {
     letter: char,
     icon: Icon,
     label: String,
-    opens: Option<Surface>,
-    unavailable: &'static str,
+    opens: Result<Target, String>,
+}
+
+pub fn has_links(app: &App, thread: &ThreadRef) -> bool {
+    app.get::<Store>()
+        .thread(thread)
+        .is_some_and(|row| row.shown_pull_requests().next().is_some() || !row.issues.is_empty())
+}
+
+pub fn has_subagents(app: &App, thread: &ThreadRef) -> bool {
+    !subagents::is_empty(app, thread)
+}
+
+pub fn show_linked_items(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
+    choose(app, tx, thread, Target::Tab(Surface::LinkedItems));
+}
+
+pub fn show_subagents(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
+    choose(app, tx, thread, Target::Tab(Surface::Subagents));
 }
 
 /// What there is to open for this thread right now.
@@ -30,11 +53,10 @@ fn actions(app: &App, thread: &ThreadRef) -> Vec<Action> {
         let link = || row.shown_pull_requests().next().map(|link| &link.url);
         own.map(|own| &own.url).or_else(link).cloned()
     });
-    let has_links =
-        row.is_some_and(|row| row.shown_pull_requests().next().is_some() || !row.issues.is_empty());
-    let has_agents = !subagents::is_empty(app, thread);
+    let has_links = has_links(app, thread);
+    let has_agents = has_subagents(app, thread);
     let environment = thread.environment.to_string();
-    let files = t3_branch::project_folder(app, thread).map(|_| Surface::Files);
+    let files = in_project.then_some(Surface::Files);
     let pull = pull.map(|url| Surface::PullRequest { environment, url });
     let all = [
         ('B', Icon::Globe, "Browser", Some(Surface::Browser), ""),
@@ -76,24 +98,37 @@ fn actions(app: &App, thread: &ThreadRef) -> Vec<Action> {
             "No subagents in this thread yet.",
         ),
     ];
-    all.into_iter()
+    let mut actions: Vec<_> = all
+        .into_iter()
         .map(|(letter, icon, label, opens, unavailable)| Action {
             letter,
             icon,
             label: t(app, label, &[]),
-            opens,
-            unavailable,
+            opens: opens.map(Target::Tab).ok_or_else(|| t(app, unavailable, &[])),
         })
-        .collect()
+        .collect();
+    actions.push(Action {
+        letter: 'S',
+        icon: Icon::MessagesSquare,
+        label: t(app, "Side chat", &[]),
+        opens: match t3_composer::side_chat_blocked(app, thread) {
+            Some(reason) => Err(reason),
+            None => Ok(Target::SideChat),
+        },
+    });
+    actions
 }
 
-fn choose(app: &mut App, tx: &mut Tx, thread: &ThreadRef, surface: Surface) {
+fn choose(app: &mut App, tx: &mut Tx, thread: &ThreadRef, target: Target) {
     t3_ui::close(app, tx, MENU);
     app.get_mut::<Shown>().highlight = None;
+    let Target::Tab(surface) = target else {
+        return t3_composer::start_side_chat(app, tx, thread, None);
+    };
     match surface {
         Surface::Terminal => t3_terminal::new_in_panel(app, tx, thread),
         Surface::Browser => t3_preview::start_tab(app, tx, thread, None),
-        _ => {}
+        _ => tx.focus_when_shown(tabs::tab_key(&surface.id()), false),
     }
     show(app, tx, thread, surface);
 }
@@ -129,7 +164,7 @@ pub fn launcher(app: &App, thread: &ThreadRef) -> El {
             .center()
             .padding(16.0)
             .gap(12.0)
-            .child(text(t(app, "Open a surface", &[])).font(font::HEADING).color(app.colors.text))
+            .child(text(t(app, "Open in panel", &[])).font(font::HEADING).color(app.colors.text))
             .child(list(app, thread, false)),
     )
 }
@@ -163,7 +198,7 @@ fn list(app: &App, thread: &ThreadRef, compact: bool) -> El {
     let c = &app.colors;
     let rows = actions(app, thread).into_iter().map(|action| {
         let letter = action.letter;
-        let selected = app.get::<Shown>().highlight == Some(letter) && action.opens.is_some();
+        let selected = app.get::<Shown>().highlight == Some(letter) && action.opens.is_ok();
         let line = row()
             .key(format!("panel-open-{letter}"))
             .w_full()
@@ -186,13 +221,14 @@ fn list(app: &App, thread: &ThreadRef, compact: bool) -> El {
                     .min_w(0.0),
             )
             .child(keycaps(app, &letter.to_string()).key("shortcut"))
-            .children(if action.opens == Some(Surface::Browser) {
+            .children(if action.opens == Ok(Target::Tab(Surface::Browser)) {
                 Some(profiles(app, thread))
             } else {
                 None
             });
-        let Some(surface) = action.opens else {
-            return line.aria_disabled(true).opacity(0.5).help(t(app, action.unavailable, &[]));
+        let target = match action.opens {
+            Ok(target) => target,
+            Err(reason) => return line.aria_disabled(true).opacity(0.5).help(reason),
         };
         let thread = thread.clone();
         line.on_hover_change(move |app: &mut App, over, tx: &mut Tx| {
@@ -202,7 +238,7 @@ fn list(app: &App, thread: &ThreadRef, compact: bool) -> El {
                 tx.animated();
             }
         })
-        .on_press(move |app: &mut App, tx: &mut Tx| choose(app, tx, &thread, surface.clone()))
+        .on_press(move |app: &mut App, tx: &mut Tx| choose(app, tx, &thread, target.clone()))
     });
     let list = col()
         .key(LAUNCHER)
@@ -230,10 +266,8 @@ fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.mods.cmd || event.mods.ctrl || event.mods.alt {
         return false;
     }
-    let available = actions(app, &thread)
-        .into_iter()
-        .filter(|action| action.opens.is_some())
-        .collect::<Vec<_>>();
+    let available =
+        actions(app, &thread).into_iter().filter(|action| action.opens.is_ok()).collect::<Vec<_>>();
     let highlight = app.get::<Shown>().highlight;
     let at = available.iter().position(|action| Some(action.letter) == highlight);
     let opens = match &event.key {
@@ -256,7 +290,7 @@ fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ => None,
     };
-    let Some(surface) = opens.and_then(|action| action.opens.clone()) else { return false };
-    choose(app, tx, &thread, surface);
+    let Some(target) = opens.and_then(|action| action.opens.clone().ok()) else { return false };
+    choose(app, tx, &thread, target);
     true
 }

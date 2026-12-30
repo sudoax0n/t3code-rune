@@ -59,7 +59,10 @@ HOOK
 done
 chmod -R u=rwX,go=rX "$DEB"
 FILES=("$OUT/t3-code-rune-$VERSION-$DEB_ARCH.deb")
-dpkg-deb -Zzstd -z10 --root-owner-group --build "$DEB" "${FILES[0]}"
+# Spend extra compression time only on installers we publish.
+level=10
+if [[ ${GITHUB_REF:-} == refs/tags/v* ]]; then level=19; fi
+dpkg-deb -Zzstd -z"$level" --root-owner-group --build "$DEB" "${FILES[0]}"
 
 if command -v appimagetool > /dev/null; then
   APP=$WORK/AppDir

@@ -57,7 +57,7 @@ pub fn floats(app: &App, host: &t3_core::ThreadRef) -> bool {
 
 /// Whether a page of this thread is over some chat, or should be.
 pub fn floats_page_of(app: &App, thread: &t3_core::ThreadRef) -> bool {
-    browser(app).floats.values().any(|float| float.thread == *thread)
+    browser(app).floats.values().any(|float| float.thread == *thread && float.page().is_some())
 }
 
 pub fn dock(app: &mut App, tx: &mut Tx, host: &t3_core::ThreadRef) {

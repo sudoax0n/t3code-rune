@@ -39,7 +39,7 @@ pub fn trigger(app: &App, id: &str, when: Option<&When>, label: String) -> El {
         .focusable(true)
         .focus_ring(1.5, -1.5, app.colors.focus)
         .role("button")
-        .label(label)
+        .label(format!("{label}: {shown}"))
         .expanded(expanded)
         .child(text(shown).font(font::SMALL).color(ink).truncate().shrink())
         .child(icon(Icon::ChevronDown, 14.0).color(app.colors.text_faint))

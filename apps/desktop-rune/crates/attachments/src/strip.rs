@@ -29,6 +29,15 @@ pub fn view(app: &App, thread: &ThreadRef) -> El {
                 Kind::Image => picture(app, thread, item),
                 Kind::File => card(app, thread, item),
             };
+            if item.origin.as_ref().is_some_and(|source| source["kind"] == "snap-shot") {
+                if !t3_prefs::client::settings(app).snap_shot_animations {
+                    return card;
+                }
+                let fly = Transition::opacity().combined(Transition::offset(0.0, -36.0));
+                return card.transition(
+                    Transition::asymmetric(fly, Transition::opacity()).springs(motion::PANEL),
+                );
+            }
             card.transition(motion::rise()).enter_delay(motion::stagger(index))
         });
         row().key(key.to_owned()).w_full().flex_wrap().gap(8.0).children(cards)
@@ -116,6 +125,14 @@ fn picture(app: &App, thread: &ThreadRef, item: &Item) -> El {
         .hover_group()
         .child(shown)
         .children(veil)
+        .children((app.get::<Attachments>().flashing == Some(item.key)).then(|| {
+            el().key("snapshot-flash")
+                .absolute(0.0, 0.0)
+                .size(PICTURE, PICTURE)
+                .radius(8.0)
+                .fill(c.accent.alpha(0.25))
+                .transition(Transition::opacity().springs(motion::OVERLAY))
+        }))
         .child(reveal_on_hover(el().absolute(PICTURE - 24.0, 4.0).child(remove), key))
 }
 

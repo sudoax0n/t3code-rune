@@ -62,7 +62,7 @@ fn choice(app: &App, at: usize, active: bool, enabled: bool, content: El) -> El 
     .on_press(move |app: &mut App, tx: &mut Tx| choose(app, tx, at))
 }
 
-fn item_row(app: &App, item: &Item, active: bool) -> El {
+pub fn item_row(app: &App, item: &Item, active: bool) -> El {
     let c = &app.colors;
     let quiet = |label: &str| text(label).font(font::SMALL).color(c.text_faint);
     let title = marked(&item.title, &item.marks, font::BODY, c.text, app)

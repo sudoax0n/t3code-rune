@@ -239,6 +239,23 @@ mod tests {
     }
 
     #[test]
+    fn chat_setting_keeps_the_original_image_until_reset() {
+        let dir = std::env::temp_dir().join(format!("resize-{}", t3_store::new_id()));
+        let mut app = t3_core::App::default();
+        t3_prefs::register_in(&mut app, &dir);
+        let wide = encode(&picture(2400, 60), PNG).unwrap().0;
+        let upload =
+            |app: &t3_core::App| prepare(wide.clone(), crate::resizes_images(app)).unwrap().bytes;
+
+        t3_prefs::ui_state::set(&mut app, "t3code.resizeImageAttachments", &false);
+        assert!(*upload(&app) == *wide);
+        t3_prefs::ui_state::remove(&mut app, "t3code.resizeImageAttachments");
+        assert_eq!(decode(upload(&app), 9000).unwrap().width, 2000);
+        t3_prefs::flush(&app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn text_is_not_an_image() {
         assert_eq!(prepare(b"hello".to_vec(), true).err(), Some(Refusal::NotAnImage));
     }

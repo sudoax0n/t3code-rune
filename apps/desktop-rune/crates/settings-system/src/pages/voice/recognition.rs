@@ -20,7 +20,8 @@ pub fn status<'a>(app: &'a App, server: Option<&EnvironmentId>) -> Option<&'a Sp
 
 pub fn language(app: &App, server: Option<&EnvironmentId>, cloud: bool) -> Option<El> {
     let status = status(app, server);
-    if status.is_none() && !cloud {
+    let device = crate::voice::consent::choice(app).flatten() == Some(Destination::Device);
+    if status.is_none() && !cloud && !device {
         let catalog = app.get::<VoicePage>().catalogs.get(server?);
         let loading = catalog.is_none_or(super::catalog::Catalog::loading);
         return loading.then(|| {
@@ -30,6 +31,11 @@ pub fn language(app: &App, server: Option<&EnvironmentId>, cloud: bool) -> Optio
         });
     }
     let about = match status {
+        None if device => t(
+            app,
+            "Automatic uses your Mac’s language. The first use of a language downloads it.",
+            &[],
+        ),
         None => t(app, "The provider detects your language automatically.", &[]),
         Some(status) => {
             let words = if status.supports_language_detection {
@@ -42,17 +48,30 @@ pub fn language(app: &App, server: Option<&EnvironmentId>, cloud: bool) -> Optio
     };
     let offered;
     let (spoken, detects) = match status {
-        Some(status) => (&status.languages, status.supports_language_detection),
+        Some(status) => (status.languages.as_slice(), status.supports_language_detection),
+        None if device => {
+            let locales = crate::voice::apple_locales(app);
+            let asked = &client::settings(app).speech_language;
+            if asked != "auto"
+                && !locales.contains(asked)
+                && crate::voice::apple_language(locales, asked) == asked
+            {
+                offered = [locales, std::slice::from_ref(asked)].concat();
+                (offered.as_slice(), true)
+            } else {
+                (locales, true)
+            }
+        }
         None => {
             offered = cloud_languages();
-            (&offered, true)
+            (offered.as_slice(), true)
         }
     };
     let changed = client::settings(app).speech_language != "auto";
     let row = device_row(app, "speech-language", "Language", "", changed, |settings| {
         settings.speech_language = "auto".into();
     });
-    Some(row.description(about).control(picker(app, spoken, detects)).build(app))
+    Some(row.description(about).control(picker(app, spoken, detects, device)).build(app))
 }
 
 /// What the closed picker says for the language `asked` for.
@@ -74,9 +93,13 @@ fn shown(app: &App, spoken: &[String], detects: bool, asked: &str) -> String {
     format!("{effective} ({missing})")
 }
 
-fn picker(app: &App, spoken: &[String], detects: bool) -> El {
+fn picker(app: &App, spoken: &[String], detects: bool, device: bool) -> El {
     let asked = &client::settings(app).speech_language;
-    let label = shown(app, spoken, detects, asked);
+    let label = if device && asked == "auto" {
+        t_in(app, "automatic language detection", "Auto", &[])
+    } else {
+        shown(app, spoken, detects, asked)
+    };
     let mut known: Vec<&String> = spoken.iter().collect();
     known.sort_by_key(|code| languages::name(code));
     let mut select = Select::new("speech-language-select", t(app, "Transcription language", &[]))

@@ -199,15 +199,30 @@ fn agents(app: &App, machine: &Strained) -> Option<El> {
     (!rows.is_empty()).then(|| col().w_full().gap(4.0).children(rows))
 }
 
-fn agent_row(app: &App, machine: &Strained, agent: &Agent, index: usize) -> El {
-    let c = &app.colors;
-    let usage = match agent.cpu_cores.filter(|_| !machine.pressure.is_ranked_by_memory()) {
+fn agent_usage(app: &App, pressure: &Pressure, agent: &Agent) -> String {
+    match agent.cpu_cores.filter(|_| !pressure.is_ranked_by_memory()) {
         Some(cores) => {
             let source = "{count, plural, one {{count} core} other {{count} cores}}";
             t(app, source, &[("count", cores.into())])
         }
         None => tr(app).bytes(agent.memory_bytes),
+    }
+}
+
+pub fn thread_pressure(app: &App, thread: &ThreadRef) -> Option<String> {
+    let (pressure, agent) = crate::host_pressure::culprit(app, thread)?;
+    let usage = agent_usage(app, pressure, agent);
+    let source = if pressure.is_ranked_by_memory() {
+        "Using {usage} while this machine is low on memory. Stopping it helps the rest."
+    } else {
+        "Using {usage} while this machine is overloaded. Stopping it helps the rest."
     };
+    Some(t(app, source, &[("usage", usage.as_str().into())]))
+}
+
+fn agent_row(app: &App, machine: &Strained, agent: &Agent, index: usize) -> El {
+    let c = &app.colors;
+    let usage = agent_usage(app, machine.pressure, agent);
     let usage = text(usage).font(font::SMALL.features("'tnum' 1")).color(c.text_muted);
     let line = row().w_full().h(20.0).gap(8.0).center_y();
     let words = |words: String| text(words).font(font::SMALL).color(c.text).truncate().shrink();

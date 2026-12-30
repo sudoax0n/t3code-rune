@@ -116,7 +116,7 @@ pub fn fix(detail: &Detail, finding: Finding, in_thread: bool) -> Task {
             check_text(check)
         ),
     };
-    Task { prompt, context }
+    Task { checkout: true, prompt, context }
 }
 
 /// The newest of a list, as many as still fit.
@@ -196,7 +196,7 @@ pub fn fix_all(detail: &Detail, activity: &Activity, in_thread: bool) -> Task {
     if threads.is_empty() && remarks.is_empty() && checks.is_empty() {
         lines.push(format!("No unresolved review findings were returned; inspect the {term} and its failing checks before changing code."));
     }
-    Task { prompt: lines.join("\n"), context }
+    Task { checkout: true, prompt: lines.join("\n"), context }
 }
 
 pub fn resolve_conflicts(detail: &Detail, in_thread: bool) -> Task {
@@ -214,12 +214,12 @@ pub fn resolve_conflicts(detail: &Detail, in_thread: bool) -> Task {
         detail.number,
         field(&detail.url),
     );
-    Task { prompt, context: Vec::new() }
+    Task { checkout: true, prompt, context: Vec::new() }
 }
 
 pub fn ask(detail: &Detail) -> Task {
     let answer = "Answer the question asked in this message. Do not change any code, and do not check anything out unless asked to.";
-    Task { prompt: String::new(), context: vec![about(detail, &[answer])] }
+    Task { checkout: false, prompt: String::new(), context: vec![about(detail, &[answer])] }
 }
 
 pub fn explain(detail: &Detail) -> Task {
@@ -228,7 +228,11 @@ pub fn explain(detail: &Detail) -> Task {
         "Walk through this {term} as if the reader is reviewing it for the first time. Cover, in this order: what the change is for; how it goes about it, file by file where that matters; anything surprising or risky in it; and what is worth reading closely before approving."
     );
     let plain = "Read the diff before answering, and say plainly where you are unsure rather than filling the gap. Explain only. Do not change any code.";
-    Task { prompt: format!("Explain this {term}."), context: vec![about(detail, &[&walk, plain])] }
+    Task {
+        checkout: false,
+        prompt: format!("Explain this {term}."),
+        context: vec![about(detail, &[&walk, plain])],
+    }
 }
 
 /// One conversation as context for whatever the person writes next to it.
@@ -239,12 +243,22 @@ pub fn quote(detail: &Detail, thread: Option<&Thread>, comment: &Comment) -> Tas
             (format!("PR #{} comment", detail.number), cut(&remark(comment).unwrap_or_default()))
         }
     };
-    Task { prompt: String::new(), context: vec![about(detail, &[]), said] }
+    Task { checkout: false, prompt: String::new(), context: vec![about(detail, &[]), said] }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_repairs_require_a_checkout() {
+        let detail = Detail::default();
+        assert!(!ask(&detail).checkout);
+        assert!(!explain(&detail).checkout);
+        assert!(fix(&detail, Finding::Check(&Check::default()), false).checkout);
+        assert!(fix_all(&detail, &Activity::default(), false).checkout);
+        assert!(resolve_conflicts(&detail, false).checkout);
+    }
 
     #[test]
     fn findings_keep_the_newest_and_count_the_rest() {

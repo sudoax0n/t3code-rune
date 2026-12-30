@@ -46,22 +46,31 @@ pub fn timeline(app: &App, cx: &mut Cx<App>) -> El {
 }
 
 pub(crate) fn conversation(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
+    let sync = crate::sync::line(app, cx, thread);
     let Some(laid) = laid(app, thread) else {
         let detail = app.get::<Store>().detail(thread);
         return match detail.map(|detail| &detail.state) {
             Some(DetailState::Failed(reason)) => failed(app, thread, reason),
-            // It takes a moment at most, and a mark that comes and goes would only flicker.
-            _ => el(),
+            _ => loading(app, sync),
         };
     };
     if laid.rows.is_empty() && laid.lead.is_none() && !t3_guest_share::is_waiting(app, thread) {
+        if sync.is_some() {
+            return loading(app, sync);
+        }
         let empty = Empty::new(t(app, "No messages yet", &[]))
             .description(t(app, "Send a message to start the conversation.", &[]))
             .icon(Icon::MessageSquare)
             .build(app);
         let notice = agent_notice::notice(app, cx, thread);
         let empty = col().w_full().grow(1.0).center().child(empty);
-        return col().w_full().h_full().child(notice).child(empty);
+        let status = t3_timeline_cards::thread_status(app, thread).map(|line| {
+            let width = lane(app);
+            let content = col().w_full();
+            let content = if width.is_finite() { content.max_w(width) } else { content };
+            col().w_full().items_center().px(SIDE).pb(28.0).child(content.child(line))
+        });
+        return col().w_full().h_full().child(notice).child(empty).children(status);
     }
     let lane = lane(app);
     let size = cx.layout_size(frame(app, thread));
@@ -73,7 +82,7 @@ pub(crate) fn conversation(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> E
         .animated_height_auto(t3_thread_find::is_open(app, thread), motion::LAYOUT)
         .child(el().w_full().h(FIND_BAR));
     let notice = agent_notice::notice(app, cx, thread);
-    let list = list(app, cx, thread, &laid, lane, size.unwrap_or_default());
+    let list = list(app, cx, thread, &laid, lane, size.unwrap_or_default(), sync);
     let conversation = el()
         .key(frame(app, thread))
         .w_full()
@@ -124,6 +133,22 @@ fn failed(app: &App, thread: &ThreadRef, reason: &str) -> El {
     col().w_full().h_full().center().child(error)
 }
 
+fn content(width: f32) -> El {
+    if width.is_finite() { col().w_full().max_w(width) } else { col().w_full() }
+}
+
+fn loading(app: &App, sync: Option<El>) -> El {
+    let Some(line) = sync else { return el() };
+    col()
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_end()
+        .px(SIDE)
+        .pb(28.0)
+        .child(content(lane(app)).child(line))
+}
+
 fn list(
     app: &App,
     cx: &mut Cx<App>,
@@ -131,12 +156,15 @@ fn list(
     laid: &Rc<Laid>,
     lane: f32,
     size: [f32; 2],
+    sync: Option<El>,
 ) -> El {
     let pane = ChatPane::of(app, thread);
     tick(app, cx, laid, pane);
     let timeline = pane.get::<Timeline>(app);
-    // A row that opens a popup hands it to the window while the window is put together, which is
-    // before the list draws its rows. So the rows on screen are drawn here, and the list takes them.
+    // The rows on screen are drawn here, and the list takes them, for two reasons. A row that opens
+    // a popup hands it to the window while the window is put together, which is before the list
+    // draws its rows. And a row that reads its own size, such as a page or a diagram, is drawn again
+    // when that size changes only if it reads it from this `cx`. What `late` reads is forgotten.
     let on_screen = timeline.visible.start.min(laid.len())..timeline.visible.end.min(laid.len());
     let ready: HashMap<usize, El> =
         on_screen.map(|index| (index, list_row(app, cx, thread, laid, index))).collect();
@@ -198,16 +226,29 @@ fn list(
     let rows = select::area(app, rows, thread, rows_key(pane), None);
     let stopping = t3_composer::is_stopping(app, thread);
     let now = t3_timeline_cards::now(app, thread, stopping, t3_composer::stop_background);
-    let lane = if lane.is_finite() { col().w_full().max_w(lane) } else { col().w_full() };
-    let page = col()
-        .w_full()
-        .items_center()
-        .px(SIDE)
-        .pt(16.0)
-        .pb(28.0)
-        .child(lane.child(rows).children(now).children(t3_guest_share::waiting(app, thread)));
-    col()
-        .key(viewport_key(thread))
+    let lane = content(lane);
+    let page = col().w_full().items_center().px(SIDE).pt(16.0).pb(28.0).child(
+        lane.child(rows)
+            .children(now)
+            .children(t3_guest_share::waiting(app, thread))
+            .children(sync),
+    );
+    // A split's other half already has a focusable background. A second one
+    // here would intercept clicks on messages before the half can activate.
+    let viewport = col().key(viewport_key(thread));
+    let viewport = if t3_core::Split::thread(app) == Some(thread) {
+        viewport
+    } else {
+        viewport
+            .role("region")
+            .label(t(app, "Conversation", &[]))
+            .landmark_entry()
+            .focusable(true)
+            .keyboard_focus_only()
+            .tab_index(-1)
+            .focus_ring(1.5, -1.5, app.colors.focus)
+    };
+    let viewport = viewport
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -226,7 +267,8 @@ fn list(
             let thread = thread.clone();
             move |app: &mut App, _: &mut Tx| read_aloud::leave_thread(app, &thread)
         })
-        .scroll_bar(&app.kit)
+        .scroll_bar(&app.kit);
+    read_aloud::watch_scroll(app, thread, viewport)
 }
 
 /// Draws again when the running time reads differently, while it is on screen.

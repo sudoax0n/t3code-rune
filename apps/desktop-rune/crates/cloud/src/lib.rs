@@ -46,7 +46,8 @@ pub use environments::{
 pub use failure::Failure;
 pub use link::{
     LinkLoaded, LinkSettled, LinkState, LinkWish, can_link, has_active_tunnel, is_link_busy,
-    is_out_of_tunnels, link_error, link_state, load_link, needs_permission, set_link,
+    is_out_of_tunnels, link_error, link_state, link_state_error, load_link, needs_permission,
+    set_link,
 };
 pub use pages::{AccountPage, open_account};
 pub use relay::{Endpoint, LinkedEnvironment, ProviderKind};

@@ -1,18 +1,19 @@
 //! The image and video viewer over the whole window. A picture flies out of its thumbnail and back.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 use rune::{
     ChromeInsets, Cursor, Cx, Drag, El, Key, KeyEvent, MagnifyEvent, Phase, Player, PlayerState,
     SurfaceFit, Transition, Tx, WheelEvent, col, el, row, text,
 };
-use t3_core::intent::{OpenPicture, PictureSource};
-use t3_core::{App, ThreadRef, motion};
+use t3_core::intent::{AttachFiles, OpenPicture, PictureSource};
+use t3_core::{App, ChatPane, ThreadRef, motion};
 use t3_prefs::t;
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, font, icon};
 
 use crate::media::{self, Picture, Source};
-use crate::media_menu::with_menu;
+use crate::media_menu::{local_file, with_menu};
 use crate::playback;
 use crate::zoom::{Zoom, fitted};
 
@@ -57,7 +58,10 @@ impl Media {
 }
 
 #[derive(Default)]
-pub(crate) struct Viewer(Option<Open>);
+pub(crate) struct Viewer {
+    open: Option<Open>,
+    adding: HashSet<(ThreadRef, Source)>,
+}
 
 struct Open {
     items: Vec<Media>,
@@ -70,7 +74,7 @@ struct Open {
 }
 
 /// Opens the viewer on `items[index]`. The others are a step away with the arrow keys. `thread` is
-/// where "Open in file viewer" opens.
+/// the conversation for "Add to chat" and "Open in file viewer".
 pub fn open_media(
     app: &mut App,
     tx: &mut Tx,
@@ -83,7 +87,7 @@ pub fn open_media(
     }
     playback::hush(app);
     let index = index.min(items.len() - 1);
-    app.get_mut::<Viewer>().0 = Some(Open {
+    app.get_mut::<Viewer>().open = Some(Open {
         items,
         index,
         thread,
@@ -127,7 +131,7 @@ fn show_picture(
 }
 
 fn close(app: &mut App, tx: &mut Tx) {
-    if let Some(open) = app.get_mut::<Viewer>().0.take() {
+    if let Some(open) = app.get_mut::<Viewer>().open.take() {
         media::release_original(app, &open.items[open.index].source);
         if let Some(player) = open.player.into_inner() {
             player.pause();
@@ -140,7 +144,7 @@ fn close(app: &mut App, tx: &mut Tx) {
 }
 
 fn step(app: &mut App, tx: &mut Tx, by: isize) {
-    let Some(open) = &mut app.get_mut::<Viewer>().0 else { return };
+    let Some(open) = &mut app.get_mut::<Viewer>().open else { return };
     if open.items.len() < 2 {
         return;
     }
@@ -158,14 +162,20 @@ fn step(app: &mut App, tx: &mut Tx, by: isize) {
 }
 
 fn zoom(app: &mut App, change: impl FnOnce(Zoom) -> Zoom) {
-    if let Some(open) = &mut app.get_mut::<Viewer>().0 {
+    if let Some(open) = &mut app.get_mut::<Viewer>().open {
         open.zoom = change(open.zoom);
     }
 }
 
 fn is_showing(app: &App, item: &Media) -> bool {
-    let open = app.try_get::<Viewer>().and_then(|viewer| viewer.0.as_ref());
+    let open = app.try_get::<Viewer>().and_then(|viewer| viewer.open.as_ref());
     open.is_some_and(|open| open.items[open.index].key == item.key)
+}
+
+/// The side to ask [`image`](crate::image) for, to share the download and decode of a
+/// [`thumbnail`] of this size.
+pub fn thumbnail_side([w, h]: [f32; 2]) -> f32 {
+    w.max(h) * 1.5
 }
 
 /// A picture cropped to `size` that the viewer opens from and returns to. Give it an `on_press`
@@ -176,19 +186,18 @@ pub fn thumbnail(app: &App, item: &Media, size: [f32; 2], radius: f32) -> El {
 
 pub(crate) fn framed(app: &App, item: &Media, [w, h]: [f32; 2], corners: [f32; 4]) -> El {
     let c = &app.colors;
-    let side = w.max(h) * 1.5;
     let whole = || el().key("pixels").size(w, h);
     let (shown, failed) = if item.video {
         let still = media::poster(app, &item.source);
         (still.map(|still| whole().video(&still, SurfaceFit::Fill).inert()), false)
     } else {
-        match media::image(app, &item.source, Some(side)) {
-            Picture::Ready(image) => {
-                (Some(whole().pixels_fit(image.pixels(), SurfaceFit::Fill)), false)
-            }
-            Picture::Loading(_) => (None, false),
+        let (image, failed) = match media::image(app, &item.source, Some(thumbnail_side([w, h]))) {
+            Picture::Ready(image) => (Some(image), false),
+            // One of another size stands in, as when the picture's own shape has just become known.
+            Picture::Loading(_) => (media::any_loaded(app, &item.source), false),
             Picture::Failed(_) => (None, true),
-        }
+        };
+        (image.map(|image| whole().pixels_fit(image.pixels(), SurfaceFit::Fill)), failed)
     };
     let frame = el()
         .key(item.element())
@@ -242,7 +251,7 @@ pub(crate) fn framed(app: &App, item: &Media, [w, h]: [f32; 2], corners: [f32; 4
 
 pub(crate) fn overlay(app: &App, cx: &mut Cx<App>) -> El {
     let layer = el().key("media-viewer").absolute(0.0, 0.0).w_full().h_full();
-    let Some(open) = app.try_get::<Viewer>().and_then(|viewer| viewer.0.as_ref()) else {
+    let Some(open) = app.try_get::<Viewer>().and_then(|viewer| viewer.open.as_ref()) else {
         return layer;
     };
     let (w, h) = cx.window_size();
@@ -324,6 +333,46 @@ pub(crate) fn overlay(app: &App, cx: &mut Cx<App>) -> El {
     layer.child(scrim).child(window)
 }
 
+/// The viewer can outlive the conversation that opened it while a file downloads.
+fn showing_chat(app: &App, thread: &ThreadRef) -> bool {
+    ChatPane::of(app, thread).thread(app) == Some(thread)
+}
+
+fn add_to_chat(app: &mut App, item: &Media, thread: &ThreadRef) {
+    let request = (thread.clone(), item.source.clone());
+    if !showing_chat(app, thread) || !app.get_mut::<Viewer>().adding.insert(request.clone()) {
+        return;
+    }
+    let window = app.window().cloned();
+    local_file(app, item, move |app, tx, result| {
+        app.get_mut::<Viewer>().adding.remove(&request);
+        let (thread, _) = request;
+        finish_add(app, tx, window, thread, result);
+    });
+}
+
+// Background file work returns to the main window, even when a pop-out requested it.
+fn finish_add(
+    app: &mut App,
+    tx: &mut Tx,
+    window: Option<t3_core::WindowKey>,
+    thread: ThreadRef,
+    result: Result<std::path::PathBuf, String>,
+) {
+    app.within(window.as_ref(), |app| {
+        if app.window() != window.as_ref() || !showing_chat(app, &thread) {
+            return;
+        }
+        match result {
+            Ok(path) => app.emit(tx, AttachFiles { thread, paths: vec![path] }),
+            Err(error) => {
+                let failed = t3_ui::Toast::error(t!(app, "Unable to add to chat"));
+                t3_ui::toast(app, tx, failed.description(error));
+            }
+        }
+    });
+}
+
 fn header(app: &App, open: &Open, [w, _]: [f32; 2], window: ChromeInsets) -> El {
     let (item, count) = (&open.items[open.index], open.items.len());
     let mut title = item.name.clone();
@@ -332,6 +381,20 @@ fn header(app: &App, open: &Open, [w, _]: [f32; 2], window: ChromeInsets) -> El 
     }
     let close_label =
         if item.video { t!(app, "Close video preview") } else { t!(app, "Close image preview") };
+    let add = open.thread.as_ref().filter(|thread| showing_chat(app, thread)).map(|thread| {
+        let unavailable =
+            !item.video && matches!(media::image(app, &item.source, None), Picture::Failed(_));
+        let (thread, item) = (thread.clone(), item.clone());
+        let busy = app.get::<Viewer>().adding.contains(&(thread.clone(), item.source.clone()));
+        Button::icon(Icon::MessageSquarePlus, t!(app, "Add to chat"))
+            .key("add-to-chat")
+            .kind(ButtonKind::Overlay)
+            .size(ButtonSize::Md)
+            .disabled(unavailable)
+            .busy(busy)
+            .on_press(move |app, _| add_to_chat(app, &item, &thread))
+            .build(app)
+    });
     row()
         .key("header")
         .absolute(0.0, 0.0)
@@ -362,12 +425,14 @@ fn header(app: &App, open: &Open, [w, _]: [f32; 2], window: ChromeInsets) -> El 
                 ),
         )
         .child(
-            Button::icon(Icon::X, close_label)
-                .key("close")
-                .kind(ButtonKind::Overlay)
-                .size(ButtonSize::Md)
-                .on_press(close)
-                .build(app),
+            row().items_center().gap(4.0).children(add).child(
+                Button::icon(Icon::X, close_label)
+                    .key("close")
+                    .kind(ButtonKind::Overlay)
+                    .size(ButtonSize::Md)
+                    .on_press(close)
+                    .build(app),
+            ),
         )
 }
 
@@ -440,12 +505,12 @@ fn picture(app: &App, open: &Open, stage: [f32; 2]) -> El {
         .cursor(if open.zoom.is_zoomed() { Cursor::Grab } else { Cursor::Pointer })
         .on_drag(move |app: &mut App, drag: &mut Drag, tx: &mut Tx| match drag.phase {
             Phase::Down => {
-                if let Some(open) = &mut app.get_mut::<Viewer>().0 {
+                if let Some(open) = &mut app.get_mut::<Viewer>().open {
                     open.held = open.zoom.offset;
                 }
             }
             Phase::Move => {
-                if let Some(open) = &mut app.get_mut::<Viewer>().0 {
+                if let Some(open) = &mut app.get_mut::<Viewer>().open {
                     let from = Zoom { offset: open.held, ..open.zoom };
                     open.zoom = from.pan([drag.dx, drag.dy], fit, stage);
                     tx.instant();
@@ -564,7 +629,7 @@ fn failure(app: &App, item: &Media, line: String, stage: [f32; 2]) -> El {
                     .key("retry")
                     .size(ButtonSize::Sm)
                     .on_press(move |app, _| {
-                        if let Some(open) = &app.get::<Viewer>().0 {
+                        if let Some(open) = &app.get::<Viewer>().open {
                             open.player.take();
                         }
                         media::retry(app, &retry.source);
@@ -575,7 +640,7 @@ fn failure(app: &App, item: &Media, line: String, stage: [f32; 2]) -> El {
 }
 
 fn key(app: &mut App, event: &KeyEvent, stage: [f32; 2], tx: &mut Tx) -> bool {
-    let Some(open) = &app.get::<Viewer>().0 else { return false };
+    let Some(open) = &app.get::<Viewer>().open else { return false };
     let (still, fit) = (open.items[open.index].video, fit(app, open, stage));
     let zoomed = open.zoom.is_zoomed();
     let pan = match event.key {
@@ -606,4 +671,45 @@ fn key(app: &mut App, event: &KeyEvent, stage: [f32; 2], tx: &mut Tx) -> bool {
         _ => return false,
     }
     true
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+    use t3_core::{Route, SideThread};
+
+    #[test]
+    fn a_download_only_targets_the_original_visible_conversation() {
+        let mut app = App::default();
+        let target = ThreadRef { environment: "one".into(), thread: "chat".into() };
+        let other = ThreadRef { environment: "two".into(), ..target.clone() };
+        app.route = Route::Thread(target.clone());
+        assert!(showing_chat(&app, &target));
+        app.route = Route::Thread(other);
+        assert!(!showing_chat(&app, &target));
+        app.insert(SideThread(Some(target.clone())));
+        assert!(showing_chat(&app, &target));
+    }
+
+    #[test]
+    fn a_pop_out_receives_its_download_only_while_open() {
+        let mut app = App::default();
+        let mut tx = Tx::default();
+        let target = ThreadRef { environment: "one".into(), thread: "chat".into() };
+        let key: t3_core::WindowKey = "extra".into();
+        app.add_window(&mut tx, key.clone(), Route::Thread(target.clone()));
+        app.insert(Vec::<ThreadRef>::new());
+        app.on::<AttachFiles>(|app, _, files| {
+            app.get_mut::<Vec<ThreadRef>>().push(files.thread.clone())
+        });
+        let attach = |app: &mut App, tx: &mut Tx| {
+            finish_add(app, tx, Some(key.clone()), target.clone(), Ok("image.png".into()))
+        };
+        attach(&mut app, &mut tx);
+        assert_eq!(app.get::<Vec<ThreadRef>>().len(), 1);
+        app.remove_window(&mut tx, &key);
+        app.route = Route::Thread(target.clone());
+        attach(&mut app, &mut tx);
+        assert_eq!(app.get::<Vec<ThreadRef>>(), &[target]);
+    }
 }

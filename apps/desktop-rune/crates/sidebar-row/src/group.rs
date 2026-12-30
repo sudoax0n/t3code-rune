@@ -62,6 +62,16 @@ pub fn mark(icon: &ProjectIcon) -> Option<ProjectMark> {
     }
 }
 
+pub fn tint(app: &App, icon: Option<&ProjectIcon>) -> Color {
+    if !t3_prefs::client::settings(app).sidebar_thread_group_tint {
+        return Color::TRANSPARENT;
+    }
+    icon.filter(|it| &*it.kind != "emoji")
+        .and_then(|it| it.color.as_deref())
+        .and_then(t3_ui::palette_color)
+        .map_or(Color::TRANSPARENT, |color| color.alpha(0.10))
+}
+
 /// The group's heading: 32 points high, 2 of them the gap above it.
 pub fn group_row(app: &App, heading: &GroupHeading) -> El {
     let members: Vec<Facts> = heading.threads.iter().filter_map(|it| facts(app, it)).collect();
@@ -74,7 +84,13 @@ pub fn group_row(app: &App, heading: &GroupHeading) -> El {
     }
     let states: Vec<_> =
         members.iter().map(|it| (it.thread.revision, it.status, it.unread)).collect();
-    let look = (heading.open, heading.active, heading.partial, menu_open);
+    let look = (
+        t3_prefs::client::settings(app).sidebar_thread_group_tint,
+        heading.open,
+        heading.active,
+        heading.partial,
+        menu_open,
+    );
     let wakes_in = wakes.map(|until| wake_minutes(until, now));
     let version = (&heading.group.name, look, states, wakes_in, tr(app).code());
     rune::memo(heading.key(), version, || draw(app, heading, &members, wakes, menu_open))
@@ -100,7 +116,8 @@ fn draw(
     let saved = heading.group.icon.as_ref();
     let saved =
         saved.or_else(|| members.iter().find_map(|it| it.thread.group.as_ref()?.icon.as_ref()));
-    let mark = saved.map(|icon| project_icon(app, name, mark(icon).as_ref(), 16.0));
+    let mark =
+        saved.map(|icon| project_icon(app, name, mark(icon).as_ref(), 16.0).key("group-icon"));
     let ink = if heading.active { c.text } else { c.text_prose };
 
     let wakes = wakes.map(|until| {
@@ -182,7 +199,13 @@ fn draw(
         .children(wakes)
         .children(requests)
         .child(end);
-    el().w_full().h(32.0).pt(2.0).child(line)
+    let bottom = if heading.open { 0.0 } else { 8.0 };
+    el().w_full()
+        .h(32.0)
+        .pt(2.0)
+        .corners([8.0, 8.0, bottom, bottom])
+        .fill(tint(app, saved))
+        .child(line)
 }
 
 /// The button over the count.

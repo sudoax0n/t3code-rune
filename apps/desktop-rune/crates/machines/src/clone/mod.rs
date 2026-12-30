@@ -1,5 +1,5 @@
 //! "Add to another machine": clones a thread's project where it is missing, brings the files git
-//! leaves out, and then moves the thread there.
+//! leaves out, and then moves the thread there. The thread may be one that is still being written.
 
 mod view;
 
@@ -38,6 +38,8 @@ pub struct Clones {
 struct Cloning {
     thread: ThreadRef,
     project: Arc<Project>,
+    /// The machines to pick from, with their names.
+    targets: Vec<(EnvironmentId, String)>,
     to: EnvironmentId,
     machine: String,
     /// Over SSH and over HTTPS, or the one address there is.
@@ -56,6 +58,7 @@ struct Cloning {
     /// The other machine's clones, as it last told.
     clones: Vec<Value>,
     _follow: Option<Subscription>,
+    generation: u64,
     busy: bool,
     error: Option<String>,
     copies: Vec<Copy>,
@@ -122,15 +125,16 @@ fn form(app: &mut App) -> Option<&mut Cloning> {
 
 /// The address to clone a project from.
 fn address(project: &Project) -> Option<String> {
-    let identity = project.repository_identity.as_ref()?;
-    let origin = identity.origin.as_ref().and_then(|it| it["remoteUrl"].as_str());
-    let url = origin.or_else(|| identity.locator["remoteUrl"].as_str())?;
-    Some(remote::without_login(url)).filter(|url| !url.is_empty())
+    Some(remote::without_login(project.remote_url()?)).filter(|url| !url.is_empty())
 }
 
 fn project_of<'a>(app: &'a App, thread: &ThreadRef) -> Option<&'a Arc<Project>> {
     let store = app.get::<Store>();
-    store.project(&thread.environment, &store.thread(thread)?.project_id)
+    let project = match store.thread(thread) {
+        Some(thread) => &thread.project_id,
+        None => &t3_branch::draft(app, thread)?.project,
+    };
+    store.project(&thread.environment, project)
 }
 
 /// Whether a thread's project can be cloned to a machine: this app reaches it, and it has no copy.
@@ -144,49 +148,49 @@ pub fn can_clone(app: &App, thread: &ThreadRef, to: &str) -> bool {
     app.environments.contains_key(to) && server::config(app, to).is_some() && !there
 }
 
+/// Clones the project of a thread nobody has sent yet to a machine picked in the dialog.
+pub fn choose(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
+    let named = t3_branch::machines_to_add(app, thread).into_iter().map(|id| {
+        let label = t3_store::machine_label(app, id).unwrap_or(id);
+        (id.clone(), label.to_owned())
+    });
+    let targets: Vec<_> = named.collect();
+    ask(app, tx, thread, targets);
+}
+
 pub fn start(app: &mut App, tx: &mut Tx, thread: &ThreadRef, to: &EnvironmentId, machine: &str) {
+    ask(app, tx, thread, vec![(to.clone(), machine.to_owned())]);
+}
+
+/// Opens the dialog with the first of `targets` picked.
+fn ask(app: &mut App, tx: &mut Tx, thread: &ThreadRef, targets: Vec<(EnvironmentId, String)>) {
+    let Some((to, machine)) = targets.first().cloned() else { return };
     let Some(project) = project_of(app, thread).cloned() else { return };
     let Some(url) = address(&project) else { return };
-    let settings = server::settings(app, to);
-    let folder =
-        remote::destination(&settings.add_project_base_directory, &url, settings.ghq_clone_layout);
     let addresses = remote::both(&url).map_or_else(|| vec![url.clone()], Vec::from);
     let address = usize::from(addresses.len() > 1 && !remote::is_ssh(&url));
     let from = &thread.environment;
     let lists_files = server::capability(app, from, "ignoredFileListing");
     let searches_files = lists_files && server::capability(app, from, "ignoredFileSearch");
-    let exact = [from, to].iter().all(|it| server::capability(app, it, "base64FileTransfer"));
     clones(app).opened += 1;
     let id = clones(app).opened;
-    let follow = app.subscribe(to, "subscribeProjectClones", json!({}), move |app, tx, event| {
-        let StreamEvent::Values(mut events) = event else {
-            let lost = t!(app, "The connection to the other machine was lost.");
-            if cloning(app, id).is_some_and(|it| it.started.is_some()) {
-                fail(app, tx, id, lost);
-            }
-            return;
-        };
-        let (Some(it), Some(Value::Array(clones))) = (cloning(app, id), events.pop()) else {
-            return;
-        };
-        it.clones = clones;
-        check(app, tx, id);
-    });
     let cloning = Cloning {
         thread: thread.clone(),
         project,
+        targets,
         to: to.clone(),
-        machine: machine.to_owned(),
+        machine,
         addresses,
         address,
         folder: String::new(),
         lists_files,
         searches_files,
-        exact,
+        exact: false,
         files: None,
         picked: None,
         clones: Vec::new(),
-        _follow: follow,
+        _follow: None,
+        generation: 0,
         busy: false,
         error: None,
         copies: Vec::new(),
@@ -194,14 +198,68 @@ pub fn start(app: &mut App, tx: &mut Tx, thread: &ThreadRef, to: &EnvironmentId,
         left: 0,
         lost: Vec::new(),
     };
+    let folder = folder_on(app, &to, &url);
     let state = clones(app);
     state.shown = Some(id);
     (state.folder, state.query) = (TextEdit::new(folder), TextEdit::default());
     state.all.insert(id, cloning);
+    aim(app, id);
     if lists_files {
         list(app, id);
     }
     open(app, tx, DIALOG);
+}
+
+fn folder_on(app: &App, machine: &str, url: &str) -> String {
+    let settings = server::settings(app, machine);
+    remote::destination(&settings.add_project_base_directory, url, settings.ghq_clone_layout)
+}
+
+/// Points the dialog at another machine. A folder typed by hand stays.
+fn retarget(app: &mut App, to: &str) {
+    let Some(it) = form(app) else { return };
+    let Some(target) = it.targets.iter().find(|(id, _)| **id == *to).cloned() else { return };
+    let (before, project) = (it.to.clone(), it.project.clone());
+    (it.to, it.machine) = target;
+    // What an earlier try left behind was on the other machine.
+    (it.started, it.error) = (None, None);
+    it.clones.clear();
+    if let Some(url) = address(&project) {
+        let (usual, there) = (folder_on(app, &before, &url), folder_on(app, to, &url));
+        let folder = &mut clones(app).folder;
+        if folder.text == usual {
+            *folder = TextEdit::new(there);
+        }
+    }
+    if let Some(id) = clones(app).shown {
+        aim(app, id);
+    }
+}
+
+/// Learns what the machine it goes to can do, and follows the clones there.
+fn aim(app: &mut App, id: u64) {
+    let Some(it) = cloning(app, id) else { return };
+    it.generation += 1;
+    let generation = it.generation;
+    let (from, to) = (it.thread.environment.clone(), it.to.clone());
+    let exact = [&from, &to].iter().all(|it| server::capability(app, it, "base64FileTransfer"));
+    let follow = app.subscribe(&to, "subscribeProjectClones", json!({}), move |app, tx, event| {
+        // A previous subscription can still have callbacks queued after a target change.
+        let Some(it) = cloning(app, id).filter(|it| it.generation == generation) else { return };
+        let StreamEvent::Values(mut events) = event else {
+            if it.started.is_some() {
+                let lost = t!(app, "The connection to the other machine was lost.");
+                fail(app, tx, id, lost);
+            }
+            return;
+        };
+        let Some(Value::Array(clones)) = events.pop() else { return };
+        it.clones = clones;
+        check(app, tx, id);
+    });
+    if let Some(it) = cloning(app, id) {
+        (it.exact, it._follow) = (exact, follow);
+    }
 }
 
 /// Asks for the files git ignores, those that match what is typed.
@@ -431,7 +489,11 @@ fn finish(app: &mut App, tx: &mut Tx, id: u64, project: &Id) {
     if state.shown == Some(id) {
         state.shown = None;
         close(app, tx, DIALOG);
-        handoff::start(app, tx, &it.thread, &it.to, &it.machine, Some(project));
+        if app.get::<Store>().thread(&it.thread).is_some() {
+            handoff::start(app, tx, &it.thread, &it.to, &it.machine, Some(project));
+        } else {
+            t3_branch::move_draft_to_clone(app, tx, &it.thread, &it.to, project);
+        }
     }
 }
 

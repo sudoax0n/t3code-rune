@@ -78,6 +78,7 @@ fn short(sha: &str) -> &str {
 }
 
 pub fn choose(app: &mut App, thread: &ThreadRef, scope: Scope) {
+    t3_core::intent::PanelRevision::advance(app);
     scope::remember_default(app, &scope);
     app.get_mut::<Diffs>().panel_mut(thread).scope = Some(scope);
     load::ensure(app, thread);
@@ -150,7 +151,11 @@ pub fn scopes(app: &App, thread: &ThreadRef, target: &Target) -> El {
     });
     let sha = match &target.scope {
         Scope::Commit(sha) => {
-            Some(text(short(sha).to_owned()).font(font::MONO).color(app.colors.text_faint))
+            let url = commit_url(app, thread, sha);
+            Some(match url {
+                Some(url) => t3_ui::link(app, short(sha), url),
+                None => text(short(sha).to_owned()).font(font::MONO).color(app.colors.text_faint),
+            })
         }
         _ => None,
     };
@@ -161,6 +166,16 @@ pub fn scopes(app: &App, thread: &ThreadRef, target: &Target) -> El {
             .on_mount(move |app: &mut App, _: &mut Tx| read_commits(app, &owner))
     });
     row().min_w(0.0).shrink().gap(8.0).items_center().child(trigger).children(sha).children(list)
+}
+
+fn commit_url(app: &App, thread: &ThreadRef, sha: &str) -> Option<String> {
+    // Other tracked folders can have entirely different remotes.
+    if app.get::<Diffs>().panel(thread)?.repository.is_some() {
+        return None;
+    }
+    let store = app.get::<Store>();
+    let project = store.project(&thread.environment, &store.thread(thread)?.project_id)?;
+    project.repository_identity.as_ref()?.commit_url(sha)
 }
 
 fn git_folder(app: &App, thread: &ThreadRef) -> Option<String> {
@@ -191,7 +206,7 @@ fn read_commits(app: &mut App, thread: &ThreadRef) {
     });
 }
 
-fn base_key(thread: &ThreadRef) -> String {
+pub(crate) fn base_key(thread: &ThreadRef) -> String {
     format!("diff.base.{}.{}", thread.environment, thread.thread)
 }
 
@@ -201,6 +216,7 @@ pub fn restore_base(app: &mut App, thread: &ThreadRef) {
 }
 
 fn choose_base(app: &mut App, thread: &ThreadRef, base: Option<String>) {
+    t3_core::intent::PanelRevision::advance(app);
     match &base {
         Some(base) => ui_state::set(app, &base_key(thread), base),
         None => ui_state::remove(app, &base_key(thread)),
@@ -305,6 +321,7 @@ pub fn repositories(app: &App, thread: &ThreadRef, target: &Target) -> Option<El
     let item = |name: &str, path: Option<String>| {
         let owner = thread.clone();
         MenuItem::new(name).radio(panel.repository == path).on_select(move |app, _| {
+            t3_core::intent::PanelRevision::advance(app);
             let panel = app.get_mut::<Diffs>().panel_mut(&owner);
             if panel.repository != path {
                 panel.leave_repository();
@@ -322,7 +339,7 @@ pub fn repositories(app: &App, thread: &ThreadRef, target: &Target) -> Option<El
 
 impl Panel {
     /// A base branch or commit of one repository means nothing in another.
-    fn leave_repository(&mut self) {
+    pub(crate) fn leave_repository(&mut self) {
         self.base = None;
         if matches!(self.scope, Some(Scope::Commit(_))) {
             self.scope = Some(Scope::Branch);

@@ -1,10 +1,10 @@
-//! Hands a pull request to an agent: into the open thread's composer, or a new thread on its code.
+//! Hand a pull request to an open composer, a project draft, or a checkout for a fix.
 
 use rune::Tx;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use t3_core::intent::{AddContext, InsertText, Navigate};
+use t3_core::intent::{ComposeTask, DraftTarget, Navigate};
 use t3_core::{App, Route, ThreadRef};
 use t3_pr_code::Task;
 use t3_prefs::{server, t};
@@ -33,26 +33,42 @@ pub fn beside(app: &App, key: &Key) -> Option<ThreadRef> {
     }
 }
 
-/// Puts a task in the composer beside the panel, or in a new thread on the pull request's branch.
+/// Puts a task in the composer beside the panel or opens a new thread for it.
 pub fn hand_off(app: &mut App, tx: &mut Tx, key: &Key, task: impl FnOnce(&Detail, bool) -> Task) {
     let Some(detail) = pr(app, key).and_then(|pr| pr.detail.value.clone()) else { return };
     match beside(app, key) {
         Some(thread) => {
-            compose(app, tx, &thread, task(&detail, true));
+            task(&detail, true).append_to(app, tx, thread);
             let title = t(app, "Added to the composer", &[]);
             toast(app, tx, Toast::success(title));
         }
-        None => check_out(app, tx, key, Checkout::Worktree, Some(task(&detail, false))),
+        None => start_task(app, tx, key, task(&detail, false)),
     }
 }
 
-fn compose(app: &mut App, tx: &mut Tx, thread: &ThreadRef, task: Task) {
-    for (label, body) in task.context {
-        app.emit(tx, AddContext { thread: thread.clone(), label, body });
+pub fn start_task(app: &mut App, tx: &mut Tx, key: &Key, task: Task) {
+    if task.checkout {
+        return check_out(app, tx, key, Checkout::Worktree, Some(task));
     }
-    if !task.prompt.is_empty() {
-        app.emit(tx, InsertText { thread: thread.clone(), text: task.prompt });
+    let Some(detail) = pr(app, key).and_then(|pr| pr.detail.get()) else { return };
+    let project: t3_store::Id = detail.project_id.as_str().into();
+    if app.get::<Store>().project(&key.environment, &project).is_none() {
+        return say(
+            app,
+            tx,
+            Toast::error,
+            "Could not open a thread",
+            "Try again from the project, or open a thread first.",
+        );
     }
+    app.emit(
+        tx,
+        ComposeTask {
+            target: DraftTarget::Project { environment: key.environment.clone(), project },
+            context: task.context,
+            prompt: task.prompt,
+        },
+    );
 }
 
 /// Settings and the store each have their own type for the same words on the wire.
@@ -94,7 +110,26 @@ pub fn check_out(app: &mut App, tx: &mut Tx, key: &Key, mode: Checkout, task: Op
         return;
     }
     let Some(detail) = pr(app, key).and_then(|pr| pr.detail.value.clone()) else { return };
-    let Some(model) = model_for(app, &key.environment, &detail.project_id) else {
+    let target = pr(app, key)
+        .filter(|_| matches!(app.route, Route::Page(_)))
+        .and_then(|pr| pr.acting.as_ref());
+    let (destination, project_id, root) = if let Some(target) = target {
+        let Some(project) = target.project(app, &key.environment, &detail.project_id) else {
+            return say(
+                app,
+                tx,
+                Toast::error,
+                "Not connected",
+                "Choose another machine or reconnect and try again.",
+            );
+        };
+        let destination = Key::new(&target.environment, &key.url);
+        (destination, project.id.as_ref(), &project.workspace_root)
+    } else {
+        (key.clone(), detail.project_id.as_str(), &detail.workspace_root)
+    };
+    let key = &destination;
+    let Some(model) = model_for(app, &key.environment, project_id) else {
         return say(
             app,
             tx,
@@ -103,25 +138,25 @@ pub fn check_out(app: &mut App, tx: &mut Tx, key: &Key, mode: Checkout, task: Op
             "Set one up in Settings, Providers.",
         );
     };
-    let settings = server::project_settings(app, &key.environment, &detail.project_id);
+    let settings = server::project_settings(app, &key.environment, project_id);
     let id = new_id();
     let new = NewThread {
         id: Some(id.clone()),
-        project: detail.project_id.as_str().into(),
+        project: project_id.into(),
         title: detail.title.clone(),
         model_selection: model,
         runtime_mode: carry(&settings.default_runtime_mode).unwrap_or_default(),
         ..NewThread::default()
     };
-    app.get_mut::<Panels>().handing_off = true;
-    let preparing = t(app, "Preparing the pull request checkout...", &[]);
-    toast(app, tx, Toast::loading(preparing).key(TOAST).persistent());
     let payload = json!({
-        "cwd": detail.workspace_root,
+        "cwd": root,
         "reference": detail.url,
         "mode": if mode == Checkout::Worktree { "worktree" } else { "local" },
         "threadId": id,
     });
+    app.get_mut::<Panels>().handing_off = true;
+    let preparing = t(app, "Preparing the pull request checkout...", &[]);
+    toast(app, tx, Toast::loading(preparing).key(TOAST).persistent());
     let prepare = "git.preparePullRequestThread";
     actions::send(app, tx, key, prepare, payload, move |app, tx, key, result| {
         let environment = key.environment.clone();
@@ -159,7 +194,7 @@ pub fn check_out(app: &mut App, tx: &mut Tx, key: &Key, mode: Checkout, task: Op
                 app.emit(tx, Navigate(Route::Thread(thread.clone())));
                 let has_task = task.is_some();
                 if let Some(task) = task {
-                    compose(app, tx, &thread, task);
+                    task.append_to(app, tx, thread);
                 }
                 dismiss_toast(app, tx, TOAST);
                 finished(app, tx, mode, has_task, on_head);

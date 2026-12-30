@@ -1,12 +1,12 @@
 //! Something the bot prepared and will only do once the user says so.
 
-use rune::{Cx, El, Tx, col, row, text};
+use rune::{Cx, El, IntersectionSpec, Tx, col, row, text};
 use serde_json::json;
 use t3_core::App;
 use t3_prefs::{Arg, server, t, t_in, tr};
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, font, icon, motion, text_button};
 
-use crate::data::Chat;
+use crate::data::{Chat, state};
 use crate::events::ask;
 use crate::model::OkCard;
 use crate::{bubbles, copy};
@@ -31,6 +31,27 @@ pub fn view(app: &App, cx: &mut Cx<App>, chat: &Chat, card: &OkCard) -> El {
         let key = format!("card-{}", card.id);
         t3_markdown::markdown(app, cx, &key, body.trim(), false, Some(&chat.thread))
     });
+    let mut buttons = answer(app, chat, card);
+    if card.answered_at.is_none() {
+        let thread = chat.thread.clone();
+        let id = card.id.clone();
+        let seen = move |app: &mut App, visible| {
+            let Some(chat) = state(app).chat.as_mut().filter(|chat| chat.thread == thread) else {
+                return;
+            };
+            if visible {
+                chat.visible_answers.insert(id.clone());
+            } else {
+                chat.visible_answers.remove(&id);
+            }
+        };
+        let unmount = seen.clone();
+        buttons = buttons
+            .on_intersection(IntersectionSpec::default(), move |app, entry, _| {
+                seen(app, entry.is_intersecting)
+            })
+            .on_unmount(move |app, _| unmount(app, false));
+    }
     let content = col()
         .key("card")
         .max_w_frac(0.85)
@@ -43,7 +64,7 @@ pub fn view(app: &App, cx: &mut Cx<App>, chat: &Chat, card: &OkCard) -> El {
         .child(text(card.title.clone()).font(font::BODY_MEDIUM).color(c.text).wrap())
         .children(schedule)
         .children(body)
-        .child(answer(app, chat, card));
+        .child(buttons);
     row().w_full().pb(20.0).child(bubbles::entrance(content, card.created_at.0, false))
 }
 

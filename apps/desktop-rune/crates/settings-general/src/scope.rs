@@ -182,6 +182,21 @@ fn resolve(chosen: &Selection, groups: &[ProjectGroup], known: &[EnvironmentName
     Ok((Kind::Project, label, targets))
 }
 
+/// Check the whole selection before rows discard offline and loading targets.
+pub(crate) fn can_configure_bots(app: &App) -> bool {
+    let Some(settings) = app.try_get::<Settings>() else { return false };
+    settings.selection.project.is_none()
+        && all_targets(app, t3_settings_connections::bots::can_configure)
+}
+
+pub(crate) fn all_targets(app: &App, allowed: fn(&App, &str) -> bool) -> bool {
+    if app.environments.is_empty() || app.try_get::<Settings>().is_none() {
+        return false;
+    }
+    let targets = scope(app).targets;
+    !targets.is_empty() && targets.iter().all(|target| allowed(app, &target.environment))
+}
+
 /// The environment a page about one server shows: the chosen one, else this window's own.
 pub fn environment(app: &App) -> Option<EnvironmentId> {
     let chosen = selection(app);

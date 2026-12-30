@@ -83,6 +83,18 @@ pub fn add(app: &mut App, tx: &mut Tx, thread: &ThreadRef, mut files: Vec<Incomi
                 is_queued: false,
             },
         );
+        if file.origin.as_ref().is_some_and(|source| source["kind"] == "snap-shot")
+            && t3_prefs::client::settings(app).snap_shot_flash
+        {
+            app.get_mut::<Attachments>().flashing = Some(key);
+            t3_ui::after(app, std::time::Duration::from_millis(200), move |app, tx| {
+                let state = app.get_mut::<Attachments>();
+                if state.flashing == Some(key) {
+                    state.flashing = None;
+                    tx.animated();
+                }
+            });
+        }
         work.push((key, file, class));
     }
     tx.animated();

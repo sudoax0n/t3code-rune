@@ -124,6 +124,70 @@ pub fn is_thread_scheme(text: &str) -> bool {
     text.starts_with("t3-thread://") || text.starts_with(HOSTED_THREADS)
 }
 
+/// A letter of Chinese, Japanese or Korean, not their punctuation.
+fn is_cjk(c: char) -> bool {
+    matches!(c,
+        '\u{1100}'..='\u{11ff}'
+            | '\u{3005}'..='\u{3007}'
+            | '\u{3040}'..='\u{30ff}'
+            | '\u{3130}'..='\u{318f}'
+            | '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{ac00}'..='\u{d7af}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{ff66}'..='\u{ff9f}'
+            | '\u{20000}'..='\u{3ffff}')
+}
+
+/// Where the address `text` starts with ends, when Chinese, Japanese or Korean words follow it
+/// without a space. The renderer would take them for a part of it. After a `/`, `=`, `.` and the
+/// like they can be one, as in `/wiki/中文`, so there it is left to the renderer.
+pub fn end_before_words(text: &str) -> Option<usize> {
+    let ends = |c: char| !c.is_ascii() || c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`');
+    let (before, after) = text.split_at(text.find(ends)?);
+    let words = is_cjk(after.chars().next()?);
+    let mut address = before.trim_end_matches([',', ';', '!', '*', '\'']);
+    while address.ends_with(')') && address.matches(')').count() > address.matches('(').count() {
+        address = &address[..address.len() - 1];
+    }
+    let whole =
+        address.len() < before.len() || address.ends_with(|c: char| c.is_ascii_alphanumeric());
+    (words && whole).then_some(address.len())
+}
+
+/// Writes the address `rest` starts with as a link of its own when words follow it without a space.
+/// Returns how much of `rest` that took.
+pub fn push_address(out: &mut String, rest: &str) -> Option<usize> {
+    let (address, after) = rest.split_at(end_before_words(rest)?);
+    Some(address.len() + push_between(out, &format!("<{address}>"), after))
+}
+
+/// Writes a link, and what of `after` belongs with it. Asterisks between a letter and the
+/// punctuation a link starts and ends with would not count as bold, so such a letter is written as
+/// its character code, which does count as punctuation.
+pub fn push_between(out: &mut String, link: &str, after: &str) -> usize {
+    let code = |c: char| format!("&#{};", c as u32);
+    let before = out.trim_end_matches('*');
+    let letter = before.chars().next_back().filter(|c| c.is_alphanumeric());
+    if let Some(letter) = letter.filter(|_| before.len() < out.len()) {
+        let marks = out.split_off(before.len());
+        out.pop();
+        out.push_str(&code(letter));
+        out.push_str(&marks);
+    }
+    out.push_str(link);
+    let words = after.trim_start_matches('*');
+    let marks = after.len() - words.len();
+    out.push_str(&after[..marks]);
+    match words.chars().next().filter(|c| marks > 0 && is_cjk(*c)) {
+        Some(letter) => {
+            out.push_str(&code(letter));
+            marks + letter.len_utf8()
+        }
+        None => marks,
+    }
+}
+
 /// Whether a click may leave the app for this address. Scripts and unknown schemes never may.
 pub fn is_safe_address(href: &str) -> bool {
     let Some((scheme, _)) = href.split_once(':') else { return true };
@@ -320,6 +384,28 @@ mod tests {
         assert_eq!(link("t3-thread://v2/e%20x/abc"), Some((Some("e x".into()), "abc".into())));
         assert_eq!(link("https://app.t3.codes/threads/e/t"), Some((Some("e".into()), "t".into())));
         assert_eq!(link("https://app.t3.codes/settings"), None);
+    }
+
+    #[test]
+    fn an_address_ends_where_words_without_a_space_follow() {
+        for (text, address) in [
+            ("https://a.dev/b这里有，表格", "https://a.dev/b"),
+            ("https://a.dev/b?c=1を見て", "https://a.dev/b?c=1"),
+            ("https://a.dev/x_(y))에서", "https://a.dev/x_(y)"),
+            ("https://a.dev/**这里", "https://a.dev/"),
+        ] {
+            assert_eq!(end_before_words(text), Some(address.len()), "{text}");
+        }
+        for text in [
+            "https://zh.wikipedia.org/wiki/中文",
+            "https://ja.wikipedia.org/wiki/ジョン・レノン",
+            "https://例子.com/a",
+            "https://a.dev/?q=中文",
+            "https://a.dev/b，这里",
+            "https://a.dev/b 这里",
+        ] {
+            assert_eq!(end_before_words(text), None, "{text}");
+        }
     }
 
     #[test]

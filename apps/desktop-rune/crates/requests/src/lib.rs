@@ -10,6 +10,7 @@ pub mod pasted;
 mod question;
 mod secret;
 mod send;
+mod source;
 mod state;
 mod words;
 
@@ -24,7 +25,7 @@ use state::Requests;
 
 pub use approval_text::spelled_out;
 pub use children::{WaitingChild, waiting_children};
-pub use question::{has_focus, name_folder, paste_answer, type_answer};
+pub use question::{focus_question, has_focus, name_folder, paste_answer, type_answer};
 pub use words::{Voice, answer_text, answering, focus_answer, lend_voice, write_answer};
 
 pub fn register(app: &mut App) {
@@ -109,7 +110,9 @@ fn holder(cx: &mut Cx<App>, thread: &ThreadRef) -> El {
         .w_full()
         .on_mount(move |app: &mut App, tx: &mut Tx| {
             state::follow(app, &opened);
-            question::take_focus(app, tx, &opened);
+            if !tx.text_focused() && !tx.focus_within(t3_prefs::keys::RIGHT_PANEL) {
+                focus_question(app, tx, &opened);
+            }
         })
         .on_unmount(move |app: &mut App, tx: &mut Tx| state::unfollow(app, tx, &closed))
 }

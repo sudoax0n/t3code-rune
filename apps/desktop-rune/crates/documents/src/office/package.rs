@@ -56,9 +56,13 @@ impl Package {
     }
 
     pub fn bytes(&mut self, path: &str) -> Option<Vec<u8>> {
+        self.read_part(path, PART)
+    }
+
+    pub fn read_part(&mut self, path: &str, limit: u64) -> Option<Vec<u8>> {
         let entry = self.zip.by_name(path.trim_start_matches('/')).ok()?;
         let mut bytes = Vec::new();
-        entry.take(PART).read_to_end(&mut bytes).ok()?;
+        entry.take(limit.min(PART)).read_to_end(&mut bytes).ok()?;
         Some(bytes)
     }
 

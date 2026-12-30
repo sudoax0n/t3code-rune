@@ -38,6 +38,22 @@ impl ThreadStatus {
         matches!(self, Self::Approval | Self::Input | Self::Action | Self::Request)
     }
 
+    /// Active turn labels shared by the window title and screen reader announcements.
+    /// A guest message doesn't stop work, and background tasks can outlive the turn.
+    pub fn turn_label(self, thread: &Thread) -> Option<&'static str> {
+        match self {
+            Self::Approval => Some("Needs approval"),
+            Self::Input | Self::Action => Some("Needs your input"),
+            Self::Working | Self::Preparing => Some("Working"),
+            Self::Waiting | Self::Request
+                if thread.activity_run_status.unwrap_or(thread.status).is_active() =>
+            {
+                Some("Working")
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_busy(self) -> bool {
         matches!(self, Self::Preparing | Self::Working | Self::Waiting)
     }

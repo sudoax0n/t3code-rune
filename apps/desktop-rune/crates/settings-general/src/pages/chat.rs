@@ -13,12 +13,9 @@ use super::page;
 use crate::index;
 use crate::rows::{advanced, device_choice, device_switch, field, named, section};
 
-pub const RESIZE_IMAGES: &str = "t3code.resizeImageAttachments";
-const MODIFIER: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
+pub use ui_state::{RESIZE_IMAGES, resizes_images};
 
-pub fn resizes_images(app: &App) -> bool {
-    ui_state::get(app, RESIZE_IMAGES).unwrap_or(true)
-}
+const MODIFIER: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
 
 pub fn view(app: &App, _cx: &mut Cx<App>) -> El {
     page([

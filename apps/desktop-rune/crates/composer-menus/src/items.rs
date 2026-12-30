@@ -88,7 +88,7 @@ pub fn mentions(
 ) -> Vec<Item> {
     let mut items = Vec::new();
     if !context.answering {
-        items.extend(tools(app, query));
+        items.extend(tools(app, &thread.environment, query));
         items.extend(bots(app, thread, query));
     }
     let named = !query.trim().is_empty();
@@ -104,7 +104,7 @@ pub fn mentions(
     items
 }
 
-fn tools(app: &App, query: &str) -> Vec<Item> {
+fn tools(app: &App, environment: &str, query: &str) -> Vec<Item> {
     let tools = [
         ("browser-use", "Browser Use", "Your signed-in browser", Icon::AppWindow),
         ("agent-browser", "Agent Browser", "T3 Code Rune's built-in browser", Icon::Globe2),
@@ -112,7 +112,13 @@ fn tools(app: &App, query: &str) -> Vec<Item> {
     ];
     let plain = |text: &str| text.to_lowercase().replace(char::is_whitespace, "");
     let query = plain(query);
-    let found = tools.into_iter().filter(|(_, name, ..)| plain(name).contains(&query));
+    let is_offered = |id: &str| match id {
+        "browser-use" => server::has_setting(app, environment, "enableBrowserUse"),
+        "computer-use" => server::has_computer_use(app, environment),
+        _ => true,
+    };
+    let found =
+        tools.into_iter().filter(|(id, name, ..)| plain(name).contains(&query) && is_offered(id));
     let item = |(id, name, description, icon)| {
         let mark = Mark::Icon(icon);
         Item::new(format!("tool:{id}"), mark, name, t(app, description, &[]))
@@ -199,7 +205,7 @@ pub fn thread_link(id: &t3_core::EnvironmentId, thread: &Thread) -> (String, Pil
     let mut link = context(
         "thread",
         &thread.title,
-        &thread.id,
+        &format!("{id}/{}", thread.id),
         json!({
             "environmentId": id, "threadId": thread.id,
         }),
@@ -505,7 +511,7 @@ pub fn pull_requests(found: Vec<PullRequest>, repository: &str) -> Vec<Item> {
     found.into_iter().map(item).collect()
 }
 
-fn pull_request_context(pr: &PullRequest) -> (String, Pill) {
+pub fn pull_request_context(pr: &PullRequest) -> (String, Pill) {
     let short = |text: &str| -> String {
         text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(1000).collect()
     };

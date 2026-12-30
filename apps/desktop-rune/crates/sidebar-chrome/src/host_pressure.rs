@@ -201,6 +201,22 @@ pub fn set_host_pressure(
     }
 }
 
+/// Dismissing the footer notice leaves the warning on the threads responsible.
+pub fn culprit<'a>(app: &'a App, thread: &t3_core::ThreadRef) -> Option<(&'a Pressure, &'a Agent)> {
+    let pressure = app.try_get::<State>()?.machines.get(&thread.environment)?;
+    if !matches!(pressure.mac_memory, Some(Some(_)))
+        && pressure.memory != Level::Severe
+        && pressure.cpu != Level::Severe
+    {
+        return None;
+    }
+    let agent = pressure
+        .heaviest_agents
+        .iter()
+        .find(|it| it.thread_id.as_deref() == Some(&thread.thread))?;
+    Some((pressure, agent))
+}
+
 /// Machines with a warning the person has not put away.
 pub fn strained(app: &App) -> Vec<Strained<'_>> {
     let (state, now) = (app.get::<State>(), now_ms());
@@ -290,6 +306,25 @@ mod tests {
         // A level this version has never heard of is no reason to lose the rest.
         let newer = json!({ "memory": "critical", "io": "severe" });
         assert_eq!(pressure(newer).kinds(), [Kind::Io]);
+    }
+
+    #[test]
+    fn only_the_named_thread_on_the_strained_machine_gets_a_warning() {
+        let mut app = App::default();
+        app.insert(State::default());
+        let mut tx = Tx::default();
+        let mut thread = t3_core::ThreadRef { environment: "one".into(), thread: "a".into() };
+        let mut reading = json!({"disk":"severe","heaviestAgents":[{"threadId":"a"}]});
+        set_host_pressure(&mut app, &mut tx, &thread.environment, Some(&reading));
+        assert!(culprit(&app, &thread).is_none());
+        reading["cpu"] = json!("severe");
+        set_host_pressure(&mut app, &mut tx, &thread.environment, Some(&reading));
+        assert!(culprit(&app, &thread).is_some());
+        thread.environment = "two".into();
+        assert!(culprit(&app, &thread).is_none());
+        thread.environment = "one".into();
+        set_host_pressure(&mut app, &mut tx, &thread.environment, None);
+        assert!(culprit(&app, &thread).is_none());
     }
 
     #[test]

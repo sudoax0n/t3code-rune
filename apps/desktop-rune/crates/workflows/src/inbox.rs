@@ -26,6 +26,9 @@ const NARROW: f32 = 768.0;
 /// Under this width a row has no room for its track.
 const NO_TRACK: f32 = 440.0;
 
+/// The right panel provides the same conversation used for a subagent.
+pub struct ChatView(pub fn(&App, &mut Cx<App>, &t3_core::EnvironmentId, &t3_core::ThreadRef) -> El);
+
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let list = state(app);
     list.visit.begin(app, page::visit);
@@ -192,6 +195,19 @@ fn header(app: &App, cx: &Cx<App>, place: &Place) -> El {
         .size(ButtonSize::Sm)
         .on_press(move |app, tx| definitions::show(app, tx, id.clone()))
         .build(app);
+    let width =
+        cx.layout_with("workflows-header", |[_, _, width, _]| width).unwrap_or(cx.window_width());
+    if width < 620.0 {
+        let tools = row()
+            .w_full()
+            .px(16.0)
+            .pb(8.0)
+            .items_center()
+            .child(views)
+            .child(row().grow(1.0))
+            .child(files);
+        return col().w_full().child(bar).child(tools);
+    }
     bar.child(views).child(files)
 }
 
@@ -219,6 +235,59 @@ fn runs(app: &App, cx: &mut Cx<App>) -> El {
         let title = t(app, "Could not load workflow runs", &[]);
         return nothing(Empty::new(title).description(error.clone()).build(app));
     }
+    if let Some(thread) = &list.chat
+        && let Some(view) = app.try_get::<ChatView>()
+    {
+        let close = Button::icon(Icon::X, t(app, "Close", &[]))
+            .key("close-workflow-chat")
+            .size(ButtonSize::Sm)
+            .on_press(|app, tx| {
+                page::back(app, tx);
+            })
+            .build(app);
+        let store = app.get::<t3_store::Store>();
+        let title = store
+            .thread(thread)
+            .map(|thread| thread.title.clone())
+            .or_else(|| store.detail(thread).map(|detail| detail.thread.title.clone()))
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| t(app, "Agent", &[]));
+        let header = row()
+            .w_full()
+            .h(40.0)
+            .items_center()
+            .px(8.0)
+            .gap(6.0)
+            .child(
+                text(title).font(font::SMALL_MEDIUM).color(c.text).truncate().min_w(0.0).grow(1.0),
+            )
+            .child(close);
+        let connected = app.environments.contains_key(&thread.environment);
+        let linked = server.peers.contains_key(&thread.environment)
+            && t3_prefs::server::capability(app, &server.id, "peerLinks");
+        let content = if connected || linked {
+            (view.0)(app, cx, &server.id, thread)
+        } else {
+            Empty::new(t(app, "This machine is not connected.", &[])).compact().build(app)
+        };
+        let chat = col()
+            .grow(1.0)
+            .w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .child(header)
+            .child(col().grow(1.0).min_h(0.0).w_full().child(content));
+        let mut body = row().w_full().grow(1.0).min_h(0.0);
+        if list.panel_run.is_none() {
+            body = body.key(BODY);
+        }
+        if !narrow && list.panel_run.is_none() {
+            body = body
+                .child(detail(app, cx, false, room * 0.5))
+                .child(el().w(1.0).h_full().fill(c.hairline));
+        }
+        return body.child(chat);
+    }
     if list.panel_run.is_some() {
         if list.queue
             && let Some(row) = list.row()
@@ -231,7 +300,7 @@ fn runs(app: &App, cx: &mut Cx<App>) -> El {
     let empty = server.runs.as_ref().is_some_and(|runs| {
         runs.runs.is_empty() && runs.workflows.is_empty() && list.answered() == 0
     });
-    if empty {
+    if empty && list.other_run.is_none() {
         let id = server.id.clone();
         let files = Button::new(t_in(app, "workflow definition files", "Definitions", &[]))
             .key("make")
@@ -276,6 +345,9 @@ fn detail(app: &App, cx: &mut Cx<App>, narrow: bool, width: f32) -> El {
     let list = state(app);
     let pane = col().key("workflow-detail").grow(1.0).w(0.0).h_full().min_h(0.0);
     let Some(row) = list.row() else {
+        if list.other_run.is_some() {
+            return pane.child(feed::layer(app, cx, list, narrow, width));
+        }
         return if list.queue && list.runs().is_some() {
             pane.child(clear(app, list))
         } else {
@@ -609,6 +681,9 @@ fn clear(app: &App, list: &Workflows) -> El {
 
 fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     let list = state(app);
+    if list.chat.is_some() {
+        return event.key == Key::Escape && page::back(app, tx);
+    }
     if list.definitions.is_some() || event.mods.cmd || event.mods.ctrl || event.mods.alt {
         return false;
     }

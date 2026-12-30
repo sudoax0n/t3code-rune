@@ -117,6 +117,10 @@ struct Limit {
     passed: bool,
 }
 
+pub(crate) fn snoozed_for_limit(thread: &Thread) -> bool {
+    limit(thread).is_some_and(|limit| limit.snoozed)
+}
+
 fn limit(shell: &Thread) -> Option<Limit> {
     let settled = shell.settled_override.as_deref() == Some("settled");
     let limited = shell.last_error_class.as_deref() == Some("usage_limit");

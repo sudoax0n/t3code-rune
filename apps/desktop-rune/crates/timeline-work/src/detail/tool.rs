@@ -119,20 +119,37 @@ fn linked_thread(app: &App, thread: &ThreadRef, body: &DynamicTool) -> Option<Th
     });
     let given = arguments(&body.input);
     let id = filled(made.or_else(|| given["threadId"].as_str()))?;
-    let environment = filled(given["environmentId"].as_str()).unwrap_or(&thread.environment);
+    let environment = output
+        .and_then(|value| {
+            value["environmentId"]
+                .as_str()
+                .or_else(|| value["structuredContent"]["environmentId"].as_str())
+        })
+        .or_else(|| given["environmentId"].as_str())
+        .and_then(|value| filled(Some(value)))
+        .unwrap_or(&thread.environment);
     let linked = ThreadRef { environment: environment.into(), thread: id.into() };
-    (linked != *thread && app.get::<Store>().thread(&linked).is_some()).then_some(linked)
+    (linked != *thread
+        && (app.get::<Store>().thread(&linked).is_some()
+            || t3_prefs::server::LinkedThreadRequest::new(app, &thread.environment, &linked)
+                .is_some()))
+    .then_some(linked)
 }
 
 fn open_chat(app: &App, open: &Open, thread: ThreadRef) -> El {
     let title = app.get::<Store>().thread(&thread).map(|found| found.title.clone());
+    let via = open.thread.environment.clone();
     Button::new(t(app, "Open chat", &[]))
         .key(format!("{}-chat", open.key))
         .kind(ButtonKind::Outline)
         .size(ButtonSize::Xs)
         .tooltip(title.unwrap_or_default())
         .on_press(move |app: &mut App, tx: &mut Tx| {
-            app.emit(tx, Navigate(Route::Thread(thread.clone())));
+            if let Some(request) = t3_prefs::server::LinkedThreadRequest::new(app, &via, &thread) {
+                app.emit(tx, request);
+            } else {
+                app.emit(tx, Navigate(Route::Thread(thread.clone())));
+            }
         })
         .build(app)
 }

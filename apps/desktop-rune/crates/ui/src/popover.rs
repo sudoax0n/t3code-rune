@@ -100,7 +100,7 @@ impl Popover {
             panel = panel.w(width);
         }
         let panel = FloatingPlacement::new(self.placement).gap(self.gap).apply(panel, anchor);
-        let panel = motion::grow_from_anchor(panel);
+        let panel = panel.transition(motion::overlay());
         show(app, inner, |layer| layer.push(panel));
     }
 }
@@ -110,7 +110,7 @@ impl Popover {
 pub fn float_beside(app: &App, anchor_key: &str, placement: Placement, panel: El) {
     let panel = surface(app, panel, 12.0).modal_exempt(true);
     let panel = FloatingPlacement::new(placement).apply(panel, anchor_key);
-    show(app, Vec::new(), |layer| layer.push(motion::grow_from_anchor(panel)));
+    show(app, Vec::new(), |layer| layer.push(panel.transition(motion::overlay())));
 }
 
 /// Details that open once the pointer rests on `trigger` and stay while it moves onto them.
@@ -133,10 +133,16 @@ pub fn hover_card(
             surface(app, col(), 12.0).key(format!("{key}-card")).padding(12.0).child(content);
         let panel =
             FloatingPlacement::new(placement).gap(6.0).apply(hovers(panel), trigger_key.as_str());
-        let panel = motion::grow_from_anchor(panel);
+        let panel = panel.transition(motion::overlay());
         show(app, inner, |layer| layer.push(panel));
     }
     hovers(trigger.key(trigger_key))
+}
+
+/// Puts away the open [`hover_card`], and one about to open: its trigger was pressed.
+pub fn close_hover_card(app: &mut App) {
+    let ui = app.get_mut::<Ui>();
+    (ui.hovering, ui.hover_card) = (None, None);
 }
 
 /// Opens after a rest, and closes late enough for the pointer to cross from trigger to card.

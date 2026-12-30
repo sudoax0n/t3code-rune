@@ -20,6 +20,8 @@ use crate::toolbar::DeviceFields;
 use crate::web_tabs::{self, WebTabs};
 use crate::{address, history};
 
+pub const MOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[derive(Default)]
 pub struct Browser {
     pub threads: HashMap<ThreadRef, ThreadBrowser>,
@@ -34,6 +36,7 @@ pub struct Browser {
     server_follow: Option<Subscription>,
     pub live: Option<Live>,
     pub web: WebTabs,
+    pub picture: Option<crate::picture::Picture>,
     pub address: TextEdit,
     pub device: DeviceFields,
     pub annotation: Option<Annotation>,
@@ -63,7 +66,9 @@ pub struct ThreadBrowser {
     /// An empty tab nobody has given an address yet. The server only hears of it then.
     pub blank: bool,
     blank_profile: Option<String>,
-    pub opening: bool,
+    pub opening: Option<std::time::Instant>,
+    /// The local source and its destination while moving into the server browser.
+    pub moving: Option<(Session, TabId)>,
     /// Something changed while the list was being fetched.
     outdated: bool,
     /// The list came once, so a tab that was not in it is new.
@@ -97,14 +102,14 @@ impl Browser {
     }
 
     /// The page on screen, when it floats.
-    pub fn float(&self) -> Option<&Float> {
-        self.floats.get(self.over.as_ref()?)
+    pub fn float(&self) -> Option<&TabId> {
+        self.floats.get(self.over.as_ref()?)?.page()
     }
 
     /// The tab on screen, unless that is an empty one.
     pub fn tab(&self) -> Option<&Session> {
         if let Some(float) = self.float() {
-            return self.thread()?.tabs.visible().find(|tab| tab.tab_id == float.tab);
+            return self.thread()?.tabs.visible().find(|tab| &tab.tab_id == float);
         }
         self.thread().filter(|thread| !thread.blank)?.tabs.active()
     }
@@ -154,6 +159,7 @@ pub fn follow(app: &mut App, environment: &EnvironmentId) {
 
 pub fn unfollow(app: &mut App, environment: &EnvironmentId) {
     let browser = browser_mut(app);
+    crate::picture::disconnected(browser, environment);
     browser.follows.remove(environment);
     if browser.shown.as_ref().is_some_and(|thread| thread.environment == *environment) {
         browser.server_follow = None;
@@ -243,7 +249,7 @@ pub fn list(app: &mut App, thread: &ThreadRef) {
 pub fn show(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
     let state = browser_mut(app);
     state.over = None;
-    state.floats.retain(|_, float| float.thread != *thread);
+    state.floats.retain(|_, float| float.thread != *thread || float.page().is_none());
     take_screen(app, thread);
     follow_servers(app, thread);
     sync(app, tx);
@@ -367,7 +373,9 @@ fn configured_urls(app: &App, thread: &ThreadRef) -> Vec<String> {
 
 /// Brings the connection and the address bar in line with the tab that should be on screen.
 pub fn sync(app: &mut App, tx: &mut Tx) {
+    crate::agents::settle(app);
     float::settle(browser_mut(app));
+    crate::picture::settle(browser_mut(app));
     let wanted = browser(app)
         .shown
         .clone()
@@ -382,6 +390,7 @@ pub fn sync(app: &mut App, tx: &mut Tx) {
             live::open(app, tx, thread, tab);
         }
     }
+    crate::capture::settle(app, tx);
     web_tabs::settle(app);
     crate::annotate::settle(app);
     if !browser(app).address.focused {
@@ -507,6 +516,16 @@ pub fn close(app: &mut App, tx: &mut Tx, tab: &TabId) {
     });
 }
 
+/// The system browser needs a forwarded port for the page's remote localhost.
+pub fn outside(app: &App, url: String) -> impl Fn(&mut App, &mut Tx) + use<> {
+    let environment = browser(app).shown.as_ref().map(|thread| thread.environment.clone());
+    move |app, tx| {
+        if let Some(id) = &environment {
+            t3_port_forward::open_link(app, tx, id, &url);
+        }
+    }
+}
+
 /// Opens what the address bar holds in the tab on screen.
 pub fn submit(app: &mut App, tx: &mut Tx) {
     let typed = browser(app).address.text.trim().to_owned();
@@ -528,7 +547,7 @@ pub fn go(app: &mut App, tx: &mut Tx, url: &str) {
     };
     browser_mut(app).address.focused = false;
     if !supported(app, &thread.environment) {
-        t3_ui::open_link(app, tx, url);
+        t3_port_forward::open_link(app, tx, &thread.environment, url);
         reset_address(app);
         return;
     }
@@ -592,9 +611,10 @@ fn open_like(
         return web_tabs::open(app, tx, thread, url, Some(like));
     }
     let entry = browser_mut(app).threads.entry(thread.clone()).or_default();
-    if std::mem::replace(&mut entry.opening, true) {
+    if entry.opening.is_some() {
         return on_failure(app, tx);
     }
+    entry.opening = Some(std::time::Instant::now());
     let mut input = json!({
         "threadId": thread.thread,
         "runtime": "server",
@@ -615,7 +635,7 @@ fn open_like(
     let owner = thread.clone();
     app.call(&thread.environment, "preview.open", input, move |app, tx, reply| {
         let entry = browser_mut(app).threads.entry(owner).or_default();
-        entry.opening = false;
+        entry.opening = None;
         match reply {
             Ok(snapshot) => {
                 entry.tabs.answered(&snapshot, true);

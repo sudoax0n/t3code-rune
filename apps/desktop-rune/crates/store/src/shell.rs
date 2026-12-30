@@ -1,5 +1,6 @@
 //! One environment's projects and threads: the compact shell stream, decoded and applied.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -37,6 +38,7 @@ pub struct Shell {
     pub(crate) label: String,
     loaded: bool,
     stale: bool,
+    pub(crate) synchronized: bool,
     error: Option<String>,
     sequence: u64,
     event_log: Option<Id>,
@@ -48,6 +50,7 @@ pub struct Shell {
     shown: BTreeMap<Id, Arc<Thread>>,
     archived: Option<BTreeMap<Id, Arc<Thread>>>,
     overlays: Vec<Overlay>,
+    children: OnceCell<BTreeMap<Id, Vec<Id>>>,
     /// Only these children can raise a request on an ancestor.
     asking: BTreeSet<Id>,
     pub(crate) child_requests: BTreeMap<Id, ChildRequest>,
@@ -79,14 +82,21 @@ pub(crate) struct Snapshot {
     resolved_roots: Option<Vec<String>>,
 }
 
-/// A shell as it is kept on disk: a snapshot like the server's, which [`ShellEvent`] reads.
-#[derive(Serialize)]
-#[serde(tag = "kind", rename = "snapshot")]
+// An explicit field keeps the on-disk format while letting serde stream the rows
+// directly into their final types without buffering an internally tagged enum.
+#[derive(Serialize, Deserialize)]
+enum SavedKind {
+    #[serde(rename = "snapshot")]
+    Snapshot,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(crate) struct SavedShell {
+    kind: SavedKind,
     snapshot: SavedRows,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SavedRows {
     snapshot_sequence: u64,
@@ -108,6 +118,20 @@ fn without_nulls<S: Serializer>(threads: &[Arc<Thread>], to: S) -> Result<S::Ok,
 }
 
 impl SavedShell {
+    pub(crate) fn into_event(self) -> ShellEvent {
+        let rows = self.snapshot;
+        let mut asking = BTreeSet::new();
+        let threads = index_threads(rows.threads.into_iter(), &mut asking);
+        ShellEvent::Snapshot(Box::new(Snapshot {
+            sequence: rows.snapshot_sequence,
+            event_log: rows.event_log_id,
+            projects: rows.projects.into_iter().map(Arc::unwrap_or_clone).collect(),
+            threads,
+            asking,
+            resolved_roots: None,
+        }))
+    }
+
     pub(crate) fn thread_ids(&self) -> impl Iterator<Item = &Id> {
         self.snapshot.threads.iter().map(|thread| &thread.id)
     }
@@ -122,6 +146,23 @@ pub(crate) enum Applied {
 
 pub(crate) fn subscribe_payload() -> Value {
     json!({ "requestCompletionMarker": true, "compactShell": true, "acceptShellDeltas": true })
+}
+
+fn index_threads(
+    threads: impl Iterator<Item = Arc<Thread>>,
+    asking: &mut BTreeSet<Id>,
+) -> BTreeMap<Id, Arc<Thread>> {
+    threads
+        .map(|mut thread| {
+            let row = Arc::make_mut(&mut thread);
+            row.revision = next_revision();
+            set_refusal(row, None);
+            if asking_child(row) {
+                asking.insert(row.id.clone());
+            }
+            (row.id.clone(), thread)
+        })
+        .collect()
 }
 
 impl ShellEvent {
@@ -141,17 +182,8 @@ impl ShellEvent {
                 let threads = if resolved_roots.is_some() {
                     BTreeMap::new()
                 } else {
-                    rows(snapshot, "threads")
-                        .filter_map(read_thread)
-                        .map(|mut row| {
-                            row.revision = next_revision();
-                            set_refusal(&mut row, None);
-                            if asking_child(&row) {
-                                asking.insert(row.id.clone());
-                            }
-                            (row.id.clone(), Arc::new(row))
-                        })
-                        .collect()
+                    let threads = rows(snapshot, "threads").filter_map(read_thread).map(Arc::new);
+                    index_threads(threads, &mut asking)
                 };
                 Self::Snapshot(Box::new(Snapshot {
                     sequence: snapshot.get("snapshotSequence").and_then(Value::as_u64).unwrap_or(0),
@@ -308,6 +340,11 @@ impl Shell {
         self.stale
     }
 
+    /// The current subscription has delivered its initial projects and caught up with changes.
+    pub fn is_synchronized(&self) -> bool {
+        self.synchronized
+    }
+
     /// Why the server refused to send its projects and threads.
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
@@ -332,6 +369,18 @@ impl Shell {
         self.projects.values()
     }
 
+    /// A previous command's reply can beat the shell update. Include those accepted
+    /// changes in the replay check, but never the queued change itself.
+    pub(crate) fn confirmed(&self, id: &str) -> Option<Arc<Thread>> {
+        let mut row = self.threads.get(id)?.clone();
+        for overlay in &self.overlays {
+            if overlay.sequence.is_some() && &*overlay.thread == id {
+                (overlay.change)(Arc::make_mut(&mut row), overlay.made, true);
+            }
+        }
+        Some(row)
+    }
+
     /// A thread as it should be shown: changes on their way to the server are already in it.
     /// Finds archived threads too once [`crate::load_archived`] has run.
     pub fn thread(&self, id: &str) -> Option<&Arc<Thread>> {
@@ -346,6 +395,26 @@ impl Shell {
     /// `archived_at` set until the server drops it.
     pub fn threads(&self) -> impl ExactSizeIterator<Item = &Arc<Thread>> {
         self.threads.iter().map(|(id, thread)| self.shown.get(id).unwrap_or(thread))
+    }
+
+    /// Share the scan across the requests view, thread details and recursive agent lists.
+    pub(crate) fn children(&self, parent: &str) -> Vec<&Arc<Thread>> {
+        let index = self.children.get_or_init(|| {
+            let mut index = BTreeMap::<Id, Vec<Id>>::new();
+            for thread in self.threads() {
+                if let Some(parent) = &thread.lineage.parent_thread_id
+                    && !thread.is_archived()
+                {
+                    index.entry(parent.clone()).or_default().push(thread.id.clone());
+                }
+            }
+            index
+        });
+        let Some(ids) = index.get(parent) else { return Vec::new() };
+        let mut children: Vec<_> = ids.iter().filter_map(|id| self.thread(id)).collect();
+        children
+            .sort_unstable_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        children
     }
 
     /// None until [`crate::load_archived`] has run.
@@ -392,7 +461,11 @@ impl Shell {
                 *changed = true;
                 return Applied::Yes;
             }
-            ShellEvent::Synchronized | ShellEvent::SnapshotRequired => return Applied::Yes,
+            ShellEvent::Synchronized => {
+                self.synchronized = self.loaded && !self.stale;
+                return Applied::Yes;
+            }
+            ShellEvent::SnapshotRequired => return Applied::Resync,
             ShellEvent::Cursor(_) => {}
             ShellEvent::Project(_, mut project) => {
                 self.keep_repository(&mut project);
@@ -450,6 +523,7 @@ impl Shell {
             }
             return;
         }
+        self.synchronized = false;
         let same_log = self.event_log == snapshot.event_log;
         let mut projects = std::mem::take(&mut self.projects);
         for mut next in snapshot.projects {
@@ -497,6 +571,7 @@ impl Shell {
     /// Without the changes that are still on their way to the server.
     pub(crate) fn to_saved(&self) -> SavedShell {
         SavedShell {
+            kind: SavedKind::Snapshot,
             snapshot: SavedRows {
                 snapshot_sequence: self.sequence,
                 event_log_id: self.event_log.clone(),
@@ -513,6 +588,7 @@ impl Shell {
 
     pub(crate) fn set_stale(&mut self) {
         self.stale = true;
+        self.synchronized = false;
         self.revision = next_revision();
     }
 
@@ -561,6 +637,8 @@ impl Shell {
     }
 
     fn settle_overlays(&mut self) {
+        // Both server changes and optimistic edits can move or archive a child.
+        self.children.take();
         self.overlays.retain(|it| it.sequence.is_none_or(|sequence| sequence > self.sequence));
         self.revision = next_revision();
         let mut before = std::mem::take(&mut self.shown);

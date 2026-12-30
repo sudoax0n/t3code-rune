@@ -3,7 +3,7 @@
 use rune::{Color, El, ScrollSpec, Span, TextStyle, col, row, text};
 use rune_kit::ScrollBar;
 use rune_kit::syntax::Highlighter;
-use t3_core::intent::{OpenPanel, Panel};
+use t3_core::intent::OpenFileLink;
 use t3_core::{App, ThreadRef};
 use t3_prefs::{client, t};
 use t3_settings_appearance::library::syntax_theme;
@@ -81,7 +81,7 @@ pub fn show_more(app: &App, key: &str) -> El {
     ))
 }
 
-/// A file's name after its quiet folder. Pressing it opens the file beside the chat.
+/// A file's name after its quiet folder. Pressing it follows the chat file link preference.
 pub fn file_link(
     app: &App,
     thread: &ThreadRef,
@@ -115,8 +115,7 @@ pub fn file_link(
         .cursor(rune::Cursor::Pointer)
         .hover_group()
         .on_press(move |app: &mut App, tx: &mut rune::Tx| {
-            let panel = Panel::File { path: target.clone(), line };
-            app.emit(tx, OpenPanel { thread: thread.clone(), panel });
+            app.emit(tx, OpenFileLink { thread: thread.clone(), path: target.clone(), line });
         })
         .child(t3_ui::file_icon(path, 14.0))
         .child(rune::rich(shown, spans).font(font::SMALL).truncate().shrink())

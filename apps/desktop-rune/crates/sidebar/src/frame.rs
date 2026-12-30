@@ -46,7 +46,6 @@ pub fn is_shown(app: &App) -> bool {
 
 /// Puts `content` in the pane. `over` floats above everything, placed from the window's corner.
 pub fn view(app: &App, cx: &Cx<App>, content: El, over: Option<El>) -> El {
-    let c = &app.colors;
     let frame = &app.get::<Sidebar>().frame;
     let max = (cx.window_width() - CONTENT).max(MIN);
     let width = frame.width.clamp(MIN, max);
@@ -65,7 +64,7 @@ pub fn view(app: &App, cx: &Cx<App>, content: El, over: Option<El>) -> El {
         .w(width)
         .offset(if open || peeking { 0.0 } else { -width }, 0.0)
         .offset_motion(motion::LAYOUT)
-        .fill(c.canvas)
+        .fill(t3_sidebar_chrome::ground(app))
         .on_hover_change(hover)
         .child(content)
         .child(edge.pin(None, Some(0.0), Some(0.0), Some(0.0)));

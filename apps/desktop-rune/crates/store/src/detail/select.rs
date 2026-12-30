@@ -1,5 +1,6 @@
 //! What the header, timeline and composer ask of an open thread.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::ThreadDetail;
@@ -163,9 +164,30 @@ impl ThreadDetail {
     /// The size of the conversation as last measured.
     pub fn context_usage(&self) -> Option<&ContextUsage> {
         let thread = self.provider_thread()?;
-        let turns = self.provider_turns.iter().filter(|turn| turn.provider_thread_id == thread.id);
-        let latest = turns.filter(|turn| turn.token_usage.is_some()).max_by_key(|it| it.ordinal);
-        latest.and_then(|turn| turn.token_usage.as_ref()).or(thread.context_usage.as_ref())
+        // Rollback hides the run's messages but keeps the provider's usage reports.
+        let rolled_back: HashSet<_> = self
+            .runs
+            .iter()
+            .filter(|run| run.status == Status::RolledBack)
+            .map(|run| &run.id)
+            .collect();
+        let mut discarded = HashSet::new();
+        if !rolled_back.is_empty() {
+            discarded.extend(
+                self.attempts
+                    .iter()
+                    .filter(|attempt| rolled_back.contains(&attempt.run_id))
+                    .map(|attempt| &attempt.id),
+            );
+        }
+        self.provider_turns
+            .iter()
+            .filter(|turn| turn.provider_thread_id == thread.id)
+            .filter(|turn| turn.run_attempt_id.as_ref().is_none_or(|id| !discarded.contains(id)))
+            .filter_map(|turn| Some((turn.token_usage.as_ref()?, turn.ordinal)))
+            .max_by_key(|(usage, ordinal)| (usage.updated_at, *ordinal))
+            .map(|(usage, _)| usage)
+            .or(thread.context_usage.as_ref())
     }
 
     /// The checkpoint a run left behind.

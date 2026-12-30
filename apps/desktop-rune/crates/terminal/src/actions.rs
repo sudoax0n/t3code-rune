@@ -24,7 +24,7 @@ pub fn focus(app: &App, tx: &mut Tx, place: &Place) {
 
 /// The surface the keyboard is in, or the current thread's drawer.
 fn here(app: &App, tx: &Tx) -> Option<Place> {
-    let thread = state::current_thread(app)?;
+    let thread = app.workspace_thread()?;
     let panel = tx.focus_within(Surface::Panel.name());
     Some(if panel { Place::panel(&thread) } else { Place::drawer(&thread) })
 }
@@ -34,8 +34,7 @@ pub fn focused(_app: &App, tx: &Tx) -> bool {
 }
 
 pub fn drawer_open(app: &App) -> bool {
-    state::current_thread(app)
-        .is_some_and(|thread| state::layout(app, &Place::drawer(&thread)).open)
+    app.workspace_thread().is_some_and(|thread| state::layout(app, &Place::drawer(&thread)).open)
 }
 
 pub fn open(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
@@ -48,7 +47,7 @@ pub fn open(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
 }
 
 pub fn toggle(app: &mut App, tx: &mut Tx) {
-    let Some(thread) = state::current_thread(app) else { return };
+    let Some(thread) = app.workspace_thread() else { return };
     let place = Place::drawer(&thread);
     if state::layout(app, &place).open {
         hide(app, tx, &place);
@@ -116,21 +115,52 @@ pub fn request_close(app: &mut App, tx: &mut Tx, key: &Key) {
 pub fn close(app: &mut App, tx: &mut Tx, key: &Key) {
     let place = state::place_of(app, key);
     let had_focus = tx.focus_within(place.surface.name()) || tx.focused().is_none();
+    // A draft's last shell keeps it in the sidebar until the server confirms the close.
+    let draft = t3_branch::draft(app, &key.thread).is_some();
+    if state::is_closing(app, key) {
+        return;
+    }
     state::closing(app, key);
+    if !draft {
+        forget(app, key);
+        if had_focus && state::layout(app, &place).open {
+            focus(app, tx, &place);
+        }
+    }
+    let mut payload = key.payload();
+    payload["deleteHistory"] = json!(true);
+    let for_reply = key.clone();
+    app.call(&key.thread.environment, "terminal.close", payload, move |app, tx, result| {
+        state::closed(app, &for_reply, result.is_ok());
+        if draft {
+            match result {
+                Ok(_) => {
+                    let focused = tx.focus_within(&for_reply.element());
+                    forget(app, &for_reply);
+                    if focused && state::layout(app, &place).open {
+                        focus(app, tx, &place);
+                    }
+                }
+                Err(error) => {
+                    let title = t(app, "Could not close terminal", &[]);
+                    t3_ui::toast(
+                        app,
+                        tx,
+                        t3_ui::Toast::error(title).description(error.to_string()),
+                    );
+                }
+            }
+        }
+    });
+}
+
+pub fn forget(app: &mut App, key: &Key) {
+    let place = state::place_of(app, key);
     state::change(app, &place, |layout| layout.remove(&key.id));
     let terminals = app.get_mut::<Terminals>();
     terminals.sessions.remove(key);
     if terminals.find.as_ref().is_some_and(|find| find.key == *key) {
         terminals.find = None;
-    }
-    let mut payload = key.payload();
-    payload["deleteHistory"] = json!(true);
-    let for_reply = key.clone();
-    app.call(&key.thread.environment, "terminal.close", payload, move |app, _, result| {
-        state::closed(app, &for_reply, result.is_ok());
-    });
-    if had_focus && state::layout(app, &place).open {
-        focus(app, tx, &place);
     }
 }
 

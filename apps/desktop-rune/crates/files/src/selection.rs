@@ -63,6 +63,17 @@ impl Selection {
         *self = Self::default();
     }
 
+    /// Downloads skip folders, but still include selected files inside them.
+    pub fn files(&self, rows: &[Row]) -> Vec<Path> {
+        if self.paths.is_empty() {
+            return Vec::new();
+        }
+        entry_rows(rows)
+            .filter(|row| !row.is_folder() && self.contains(&row.path))
+            .map(|row| row.path.clone())
+            .collect()
+    }
+
     /// The selected rows in order, leaving out what is inside another selected folder, so an
     /// action never reaches a file twice.
     pub fn roots<'a>(&self, rows: &'a [Row]) -> Vec<&'a Row> {
@@ -125,6 +136,17 @@ mod tests {
         assert_eq!(selected(&selection, &rows), ["b", "c", "d"]);
         selection.extend(&rows, "a".into());
         assert_eq!(selected(&selection, &rows), ["a", "b"]);
+    }
+
+    #[test]
+    fn downloads_include_selected_children_but_no_folders() {
+        let mut tree = tree(&[("", &["src/", "z"]), ("src", &["a", "b"])]);
+        tree.open.insert("src".into());
+        let rows = tree.rows(None);
+        let mut selection = Selection::default();
+        selection.all(&rows);
+        selection.toggle("src/b".into());
+        assert_eq!(selection.files(&rows), vec![Path::from("src/a"), "z".into()]);
     }
 
     #[test]

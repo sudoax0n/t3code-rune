@@ -1,6 +1,8 @@
 //! A stand-in for the T3 server and its device hub on a loopback port: the RPC methods the panel
 //! calls, and generated H.264 in the framing serve-sim and serve-emu use. It never touches a device.
 
+mod peer;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -20,6 +22,8 @@ pub struct Fake {
     pub heard: Mutex<Vec<String>>,
     /// Answers `/stream.avcc` with this status instead of video.
     pub refuse: Mutex<Option<(u16, String)>>,
+    pub webrtc: Mutex<Option<Value>>,
+    session: Mutex<Option<uuid::Uuid>>,
     /// How many frames each feed sends before it goes quiet.
     pub frames: usize,
 }
@@ -31,6 +35,8 @@ pub fn start(state: Value, frames: usize) -> Arc<Fake> {
         state: Mutex::new(state),
         heard: Mutex::default(),
         refuse: Mutex::default(),
+        webrtc: Mutex::default(),
+        session: Mutex::default(),
         frames,
     });
     let server = Arc::clone(&fake);
@@ -62,15 +68,24 @@ impl Fake {
             return respond(&mut stream, 401, "text/plain", b"");
         }
         if request.to_lowercase().contains("upgrade: websocket") {
+            if path.contains("video=0") && self.state.lock().unwrap()["stallInput"] == true {
+                self.hear("waiting for upgrade");
+                let _ = std::io::copy(&mut stream, &mut std::io::sink());
+                return;
+            }
             let Ok(socket) = tungstenite::accept(stream) else { return };
             if path.contains("serve-sim") {
                 self.sim_input(socket);
             } else if path.contains("serve-emu") {
-                self.emulator(socket);
+                self.hear(&path);
+                self.emulator(socket, path.contains("video=0"));
             } else {
                 self.rpc(socket);
             }
             return;
+        }
+        if path.contains("/webrtc/") {
+            return self.signal(&mut stream, &request, &path);
         }
         // Take the request off the socket, so closing it does not reset the connection.
         let _ = stream.read(&mut head);
@@ -85,7 +100,18 @@ impl Fake {
             if let Some((status, body)) = self.refuse.lock().unwrap().clone() {
                 return respond(stream, status, "application/json", body.as_bytes());
             }
+            if self.webrtc.lock().unwrap().is_some() {
+                return respond(
+                    stream,
+                    409,
+                    "application/json",
+                    br#"{"error":"stream_transport_locked","transport":"webrtc"}"#,
+                );
+            }
             self.sim_video(stream);
+        } else if path.contains("/api?device=") {
+            let field = if path.contains("serve-sim") { "streamSettings" } else { "stream" };
+            json(stream, json!({(field): *self.webrtc.lock().unwrap()}));
         } else if path.contains("/api/screenshot") {
             self.hear("screenshot");
             let rgb = picture(0, 360, 780);
@@ -177,9 +203,9 @@ impl Fake {
         }
     }
 
-    fn emulator(&self, mut socket: WebSocket<TcpStream>) {
+    fn emulator(&self, mut socket: WebSocket<TcpStream>, input_only: bool) {
         let mut film = Film::new(360, 800);
-        for frame in 0..self.frames {
+        for frame in 0..if input_only { 0 } else { self.frames } {
             let (key, unit) = film.frame(frame);
             let mut packet = 0x5345_4d55u32.to_be_bytes().to_vec();
             packet.extend([1, u8::from(key), 0, 0]);

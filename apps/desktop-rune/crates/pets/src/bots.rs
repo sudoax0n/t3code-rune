@@ -4,9 +4,8 @@ use std::collections::HashMap;
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use t3_core::intent::Connected;
 use t3_core::{App, EnvironmentId, StreamEvent, Subscription};
-use t3_prefs::server::{self, ServerSettingsChanged};
+use t3_settings_connections::bots as access;
 use t3_store::Id;
 
 use crate::publisher;
@@ -78,9 +77,7 @@ pub fn entries(app: &App) -> Vec<Entry> {
     let homes = &app.get::<Bots>().homes;
     let mut environments: Vec<_> = homes.keys().collect();
     environments.sort();
-    let on = environments
-        .into_iter()
-        .filter(|id| homes[*id].made_up || server::settings(app, id).bots_enabled);
+    let on = environments.into_iter().filter(|id| homes[*id].made_up || access::enabled(app, id));
     on.flat_map(|id| homes[id].bots().map(|bot| Entry { environment: id.clone(), bot })).collect()
 }
 
@@ -90,11 +87,13 @@ pub fn home<'a>(app: &'a App, environment: &str) -> Option<&'a Home> {
 
 pub fn register(app: &mut App) {
     app.insert(Bots::default());
-    app.on::<Connected>(|app, _, Connected(environment)| {
-        at(app, environment).streams.clear();
-        follow(app, environment);
+    access::on_change(app, |app, tx, environment| {
+        if access::enabled(app, environment) {
+            follow(app, environment);
+        } else if app.get_mut::<Bots>().homes.remove(environment).is_some() {
+            publisher::refresh(app, tx);
+        }
     });
-    app.on::<ServerSettingsChanged>(|app, _, changed| follow(app, &changed.environment));
     let connected: Vec<_> = app.environments.keys().cloned().collect();
     for environment in connected {
         follow(app, &environment);
@@ -121,6 +120,9 @@ fn latest(
     app.subscribe(environment, method, payload, move |app, tx, event| {
         let StreamEvent::Values(mut values) = event else { return };
         let Some(value) = values.pop() else { return };
+        if !access::enabled(app, &home) {
+            return;
+        }
         take(app, &home, value);
         publisher::refresh(app, tx);
     })
@@ -132,8 +134,7 @@ fn at<'a>(app: &'a mut App, environment: &EnvironmentId) -> &'a mut Home {
 
 /// Only where bots are on, which T3 Code's own server does not have.
 fn follow(app: &mut App, environment: &EnvironmentId) {
-    let on = server::settings(app, environment).bots_enabled;
-    if !on || !at(app, environment).streams.is_empty() {
+    if !access::enabled(app, environment) || !at(app, environment).streams.is_empty() {
         return;
     }
     let stream = |method, take| latest(app, environment, method, json!({}), take);
@@ -160,7 +161,6 @@ fn follow(app: &mut App, environment: &EnvironmentId) {
             }
         }),
     ];
-    // A new connection starts every stream over; what they last said stays until then.
     let home = at(app, environment);
     home.streams = streams.into_iter().flatten().collect();
     home.drawn = None;
@@ -184,7 +184,9 @@ fn read_pets(app: &App, environment: &EnvironmentId) {
     let home = environment.clone();
     app.call(environment, "botPets.list", json!({}), move |app, tx, result| {
         let pets = result.ok().and_then(|value| serde_json::from_value(value).ok());
-        if let Some(pets) = pets {
+        if let Some(pets) = pets
+            && access::enabled(app, &home)
+        {
             at(app, &home).pets = pets;
             publisher::refresh(app, tx);
         }
@@ -230,4 +232,27 @@ pub fn set_fixture(app: &mut App, environment: &EnvironmentId, bots: Value, card
     home.bots = list(&mut bots, "bots").unwrap_or_default();
     let thread = home.bots.iter().find(|bot| bot.pending_oks > 0).map(|bot| bot.thread_id.clone());
     home.cards = thread.map(|id| (id, list(&mut cards, "cards").unwrap_or_default(), None));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnecting_without_bot_support_discards_the_pet_and_its_streams() {
+        let mut app = App::default();
+        let tx = &mut rune::Tx::default();
+        let server = EnvironmentId::from("home");
+        let dir = std::env::temp_dir().join(format!("pet-reconnect-{}", std::process::id()));
+        t3_prefs::register_in(&mut app, &dir);
+        crate::register(&mut app);
+        t3_prefs::client::update(&mut app, tx, |settings| settings.desktop_pets_enabled = true);
+        set_fixture(&mut app, &server, json!([{"id":"pet"}]), json!([]));
+        assert_eq!(entries(&app).len(), 1);
+        app.emit(tx, t3_core::intent::Connected(server.clone()));
+        assert!(home(&app, &server).is_none());
+        assert!(entries(&app).is_empty());
+        t3_prefs::flush(&app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

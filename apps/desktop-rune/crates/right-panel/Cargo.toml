@@ -24,6 +24,7 @@ t3-settings-system = { path = "../settings-system" }
 t3-device = { path = "../device" }
 t3-terminal = { path = "../terminal" }
 t3-pr-detail = { path = "../pr-detail" }
+t3-pr-list = { path = "../pr-list" }
 t3-issues = { path = "../issues" }
 t3-thread-details = { path = "../thread-details" }
 t3-popout = { path = "../popout" }

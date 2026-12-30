@@ -67,7 +67,7 @@ fn watchers(app: &App, place: &Place) -> El {
     watchers
 }
 
-fn watch(environment: &EnvironmentId, cwd: &str) -> El {
+pub fn watch(environment: &EnvironmentId, cwd: &str) -> El {
     let (on, off) = ((environment.clone(), cwd.to_owned()), (environment.clone(), cwd.to_owned()));
     el().key(format!("watch:{environment}:{cwd}"))
         .on_mount(move |app: &mut App, tx: &mut Tx| {
@@ -136,6 +136,11 @@ fn ink(app: &App, part: El, open: bool) -> El {
 fn summary(app: &App, place: &Place, branch: Option<El>, open: bool) -> El {
     let c = &app.colors;
     let say = |words: String| ink(app, text(words).font(font::SMALL_MEDIUM), open);
+    if let Some(target) = crate::pending_machine(app, place.thread) {
+        let label = machine_label(app, target);
+        let words = t(app, "Switching to {machine}…", &[("machine", label.as_str().into())]);
+        return row().shrink().gap(6.0).items_center().child(say(words).truncate().shrink());
+    }
     let title = place.project.title.to_string();
     // The names give way first, never the pictures.
     let mut whole = row()

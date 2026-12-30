@@ -39,12 +39,13 @@ pub enum Recording {
 
 pub struct Live {
     pub device: Device,
+    views: usize,
     pub kind: HostKind,
     hub: Hub,
     /// Keeps the last frame while the stream reconnects.
     pub pixels: Pixels,
     stream: Option<Stream>,
-    /// Counts streams, so events still on their way from an old one are ignored.
+    /// Unique across panel remounts, so a late event cannot change the next device.
     generation: u64,
     pub status: Status,
     pub framed: bool,
@@ -128,6 +129,10 @@ pub fn live_mut<'a>(app: &'a mut App, thread: &ThreadRef) -> Option<&'a mut Live
 /// Runs when a thread's active device appears on screen.
 pub fn start(app: &mut App, thread: &ThreadRef) {
     let Some(device) = state::active(app, thread).cloned() else { return };
+    if let Some(live) = live_mut(app, thread).filter(|live| live.device.is(&device.key())) {
+        live.views += 1;
+        return;
+    }
     let Some(server) = app.environments.get(&thread.environment) else { return };
     let service = &state::environment(app, &thread.environment).expect("it has a device").state;
     let kind = service.host(&device.host_id).map(|host| host.kind).unwrap_or_default();
@@ -145,6 +150,7 @@ pub fn start(app: &mut App, thread: &ThreadRef) {
         wire: if leased || device.platform == Platform::Ios { Wire::Sim } else { Wire::Emu },
     };
     let live = Live {
+        views: 1,
         kind,
         hub,
         pixels: Pixels::new(),
@@ -186,19 +192,36 @@ pub fn start(app: &mut App, thread: &ThreadRef) {
     }
 }
 
-/// Runs when the device leaves the screen, which can be after the next one has started.
+/// Rune unmounts the old view before mounting the new one. Give a panel or
+/// floating player taking over this device the rest of the frame to claim it.
 pub fn end(app: &mut App, thread: &ThreadRef, device: &DeviceKey) {
-    if live(app, thread).is_some_and(|live| live.device.is(device)) {
-        app.get_mut::<Devices>().live.remove(thread);
+    let Some(view) = live_mut(app, thread).filter(|live| live.device.is(device)) else { return };
+    view.views -= 1;
+    if view.views != 0 {
+        return;
     }
+    let Some(handle) = app.handle.clone() else {
+        app.get_mut::<Devices>().live.remove(thread);
+        return;
+    };
+    let thread = thread.clone();
+    handle.update(move |app: &mut App, _: &mut Tx| {
+        if live(app, &thread).is_some_and(|live| live.views == 0) {
+            app.get_mut::<Devices>().live.remove(&thread);
+        }
+    });
 }
 
 /// Opens the stream, or opens it again after it failed.
 pub fn connect(app: &mut App, thread: &ThreadRef) {
     let Some(handle) = app.handle.clone() else { return };
-    let Some(live) = live_mut(app, thread) else { return };
-    live.generation += 1;
+    // A replaced device can still have decoder callbacks queued for this thread.
+    let devices = app.get_mut::<Devices>();
+    let Some(live) = devices.live.get_mut(thread) else { return };
+    devices.next_stream += 1;
+    live.generation = devices.next_stream;
     live.status = Status::Connecting;
+    live.recording = Recording::Off;
     live.framed = false;
     live.input = false;
     live.input_detail = None;
@@ -228,8 +251,10 @@ fn current<'a>(app: &'a mut App, thread: &ThreadRef, generation: u64) -> Option<
 /// Ends every stream on screen.
 pub fn codec_off(app: &mut App) {
     for live in app.get_mut::<Devices>().live.values_mut() {
-        live.generation += 1;
+        live.generation = 0;
+        live.recording = Recording::Off;
         live.stream = None;
+        live.recording = Recording::Off;
         live.input = false;
         live.status = Status::Failed(CODEC_OFF.into());
     }
@@ -257,7 +282,10 @@ fn open(app: &mut App, thread: &ThreadRef, generation: u64) {
 fn hear(app: &mut App, tx: &mut Tx, thread: &ThreadRef, generation: u64, event: Event) {
     // The recording is the person's even if they have left the device since.
     if let Event::Recorded(result) = event {
-        return recorded(app, tx, thread, result);
+        if let Some(live) = current(app, thread, generation) {
+            live.recording = Recording::Off;
+        }
+        return recorded(app, tx, result);
     }
     let Some(live) = current(app, thread, generation) else {
         return tx.live_only();
@@ -268,7 +296,7 @@ fn hear(app: &mut App, tx: &mut Tx, thread: &ThreadRef, generation: u64, event: 
             live.waiting = false;
             let of = thread.clone();
             t3_ui::after(app, Duration::from_secs(2), move |app, _| {
-                if let Some(live) = live_mut(app, &of) {
+                if let Some(live) = current(app, &of, generation) {
                     live.waiting = live.status == Status::Connecting;
                 }
             });
@@ -355,13 +383,14 @@ pub fn wheel(app: &mut App, thread: &ThreadRef, size: [f32; 2], event: &WheelEve
         // The finger ran off the edge. The next step presses again at the pointer.
         return lift_wheel(live);
     }
+    let generation = live.generation;
     let turn = next.turn;
     live.send(Input::Touch(Touch::Move, next.x, next.y));
     live.wheel = Some(next);
     let of = thread.clone();
     t3_ui::after(app, WHEEL_REST, move |app, tx| {
         tx.live_only();
-        if let Some(live) = live_mut(app, &of)
+        if let Some(live) = current(app, &of, generation)
             && live.wheel.as_ref().is_some_and(|wheel| wheel.turn == turn)
         {
             lift_wheel(live);
@@ -390,8 +419,9 @@ pub fn key(app: &mut App, thread: &ThreadRef, event: &PhysicalInput, tx: &mut Tx
             if (mods.ctrl && *key == K::KeyV) || (mods.shift && *key == K::Insert) {
                 if live.hub.wire == Wire::Emu {
                     let of = thread.clone();
+                    let generation = live.generation;
                     tx.read_clipboard(move |app: &mut App, content, _| {
-                        if let Some(live) = live_mut(app, &of)
+                        if let Some(live) = current(app, &of, generation)
                             && !content.text().is_empty()
                         {
                             live.send(Input::Text(content.text().to_owned()));
@@ -461,6 +491,7 @@ pub fn screenshot(app: &mut App, thread: &ThreadRef) {
     live.capturing = true;
     live.capture_error = None;
     let (hub, name, of) = (live.hub.clone(), file_name(&live.device, "png"), thread.clone());
+    let key = live.device.key();
     let capture = move || {
         let failed = || "Screenshot capture failed. Try again.".to_owned();
         let agent = net::agent(Duration::from_secs(20));
@@ -478,7 +509,7 @@ pub fn screenshot(app: &mut App, thread: &ThreadRef) {
         Ok(image)
     };
     background(app, capture, move |app, tx, result| {
-        let live = live_mut(app, &of);
+        let live = live_mut(app, &of).filter(|live| live.device.is(&key));
         match result {
             Ok(image) => {
                 if let Some(live) = live {
@@ -510,12 +541,15 @@ pub fn record(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
         return;
     }
     let (name, of) = (file_name(&live.device, "mp4"), thread.clone());
+    let generation = live.generation;
     let title = t(app, "Record screen", &[]);
-    t3_ui::choose_save_path(tx, &title, &name, move |app, path, _| record_to(app, &of, path));
+    t3_ui::choose_save_path(tx, &title, &name, move |app, path, _| {
+        record_to(app, &of, generation, path)
+    });
 }
 
-fn record_to(app: &mut App, thread: &ThreadRef, path: PathBuf) {
-    if let Some(live) = live_mut(app, thread)
+fn record_to(app: &mut App, thread: &ThreadRef, generation: u64, path: PathBuf) {
+    if let Some(live) = current(app, thread, generation)
         && let Some(stream) = &live.stream
     {
         stream.record(path);
@@ -524,10 +558,7 @@ fn record_to(app: &mut App, thread: &ThreadRef, path: PathBuf) {
     }
 }
 
-fn recorded(app: &mut App, tx: &mut Tx, thread: &ThreadRef, result: Result<PathBuf, String>) {
-    if let Some(live) = live_mut(app, thread) {
-        live.recording = Recording::Off;
-    }
+fn recorded(app: &mut App, tx: &mut Tx, result: Result<PathBuf, String>) {
     let toast = match result {
         Ok(path) => {
             Toast::success(t(app, "Recording saved", &[])).description(path.display().to_string())
@@ -592,10 +623,12 @@ fn to_live(
     apply: fn(&mut Live, Value),
 ) -> Option<impl Fn(Value) + Send + 'static> {
     let (handle, of) = (app.handle.clone()?, thread.clone());
+    let key = live(app, thread)?.device.key();
     Some(move |value| {
         let of = of.clone();
+        let key = key.clone();
         handle.update(move |app: &mut App, _: &mut Tx| {
-            if let Some(live) = live_mut(app, &of) {
+            if let Some(live) = live_mut(app, &of).filter(|live| live.device.is(&key)) {
                 apply(live, value);
             }
         });
@@ -651,10 +684,11 @@ fn read_fold(app: &mut App, thread: &ThreadRef) {
         return;
     };
     let (hub, of) = (live.hub.clone(), thread.clone());
+    let generation = live.generation;
     let read =
         move || hub.get_json(&net::agent(Duration::from_secs(12)), "/api/fold?device={device}");
     background(app, read, move |app, _, answer| {
-        if let (Some(live), Some(answer)) = (live_mut(app, &of), answer) {
+        if let (Some(live), Some(answer)) = (current(app, &of, generation), answer) {
             live.folded = folded(&answer);
         }
     });
@@ -665,6 +699,7 @@ pub fn fold(app: &mut App, thread: &ThreadRef, close: bool) {
     live.folding = true;
     live.controls_error = None;
     let (hub, of) = (live.hub.clone(), thread.clone());
+    let key = live.device.key();
     let send = move || {
         let body = json!({ "posture": if close { "closed" } else { "opened" } });
         let agent = net::agent(Duration::from_secs(12));
@@ -676,7 +711,7 @@ pub fn fold(app: &mut App, thread: &ThreadRef, close: bool) {
         }
     };
     background(app, send, move |app, _, folded| {
-        let Some(live) = live_mut(app, &of) else { return };
+        let Some(live) = live_mut(app, &of).filter(|live| live.device.is(&key)) else { return };
         live.folding = false;
         match folded {
             Some(folded) => live.folded = Some(folded),

@@ -5,7 +5,7 @@ use rune::{El, LiveRegion, Tx, col, row, text};
 use rune_kit::Placement;
 use t3_core::App;
 use t3_desktop::{UpdateStatus, updates};
-use t3_prefs::{now_ms, t};
+use t3_prefs::{Arg, now_ms, t};
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, Popover, font, icon, text_button};
 
 use crate::progress::{Capsule, Local, Phase, Row, Run, Status, seconds_until};
@@ -85,7 +85,7 @@ fn label(app: &App, capsule: &Capsule) -> String {
             t(app, "{done} of {total} updated", &args)
         }
         Capsule::Downloading => match percent(app) {
-            Some(percent) => t(app, "Downloading {percent}%", &[("percent", percent.into())]),
+            Some(percent) => t(app, "Downloading {percent}%", &[("percent", percent)]),
             None => t(app, "Downloading", &[]),
         },
         Capsule::Failed { labels, .. } => match labels.as_slice() {
@@ -98,9 +98,9 @@ fn label(app: &App, capsule: &Capsule) -> String {
     }
 }
 
-fn percent(app: &App) -> Option<u32> {
+fn percent(app: &App) -> Option<Arg<'static>> {
     let updates = updates(app);
-    (updates.status == UpdateStatus::Downloading).then_some(updates.percent.into())
+    (updates.status == UpdateStatus::Downloading).then(|| updates.percent_label())
 }
 
 fn action(capsule: &Capsule) -> Option<Action> {
@@ -172,7 +172,7 @@ fn local(app: &App, state: &Run, now: i64) -> String {
         }
         Phase::Installing => t(app, "restarting", &[]),
         Phase::Updating => match percent(app) {
-            Some(percent) => t(app, "downloading {percent}%", &[("percent", percent.into())]),
+            Some(percent) => t(app, "downloading {percent}%", &[("percent", percent)]),
             None => t(app, "restarts after the servers", &[]),
         },
     }

@@ -1,9 +1,10 @@
 //! What people wrote: comment cards, replies, reactions, and the fields that edit text.
 
-use rune::{Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
+use rune::{Cx, El, Key, KeyEvent, Tx, col, el, row, text};
 use t3_core::App;
-use t3_pr_code::suggest::{Field, Scope};
+use t3_pr_code::suggest::{Editing, Field, Scope};
 use t3_prefs::t;
+use t3_settings_system::voice;
 use t3_ui::{
     Button, ButtonKind, ButtonSize, Icon, Placement, Popover, Tone, disclosure_chevron, font, icon,
     motion, open_link, text_area, text_button,
@@ -19,6 +20,35 @@ use crate::prompt::{self, Finding};
 use crate::state;
 use crate::talk::{Item, more_replies};
 use crate::wire::*;
+
+/// The second submit button in the comment form.
+pub fn follow_up(scene: &Scene) -> Option<Button> {
+    let button = if logic::can(scene.detail, Action::Close) {
+        let words = super::merge::Words {
+            rest: scene.t("Close with comment"),
+            ask: "Confirm close?",
+            busy: "Closing...",
+        };
+        let busy = scene.pr.is_busy(Action::Close.as_str());
+        super::merge::twice(scene, "comment-close", words, busy, |app, tx, key| {
+            actions::comment_and_run(app, tx, key, Action::Close);
+        })
+        .kind(ButtonKind::DangerOutline)
+        .lead(Icon::GitPullRequestClosed)
+    } else if logic::can(scene.detail, Action::Reopen) {
+        let busy = scene.pr.is_busy(Action::Reopen.as_str());
+        Button::new(scene.t(if busy { "Reopening..." } else { "Reopen with comment" }))
+            .key("pr-comment-reopen")
+            .busy(busy)
+            .lead(Icon::GitPullRequestArrow)
+            .on_press(
+                scene.on(|app, tx, key| actions::comment_and_run(app, tx, key, Action::Reopen)),
+            )
+    } else {
+        return None;
+    };
+    Some(button.size(ButtonSize::Xs))
+}
 
 /// A longer body is cut here until someone asks for the rest.
 const CLIP: f32 = 240.0;
@@ -329,7 +359,7 @@ pub fn rest_of_replies(scene: &Scene, thread: &Thread) -> Option<El> {
 pub fn body(scene: &Scene, cx: &mut Cx<App>, comment: &Comment) -> Option<El> {
     let app = scene.app;
     if let Some((_, edit)) = scene.pr.comment.as_ref().filter(|(id, _)| *id == comment.id) {
-        return Some(edit_comment(scene, comment, edit));
+        return Some(edit_comment(scene, cx, comment, edit));
     }
     let editable = logic::can_edit_comment(scene.detail, comment);
     let words = visible_body(&comment.body);
@@ -389,14 +419,14 @@ pub fn pencil(
     motion::reveal_on_hover(button.my(-2.0), group.to_owned())
 }
 
-fn edit_comment(scene: &Scene, comment: &Comment, edit: &TextEdit) -> El {
+fn edit_comment(scene: &Scene, cx: &mut Cx<App>, comment: &Comment, edit: &Editing) -> El {
     let kind = comment.kind;
     Editor {
         id: format!("comment-{}", comment.id),
         label: "Edit comment",
         placeholder: "",
         saving: scene.pr.is_busy(&format!("comment-{}", comment.id)),
-        blocked: edit.text.trim().is_empty(),
+        blocked: edit.text.text.trim().is_empty(),
         field: |pr| pr.comment.as_mut().map(|(_, edit)| edit),
         save: move |app: &mut App, tx: &mut Tx, key: &state::Key| {
             actions::save_comment(app, tx, key, kind);
@@ -408,7 +438,7 @@ fn edit_comment(scene: &Scene, comment: &Comment, edit: &TextEdit) -> El {
             }
         },
     }
-    .build(scene, edit)
+    .build(scene, cx, edit)
 }
 
 /// A field for Markdown with Cancel and Save under it.
@@ -418,25 +448,54 @@ pub struct Editor<Save> {
     pub placeholder: &'static str,
     pub saving: bool,
     pub blocked: bool,
-    pub field: fn(&mut state::Pr) -> Option<&mut TextEdit>,
+    pub field: fn(&mut state::Pr) -> Option<&mut Editing>,
     pub save: Save,
     pub stop: fn(&mut App, &mut Tx, &state::Key),
 }
 
 impl<Save: Fn(&mut App, &mut Tx, &state::Key) + Clone + 'static> Editor<Save> {
-    pub fn build(self, scene: &Scene, edit: &TextEdit) -> El {
+    pub fn build(self, scene: &Scene, cx: &mut Cx<App>, edit: &Editing) -> El {
         let app = scene.app;
         let Self { id, saving, blocked, field, save, stop, .. } = self;
         let (typed, keyed, save_now) = (scene.key.clone(), scene.key.clone(), save.clone());
-        let area = text_area(edit, scene.t(self.label), 4, 24)
+        let area = text_area(&edit.text, scene.t(self.label), 4, 24)
             .placeholder(scene.t(self.placeholder))
             .autofocus()
             .disabled(saving);
         let (detail, can) = (scene.detail, &scene.detail.capabilities);
         let environment = &scene.key.environment;
+        let owner = format!("pr-edit/{environment}/{}/{}", scene.key.url, id);
+        let mic = if !saving && let Some(comment) = id.strip_prefix("comment-") {
+            let (read, write) = (scene.key.clone(), scene.key.clone());
+            let (a, b) = (comment.to_owned(), comment.to_owned());
+            voice::comment::microphone(
+                app,
+                &owner,
+                environment,
+                Some(&detail.project_id),
+                move |app| {
+                    state::pr(app, &read)?
+                        .comment
+                        .as_ref()
+                        .filter(|(id, _)| id == &a)
+                        .map(|(_, edit)| &edit.text)
+                },
+                move |app| {
+                    state::pr_mut(app, &write)?
+                        .comment
+                        .as_mut()
+                        .filter(|(id, _)| id == &b)
+                        .map(|(_, edit)| &mut edit.text)
+                },
+                |_| {},
+            )
+        } else {
+            None
+        };
+        let busy = voice::busy(app, &owner);
         let area = Field {
             key: format!("{id}-field"),
-            edit,
+            edit: &edit.text,
             area,
             scope: Scope::project(
                 environment,
@@ -446,16 +505,18 @@ impl<Save: Fn(&mut App, &mut Tx, &state::Key) + Clone + 'static> Editor<Save> {
             ),
             above: false,
         }
-        .build(
+        .editor(
             app,
+            edit.preview,
+            saving,
             move |app| field(state::pr_mut(app, &typed)?),
-            |_| {},
+            |body| prose(scene, cx, &format!("{id}-preview"), body),
             move |app, event: &KeyEvent, tx| match event.key {
                 Key::Escape => {
                     stop(app, tx, &keyed);
                     true
                 }
-                Key::Enter if event.mods.cmd => {
+                Key::Enter if (event.mods.cmd || event.mods.ctrl) && !busy => {
                     save_now(app, tx, &keyed);
                     true
                 }
@@ -473,10 +534,16 @@ impl<Save: Fn(&mut App, &mut Tx, &state::Key) + Clone + 'static> Editor<Save> {
             .primary()
             .size(ButtonSize::Sm)
             .busy(saving)
-            .disabled(blocked)
+            .disabled(blocked || busy)
             .on_press(scene.on(save));
         col().key(id).w_full().gap(8.0).transition(motion::swap()).child(area).child(
-            row().w_full().gap(6.0).justify_end().child(cancel.build(app)).child(keep.build(app)),
+            row()
+                .w_full()
+                .gap(6.0)
+                .justify_end()
+                .children(mic)
+                .child(cancel.build(app))
+                .child(keep.build(app)),
         )
     }
 }

@@ -3,8 +3,9 @@
 use std::rc::Rc;
 
 use rune::{Cx, El, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::diff::{Annotation, DiffRowKind};
+use rune_kit::diff::{Annotation, DiffRowKind, FileStatus};
 use t3_core::{App, motion};
+use t3_markdown::ImagePreview;
 use t3_prefs::{t, ui_state};
 use t3_ui::{Button, ButtonSize, Icon, SplitAxis, SplitHandle, font, icon, open_link, text_button};
 
@@ -358,6 +359,7 @@ fn near_threads(review: &Review) -> Vec<&Thread> {
 
 fn diff(app: &App, cx: &mut Cx<App>, key: &Key, review: &Review) -> El {
     let bodies = Bodies::draw(app, cx, key, &near_threads(review));
+    let width = cx.layout_size("pr-code-diff-area").map_or(cx.window_width(), |[width, _]| width);
     let own = || key.clone();
     let (get, get_mut, head, note, mark, line, select, fetch, rows, seen, found) =
         (own(), own(), own(), own(), own(), own(), own(), own(), own(), own(), own());
@@ -384,7 +386,7 @@ fn diff(app: &App, cx: &mut Cx<App>, key: &Key, review: &Review) -> El {
     let mut view = t3_diff::view(app, review.code.id, move |app| get(app), move |app| get_mut(app))
         .key("pr-code-diff")
         .file_header(move |app, file, folded| header(app, &head, file, folded))
-        .file_note(move |app, file| file_note(app, &note, file))
+        .file_note(move |app, file| file_note(app, &note, file, width))
         .annotation(move |app, annotation| annotated(app, &mark, annotation, &bodies))
         .decorate_row(move |app, meta, el| match meta.kind {
             DiffRowKind::Gap(at) => t3_diff::gap(app, meta.file, at, &opener),
@@ -402,6 +404,14 @@ fn diff(app: &App, cx: &mut Cx<App>, key: &Key, review: &Review) -> El {
             load::load_visible(app, &rows) || moved
         })
         .text_highlights(move |app, file, at| t3_diff::find::marks(app, &found, file, at));
+    if let Some(crate::state::Wanted::Link { scrolled, .. }) = &review.code.wanted {
+        let scrolled = Rc::clone(scrolled);
+        view = view.on_scroll_offset(move |at| {
+            if at.source == rune::ScrollSource::Direct {
+                scrolled.set(true);
+            }
+        });
+    }
     if can_select {
         view = view
             .on_select(move |app, range, tx| {
@@ -517,7 +527,7 @@ fn header(app: &App, key: &Key, index: usize, folded: bool) -> El {
 }
 
 /// What a file without lines says in their place.
-fn file_note(app: &App, key: &Key, index: usize) -> El {
+fn file_note(app: &App, key: &Key, index: usize, width: f32) -> El {
     let c = &app.colors;
     let Some(review) = find(app, key) else { return row() };
     let Some((file, shown)) = review.file_pair(index) else { return row() };
@@ -525,6 +535,36 @@ fn file_note(app: &App, key: &Key, index: usize) -> El {
     let say = |words: &str| {
         line().child(text(t(app, words, &[])).font(font::SMALL).color(c.text_muted).wrap())
     };
+    if file.diff.hunks.is_empty()
+        && file.diff.status != FileStatus::Deleted
+        && t3_diff::is_image(file.path())
+        && let Some(detail) = &review.detail
+        && let Some(sha) = review.commit.as_deref().or(detail.head_sha.as_deref())
+    {
+        let page = t3_markdown::Page {
+            folder: detail.workspace_root.as_deref(),
+            repository: review.reference.as_ref().map(|it| it.repository.as_str()),
+            ..t3_markdown::Page::new(&detail.provider, &detail.url, &key.environment)
+        };
+        match page.image_at(app, file.path(), sha) {
+            Some(ImagePreview::Ready(image)) => {
+                if let Some([w, h]) = image.size() {
+                    return t3_diff::picture_view(
+                        app,
+                        file.path(),
+                        image.pixels(),
+                        (w as f32, h as f32),
+                        (width - 36.0).max(1.0),
+                    );
+                }
+            }
+            Some(ImagePreview::Loading) => return say("Loading image…"),
+            Some(ImagePreview::Unavailable) if !file.is_withheld() => {
+                return say("Image unavailable. Check the file or your access.");
+            }
+            _ => {}
+        }
+    }
     if file.diff.binary {
         return say("Binary file not shown");
     }

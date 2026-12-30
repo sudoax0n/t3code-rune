@@ -10,8 +10,8 @@ pub const CONTROL: Spring = Spring::new(0.24, 0.12);
 pub const ROWS: Spring = Spring::new(0.18, 0.0);
 /// Rows and panes making room for each other.
 pub const LAYOUT: Spring = Spring::new(0.34, 0.06);
-/// Menus, popovers, dialogs and toasts: a little life going in, none going out.
-pub const OVERLAY: SpringPair = SpringPair::new(Spring::new(0.18, 0.05), Spring::new(0.12, 0.0));
+/// Opacity should settle without overshooting on menus, dialogs and toasts.
+pub const OVERLAY: SpringPair = SpringPair::new(Spring::new(0.12, 0.0), Spring::new(0.10, 0.0));
 /// Side panels, drawers and pages.
 pub const PANEL: SpringPair = SpringPair::new(Spring::new(0.32, 0.08), Spring::new(0.22, 0.0));
 /// Delay between neighbours when a short list arrives together.
@@ -56,7 +56,5 @@ pub fn drop() -> Transition {
 
 /// One label or icon replacing another in place.
 pub fn swap() -> Transition {
-    Transition::opacity()
-        .combined(Transition::scale(0.8))
-        .springs(SpringPair::new(CONTROL, CONTROL))
+    Transition::opacity().springs(OVERLAY)
 }

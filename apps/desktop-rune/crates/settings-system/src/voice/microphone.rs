@@ -269,6 +269,10 @@ where
                 ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated => {
                     "The microphone disconnected."
                 }
+                ErrorKind::PermissionDenied => {
+                    let _ = lost.send(Input::Lost(reason(&why)));
+                    return;
+                }
                 ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied | ErrorKind::Xrun => return,
                 _ => "Microphone processing failed.",
             };

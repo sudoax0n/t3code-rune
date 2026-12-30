@@ -42,7 +42,7 @@ stage_resources() {
 }
 
 # write_manifest <suffix> <file>...: the update manifest to upload next to the files.
-# macOS and Windows have one name for both processors: join the two `files` lists first.
+# Windows has one name for both processors: join the two `files` lists first.
 write_manifest() {
   local manifest=$OUT/rune$1.yml file
   shift

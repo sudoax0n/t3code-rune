@@ -116,6 +116,8 @@ pub struct OpenFile {
 }
 
 pub enum Content {
+    ProjectFolder(Arc<str>),
+    HostFolder { root: Arc<str>, list: crate::header::HostFolder },
     Loading,
     Failed(Failed),
     Text(Box<TextFile>),
@@ -153,11 +155,12 @@ pub struct TextFile {
     pub timer: bool,
     pub layout: CodeLayoutHandle,
     pub commenting: Option<Commenting>,
+    pub comments: crate::comments::Comments,
     /// Counts selection changes, so the buttons wait for the last one.
     pub moves: u64,
     /// The text as the table view reads it, made when that view opens.
     pub table: Option<Arc<[u8]>>,
-    /// An attached page as it reads. A project's own pages open in the browser.
+    /// Inert text for platforms without sandboxed web views and for failed page loads.
     pub page: Option<t3_documents::Html>,
 }
 
@@ -213,7 +216,7 @@ pub struct Files {
     pub folders: crate::header::Folders,
     pub explorer: crate::explorer::Explorer,
     pub spare_zoom: ImageZoom,
-    images: Option<ImageCache>,
+    images: Option<Arc<ImageCache>>,
     // The same path can be visible in several windows before its first read finishes.
     pub mounted: HashMap<FileKey, usize>,
     /// Files the view asked for this frame, so that each is opened once.
@@ -284,8 +287,12 @@ impl Files {
         if let Some(file) = self.open.get(key) {
             file.used.set(self.clock.get());
         }
-        let due =
-            self.open.get(key).is_none_or(|file| file.stale && !file.loading && !file.has_draft());
+        let due = self.open.get(key).is_none_or(|file| {
+            file.stale
+                && !file.loading
+                && !file.has_draft()
+                && (!file.writing_comment() || self.may_read(key).is_none())
+        });
         due && self.asked.borrow_mut().insert(key.clone())
     }
 
@@ -293,47 +300,56 @@ impl Files {
         self.asked.borrow_mut().remove(key);
     }
 
-    pub fn unmount(&mut self, key: &FileKey) {
-        if let Some(views) = self.mounted.get_mut(key) {
+    pub fn unmount(app: &mut App, key: &FileKey) {
+        let files = app.get_mut::<Files>();
+        if let Some(views) = files.mounted.get_mut(key) {
             *views -= 1;
             if *views == 0 {
-                self.mounted.remove(key);
-                self.make_room();
+                files.mounted.remove(key);
+                Self::make_room(app);
             }
         }
     }
 
     /// Keep recent previews without letting a few large logs fill the cache.
-    pub fn make_room(&mut self) {
-        let mut idle: Vec<_> = self
+    pub fn make_room(app: &mut App) {
+        let files = app.get::<Files>();
+        let mut idle: Vec<_> = files
             .open
             .iter()
             .filter(|(key, file)| {
-                !self.mounted.contains_key(*key)
+                !files.mounted.contains_key(*key)
                     && !file.has_draft()
+                    && !file.writing_comment()
                     && !file.loading
                     && !file.saving_copy
+                    && !matches!(&file.content, Content::Text(text) if text.comments.entries.iter().any(|note| {
+                        t3_composer::notes::pending(app, &note.thread, &note.id)
+                    }))
             })
             .map(|(key, file)| (file.used.get(), key.clone(), file.content.cache_bytes()))
             .collect();
         idle.sort_unstable_by_key(|(used, ..)| std::cmp::Reverse(*used));
         let mut room = IDLE_BYTES;
         let mut slots = KEPT;
+        let files = app.get_mut::<Files>();
         for (_, key, bytes) in idle {
             if slots > 0 && bytes <= room {
                 slots -= 1;
                 room -= bytes;
             } else {
-                self.open.remove(&key);
+                files.open.remove(&key);
             }
         }
     }
 
-    pub fn images(&mut self, app_waker: impl FnOnce() -> rune::Waker) -> &mut ImageCache {
-        self.images.get_or_insert_with(|| {
-            let limits = ImageLimits::new().with_stream_animations_over(4 << 20);
-            ImageCache::new(app_waker()).with_default_limits(limits)
-        })
+    pub fn images(&mut self, app_waker: impl FnOnce() -> rune::Waker) -> Arc<ImageCache> {
+        self.images
+            .get_or_insert_with(|| {
+                let limits = ImageLimits::new().with_stream_animations_over(4 << 20);
+                Arc::new(ImageCache::new(app_waker()).with_default_limits(limits))
+            })
+            .clone()
     }
 }
 
@@ -349,6 +365,7 @@ impl Content {
             Self::Text(file) => {
                 file.loaded.capacity()
                     + file.edit.text.len()
+                    + file.comments.cache_bytes()
                     + file.table.as_ref().map_or(0, |table| table.len())
             }
             _ => 0,
@@ -391,6 +408,10 @@ impl OpenFile {
     pub fn outdate(&mut self, key: &FileKey) {
         self.stale |= key.attachment.is_none()
             || matches!(self.content, Content::Loading | Content::Failed(_));
+    }
+
+    pub fn writing_comment(&self) -> bool {
+        matches!(&self.content, Content::Text(text) if text.commenting.as_ref().is_some_and(|form| form.draft.is_some()))
     }
 
     pub fn has_draft(&self) -> bool {
@@ -476,18 +497,20 @@ mod tests {
         file.content = Content::Text(Box::new(text));
         files.open.insert(key.clone(), file);
         files.mounted.insert(key.clone(), 2);
-        files.unmount(&key);
-        assert!(files.file(&key).is_some());
-        files.unmount(&key);
-        assert!(files.file(&key).is_none());
+        let mut app = App::default();
+        app.insert(files);
+        Files::unmount(&mut app, &key);
+        assert!(app.get::<Files>().file(&key).is_some());
+        Files::unmount(&mut app, &key);
+        assert!(app.get::<Files>().file(&key).is_none());
 
         let thread = ThreadRef { environment: key.environment.clone(), thread: "chat".into() };
         let mut draft = OpenFile::new(thread, Kind::Text);
         let mut text = TextFile::new(String::with_capacity(IDLE_BYTES + 1), 0);
         text.saves.edited(std::time::Instant::now(), String::new);
         draft.content = Content::Text(Box::new(text));
-        files.open.insert(key.clone(), draft);
-        files.make_room();
-        assert!(files.file(&key).unwrap().has_draft());
+        app.get_mut::<Files>().open.insert(key.clone(), draft);
+        Files::make_room(&mut app);
+        assert!(app.get::<Files>().file(&key).unwrap().has_draft());
     }
 }

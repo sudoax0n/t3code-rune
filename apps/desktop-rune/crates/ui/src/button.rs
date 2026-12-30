@@ -405,6 +405,10 @@ pub fn text_button(
         .press_on_return()
         .radius(3.0)
         .focus_ring(1.5, 0.0, c.focus)
+        // Tall enough to hit, without moving the lines around it.
+        .min_h(24.0)
+        .my(-3.5)
+        .items_center()
         .child(text(label).font(font::SMALL_MEDIUM).color(c.text_muted).group_color(c.text))
         .on_press(press)
 }

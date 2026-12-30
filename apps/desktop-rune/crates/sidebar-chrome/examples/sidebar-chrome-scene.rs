@@ -85,6 +85,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
     el().w_full()
         .h_full()
         .on_mount(act)
+        .on_button(history_button)
         .child(row().w_full().h_full().children(sidebar).child(main))
 }
 

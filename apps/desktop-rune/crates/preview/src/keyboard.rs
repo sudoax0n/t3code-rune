@@ -60,6 +60,17 @@ pub fn press(app: &mut App, input: &PhysicalInput, tx: &mut Tx) -> bool {
         }
         (true, Some(_)) => {}
     }
+    if *pressed
+        && let Some(recording) = &browser(app).recording
+        && recording.presses.keys
+    {
+        let label = if text.as_deref().is_some_and(|text| text.chars().count() > 1) {
+            "•".to_owned()
+        } else {
+            recorded_key(&logical, *mods)
+        };
+        recording.presses.key(label);
+    }
     let mut message = json!({
         "type": "key",
         "action": if *pressed { "down" } else { "up" },
@@ -77,6 +88,31 @@ pub fn press(app: &mut App, input: &PhysicalInput, tx: &mut Tx) -> bool {
     }
     live::send(app, message);
     true
+}
+
+/// A streamed page never tells us the focused field's type. Show a press for ordinary text
+/// without exposing characters from a password or one-time code.
+fn recorded_key(key: &str, mods: Mods) -> String {
+    let mut parts = Vec::new();
+    if mods.ctrl && key != "Control" {
+        parts.push("Ctrl");
+    }
+    if mods.logo && key != "Meta" {
+        parts.push("Meta");
+    }
+    if mods.alt && key != "Alt" {
+        parts.push("Alt");
+    }
+    if mods.shift && key != "Shift" {
+        parts.push("Shift");
+    }
+    let label = if key.chars().count() == 1 && !(mods.logo || (mods.ctrl && !mods.alt)) {
+        "•"
+    } else {
+        key
+    };
+    parts.push(label);
+    parts.join(" + ")
 }
 
 fn paste(tx: &mut Tx) {
@@ -255,6 +291,17 @@ fn key_number(code: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_keeps_shortcuts_but_hides_text_and_altgr() {
+        let mut mods = Mods::default();
+        assert_eq!(recorded_key("7", mods), "•");
+        assert_eq!(recorded_key("Tab", mods), "Tab");
+        mods.ctrl = true;
+        assert_eq!(recorded_key("a", mods), "Ctrl + a");
+        mods.alt = true;
+        assert_eq!(recorded_key("@", mods), "Ctrl + Alt + •");
+    }
 
     #[test]
     fn keys_are_named_as_a_browser_names_them() {

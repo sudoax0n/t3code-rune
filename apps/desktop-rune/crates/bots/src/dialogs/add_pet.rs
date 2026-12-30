@@ -19,7 +19,7 @@ use super::machines::{not_ready, ready};
 use super::{create, fields, held, held_mut, settings};
 use crate::{copy, data, files, pet_jobs};
 
-const DIALOG: &str = "bot-add-pet";
+pub(super) const DIALOG: &str = "bot-add-pet";
 const NAME: usize = 40;
 
 const SPECIES: [(&str, &str); 8] = [
@@ -45,9 +45,9 @@ pub enum For {
 pub struct Adding {
     adds_for: For,
     /// The bot's machine.
-    home: Option<EnvironmentId>,
+    pub(super) home: Option<EnvironmentId>,
     /// The machine that draws and keeps the pet.
-    machine: Option<EnvironmentId>,
+    pub(super) machine: Option<EnvironmentId>,
     photo: Option<PathBuf>,
     name: TextEdit,
     species: Option<String>,

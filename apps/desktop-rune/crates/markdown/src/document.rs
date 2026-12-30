@@ -30,9 +30,13 @@ const RUN: usize = 1200;
 #[derive(Default)]
 pub struct Piece {
     pub text: String,
+    /// Task marker offsets in the rendered run and in the original source.
+    pub tasks: Rc<Vec<(usize, usize)>>,
     /// Changes whenever `text` did anything but grow.
     pub epoch: u64,
     pub fences: Rc<Vec<Fence>>,
+    /// Only real Markdown fences, never a converted HTML pre block.
+    pub shells: Vec<usize>,
     fence_count: usize,
     /// How much of `text` came from finished lines.
     settled: usize,
@@ -136,6 +140,7 @@ pub struct Doc {
     /// The column the text of the last list item starts in.
     item: usize,
     blank: bool,
+    indented_code: bool,
     note: bool,
     finished: bool,
     stamp: u64,
@@ -158,6 +163,7 @@ impl Default for Doc {
             list: false,
             item: 0,
             blank: true,
+            indented_code: false,
             note: false,
             finished: false,
             stamp: 0,
@@ -226,9 +232,10 @@ impl Doc {
         }
         while let Some(length) = raw[self.read..].find('\n') {
             let line = &raw[self.read..self.read + length];
-            self.read += length + 1;
-            let ahead = if rules.page.is_some() { &raw[self.read..] } else { "" };
+            let next = self.read + length + 1;
+            let ahead = if rules.page.is_some() { &raw[next..] } else { "" };
             self.line(line.trim_end_matches('\r'), false, &Rules { ahead, ..*rules });
+            self.read = next;
         }
         let rest = &raw[self.read..];
         if streaming {
@@ -302,6 +309,7 @@ impl Doc {
     }
 
     fn line(&mut self, line: &str, partial: bool, rules: &Rules<'_>) {
+        let original_len = line.len();
         let line = match last_alert(&mut self.parts) {
             Some(alert) if alert.kind == AlertKind::Insight => {
                 let ruled = line.trim().trim_matches('`');
@@ -329,7 +337,36 @@ impl Doc {
             None => line,
         };
         match &mut self.mode {
-            Mode::Text => self.text_line(line, partial, rules),
+            Mode::Text => {
+                // Links, emoji and HTML can change the length of everything before this line.
+                if !partial && line.contains('[') {
+                    // A bullet can be on the preceding line. Record indented markers too,
+                    // then let the renderer decide which ones are actual checkboxes.
+                    let (prefix, _, _) = line_prefix(line);
+                    if prefix > 0
+                        && matches!(
+                            &line.as_bytes()[prefix..],
+                            [b'[', b' ' | b'x' | b'X' | b'~', b']', ..]
+                        )
+                    {
+                        let source = self.read + (original_len - line.len()) + prefix;
+                        let start = self.piece().text.len();
+                        self.text_line(line, partial, rules);
+                        // A footnote continuation can consume the line without drawing it.
+                        // Never let its marker claim the same position on the next line.
+                        if let Some(Part::Text(piece)) = tail(&mut self.parts).last_mut()
+                            && piece
+                                .text
+                                .get(start..)
+                                .is_some_and(|text| text.starts_with(&line[..prefix + 3]))
+                        {
+                            Rc::make_mut(&mut piece.tasks).push((start + prefix, source));
+                        }
+                        return;
+                    }
+                }
+                self.text_line(line, partial, rules)
+            }
             Mode::Fence { mark, length, quoted, first, titled } => {
                 let inner =
                     line.trim_start_matches(|c: char| c.is_whitespace() || (*quoted && c == '>'));
@@ -425,7 +462,16 @@ impl Doc {
             return;
         }
         if indented && was_blank && !self.list && !in_html {
+            // Rune numbers indented blocks alongside fences. Blank lines within
+            // an indented block do not start another one.
+            if !partial && !self.indented_code {
+                self.piece().fence_count += 1;
+                self.indented_code = true;
+            }
             return self.emit(line, partial);
+        }
+        if !partial {
+            self.indented_code = false;
         }
         // A page's references are links and its names emoji, but not in code in a list.
         let margin = margin(line);
@@ -623,6 +669,9 @@ impl Doc {
         let titled = title.is_some();
         let piece = self.piece();
         let index = piece.fence_count;
+        if crate::code::shell(&language) {
+            piece.shells.push(index);
+        }
         if !is_diff {
             piece.fence_count += 1;
         }

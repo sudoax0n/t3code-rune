@@ -1,6 +1,6 @@
 //! Where the person has been, so back and forward work as in a browser.
 
-use rune::Tx;
+use rune::{PointerButton, Tx};
 use t3_core::intent::Navigate;
 use t3_core::{App, Route};
 
@@ -58,6 +58,19 @@ pub fn can_go_forward(app: &App) -> bool {
     history.at + 1 < history.visited.len()
 }
 
+/// Rune also sends completed Mac swipes here. The browser and terminal get first refusal.
+pub fn history_button(app: &mut App, button: PointerButton, tx: &mut Tx) -> bool {
+    if app.window().is_some() {
+        return false;
+    }
+    match button {
+        PointerButton::Back => go_back(app, tx),
+        PointerButton::Forward => go_forward(app, tx),
+        _ => return false,
+    }
+    true
+}
+
 pub fn go_back(app: &mut App, tx: &mut Tx) {
     step(app, tx, false);
 }
@@ -78,6 +91,22 @@ fn step(app: &mut App, tx: &mut Tx, forward: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumb_buttons_follow_history_without_claiming_middle_clicks() {
+        let mut app = App::default();
+        let mut tx = Tx::default();
+        register(&mut app);
+        let start = app.route.clone();
+        let next = Route::Page("machines");
+        app.emit(&mut tx, Navigate(next.clone()));
+        assert!(!history_button(&mut app, PointerButton::Middle, &mut tx));
+        assert_eq!(app.route, next);
+        assert!(history_button(&mut app, PointerButton::Back, &mut tx));
+        assert_eq!(app.route, start);
+        assert!(history_button(&mut app, PointerButton::Forward, &mut tx));
+        assert_eq!(app.route, next);
+    }
 
     #[test]
     fn going_back_and_choosing_elsewhere_drops_the_way_forward() {

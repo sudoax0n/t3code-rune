@@ -13,7 +13,8 @@ const PAGE: isize = 8;
 /// For `app.on_key`. Every shortcut of the app passes through here.
 pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if !palette(app).open {
-        return t3_prefs::keys::on_key(app, event, tx)
+        return crate::recent::on_key(app, event, tx)
+            || t3_prefs::keys::on_key(app, event, tx)
             || t3_composer::type_anywhere(app, event, tx);
     }
     let in_field = tx.focused().is_some_and(|key| key.ends_with(FIELD));

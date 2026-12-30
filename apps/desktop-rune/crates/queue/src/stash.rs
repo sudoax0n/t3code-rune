@@ -33,6 +33,7 @@ pub struct Draft {
 pub struct Composer {
     /// The thread or new thread being written in.
     pub current: fn(&App) -> Option<ThreadRef>,
+    pub workspace_missing: fn(&App, &ThreadRef) -> bool,
     /// What it holds, or why that cannot be stashed now (such as an upload still running),
     /// translated.
     pub draft: fn(&mut App, &mut Tx, &ThreadRef) -> Result<Draft, String>,

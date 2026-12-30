@@ -71,6 +71,18 @@ pub(crate) fn banner(app: &App, thread: &ThreadRef) -> Option<El> {
         .min_w(0.0)
         .child(text(to).font(font::ROW).color(c.text))
         .child(text(said).font(font::SMALL).color(c.text_muted).truncate());
+    let words = if let Some(quote) = t3_core::citation::Citation::response(record) {
+        words
+            .key("reply-source")
+            .role("button")
+            .focusable(true)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |app: &mut App, tx: &mut Tx| {
+                app.emit(tx, t3_core::citation::Reveal(quote.clone()))
+            })
+    } else {
+        words
+    };
     Some(
         row()
             .w_full()

@@ -3,7 +3,7 @@
 use std::f32::consts::FRAC_PI_2;
 
 use rune::{Color, El, Key, KeyEvent, PointerPress, Side, Tx, col, el, row, text};
-use t3_core::{App, ThreadRef};
+use t3_core::{App, Split, ThreadRef};
 use t3_prefs::{t, tr};
 use t3_ui::{
     Button, ButtonSize, FieldSize, Icon, context_menu, font, icon, input, is_open, motion,
@@ -15,7 +15,7 @@ use crate::state::{self, Rows, SNOOZE_MENU, THREAD_MENU, rows};
 use crate::status::facts;
 use crate::{OpenBehind, Place, RowLook, SelectionMenu, actions, menu, row_key, snooze};
 
-/// The first column of every row: a thread's sign, a project's icon, a page's icon.
+/// Space for the status in folders or the project icon on slim rows.
 const LEAD: f32 = 16.0;
 /// From a group's heading to the rows under it, with the line that ties them together.
 const RAIL: f32 = 20.0;
@@ -25,7 +25,7 @@ const CORNER: f32 = 42.0;
 const FADE: f32 = 16.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Shape {
+pub(crate) enum Shape {
     /// The title over a quieter line, or whatever the person arranged.
     Card,
     /// One line, for threads out of the way.
@@ -36,7 +36,7 @@ enum Shape {
 }
 
 pub fn build(app: &App, target: &ThreadRef, look: RowLook) -> El {
-    let Some(facts) = facts(app, target) else { return el() };
+    let Some(mut facts) = facts(app, target) else { return el() };
     let settings = t3_prefs::client::settings(app);
     let shape = match look.place {
         Place::Folder { .. } if !facts.snoozed && !facts.thread.is_settled() => {
@@ -45,7 +45,14 @@ pub fn build(app: &App, target: &ThreadRef, look: RowLook) -> El {
         _ if facts.snoozed || facts.thread.is_settled() => Shape::Slim,
         _ => Shape::Card,
     };
-    let (tick, wait) = facts.tick();
+    // During the return grace period a follow-up run may still start.
+    if look.place == Place::Working {
+        facts.unread = false;
+    }
+    let (tick, wait) = match look.place {
+        Place::Returned { until } => (0, Some(until.0 - facts.now.0)),
+        _ => facts.tick(),
+    };
     if let Some(wait) = wait {
         state::wake_at(app, facts.now.0 + wait.max(1));
     }
@@ -56,25 +63,40 @@ pub fn build(app: &App, target: &ThreadRef, look: RowLook) -> El {
         machine.label = "";
     }
     let (driver, provider_name) = provider(app, target, facts.thread);
-    let view = RowView { app, target, driver, provider_name, machine, facts, look };
+    let terminals = t3_terminal::running_count(app, target);
+    let pressure = t3_sidebar_chrome::thread_pressure(app, target);
+    let view = RowView {
+        app,
+        target,
+        terminals,
+        pressure,
+        driver,
+        provider_name,
+        machine,
+        facts,
+        look,
+        shape,
+    };
     let id = format!("{}-box", row_key(target));
     if state::is_renaming(app, target) {
-        return view.draw(shape, &layout, false).key(id);
+        return view.draw(&layout, false).key(id);
     }
     let menu_open = is_open(app, SNOOZE_MENU) && rows(app).menu.contains(target);
     let facts = &view.facts;
     let version = (
+        (terminals, &view.pressure),
         (facts.thread.revision, facts.project.map(|project| project.revision), facts.status),
         (facts.unread, facts.woke, facts.snoozed, facts.can_snooze, tick),
-        (shape, look, menu_open, &*layout),
+        (shape, look, menu_open, &*layout, Split::is_right(app, target, look.selected)),
         (driver, provider_name, &view.machine, tr(app).code(), t3_images::revision(app)),
+        settings.sidebar_thread_group_tint,
     );
-    rune::memo(id, version, || view.draw(shape, &layout, menu_open))
+    rune::memo(id, version, || view.draw(&layout, menu_open))
 }
 
 impl RowView<'_> {
-    fn draw(&self, shape: Shape, layout: &Layout, menu_open: bool) -> El {
-        let body = match shape {
+    fn draw(&self, layout: &Layout, menu_open: bool) -> El {
+        let body = match self.shape {
             Shape::Card => self.card(layout, menu_open),
             Shape::Slim => self.slim(layout, menu_open),
             Shape::Folder { details } => self.folder(layout, menu_open, details),
@@ -85,7 +107,14 @@ impl RowView<'_> {
         match self.look.place {
             Place::Group { last, active } => {
                 let row = row.grow(1.0).min_w(0.0);
-                rune::row().w_full().child(self.rail(last, active)).child(row)
+                let icon = self.facts.thread.group.as_ref().and_then(|group| group.icon.as_ref());
+                let bottom = if last { 8.0 } else { 0.0 };
+                rune::row()
+                    .w_full()
+                    .corners([0.0, 0.0, bottom, bottom])
+                    .fill(crate::group::tint(self.app, icon))
+                    .child(self.rail(last, active))
+                    .child(row)
             }
             _ => row.w_full(),
         }
@@ -142,15 +171,34 @@ impl RowView<'_> {
             })
     }
 
-    /// `lines` beside the first column, over the ground of the chosen row, which slides over from
-    /// the row that had it.
+    /// Cards only need a leading column when they show a split marker.
     fn body(&self, lead: Option<El>, lines: Vec<El>) -> El {
-        let ground = self.look.selected.then(|| motion::selection(self.app, "sidebar", 8.0));
-        let lead = row().key("lead").size(LEAD, 20.0).shrink_by(0.0).center().children(lead);
+        let side = Split::is_right(self.app, self.target, self.look.selected);
+        let ground = self.look.selected.then(|| {
+            let selected = motion::selection(self.app, "sidebar", 8.0);
+            if side.is_some() { selected.fill(self.app.colors.row_highlight) } else { selected }
+        });
+        // Two-line rows have room below the status. Keep their titles aligned with the rest.
+        let empty = lead.is_none();
+        let slot = row().size(LEAD, 20.0).center().children(lead);
+        let lead = match side {
+            None => slot,
+            Some(right) if empty => slot.child(crate::split_mark(self.app, right)),
+            Some(right) => {
+                let mark = crate::split_mark(self.app, right);
+                if lines.len() > 1 {
+                    col().w(LEAD).items_center().gap(4.0).child(slot).child(mark)
+                } else {
+                    row().h(20.0).items_center().gap(5.0).child(slot).child(mark)
+                }
+            }
+        };
+        let lead =
+            (self.shape != Shape::Card || side.is_some()).then(|| lead.key("lead").shrink_by(0.0));
         // Keyed, or the ground coming and going before them would pass each for the next one, and
         // both would show while one fades into the other.
         let lines = col().key("lines").grow(1.0).w(0.0).gap(2.0).children(lines);
-        row().px(8.0).gap(8.0).items_start().children(ground).child(lead).child(lines)
+        row().px(8.0).gap(8.0).items_start().children(ground).children(lead).child(lines)
     }
 
     fn in_folder(&self) -> bool {
@@ -182,7 +230,7 @@ impl RowView<'_> {
             };
             Some(content.key(["top", "middle", "bottom"][line as usize]))
         });
-        self.body(self.sign(), lines.collect()).py(6.0)
+        self.body(None, lines.collect()).py(6.0)
     }
 
     /// One line of items. `news` takes the line's free room.
@@ -217,6 +265,7 @@ impl RowView<'_> {
             match token.item {
                 Item::Title => {
                     items.push(self.title(token.second, !spaced));
+                    items.extend(self.warning().map(level));
                     items.extend(self.pin().map(level));
                 }
                 Item::Time => items.push(self.corner_box(menu_open)),
@@ -316,6 +365,12 @@ impl RowView<'_> {
             .shrink_by(0.0)
             .items_center()
             .justify_end()
+            .children(self.facts.thread.pending_triage.then(|| {
+                text(t(self.app, "Pending", &[]))
+                    .font(font::SMALL)
+                    .color(self.app.colors.text_muted)
+                    .mr(6.0)
+            }))
             .child(self.corner())
             .child(self.controls(menu_open))
     }
@@ -326,16 +381,25 @@ impl RowView<'_> {
                 .size(ButtonSize::Micro)
                 .tooltip_side(Side::Right)
         };
-        let act = |run: fn(&mut App, &mut Tx, &[ThreadRef])| {
+        let action = |glyph, label, run: fn(&mut App, &mut Tx, &[ThreadRef])| {
             let target = self.target.clone();
-            move |app: &mut App, tx: &mut Tx| run(app, tx, std::slice::from_ref(&target))
+            let action = button(glyph, label)
+                .key(format!("{}-action", row_key(self.target)))
+                .on_press(move |app, tx| run(app, tx, std::slice::from_ref(&target)))
+                .build(self.app);
+            let Some(&crate::SweepAction(sweep)) = self.app.try_get() else { return action };
+            let origin = self.target.clone();
+            action.click_slop(crate::SweepAction::SLOP).on_drag(
+                move |app: &mut App, drag: &mut rune::Drag, tx: &mut Tx| {
+                    sweep(app, tx, &origin, drag)
+                },
+            )
         };
         let mut buttons = Vec::new();
         if self.facts.snoozed {
-            buttons
-                .push(button(Icon::AlarmClockOff, "Wake thread now").on_press(act(actions::wake)));
+            buttons.push(action(Icon::AlarmClockOff, "Wake thread now", actions::wake));
         } else if self.facts.thread.is_settled() {
-            buttons.push(button(Icon::Undo2, "Un-settle thread").on_press(act(actions::unsettle)));
+            buttons.push(action(Icon::Undo2, "Un-settle thread", actions::unsettle));
         } else {
             if self.facts.can_snooze || self.facts.woke {
                 let woke = self.facts.woke;
@@ -344,11 +408,14 @@ impl RowView<'_> {
                 let (target, key) =
                     (self.target.clone(), format!("{}-snooze", row_key(self.target)));
                 let open = button(glyph, label).key(key.clone()).expanded(menu_open);
-                buttons.push(open.on_press(move |app, tx| {
-                    actions::open_snooze_menu(app, tx, &target, key.clone());
-                }));
+                buttons.push(
+                    open.on_press(move |app, tx| {
+                        actions::open_snooze_menu(app, tx, &target, key.clone());
+                    })
+                    .build(self.app),
+                );
             }
-            buttons.push(button(Icon::Check, "Settle thread").on_press(act(actions::settle)));
+            buttons.push(action(Icon::Check, "Settle thread", actions::settle));
         }
         // Keep the time and the title's layout fixed. The fade covers just the title's tail.
         let width = FADE + 31.0 + 22.0 * buttons.len() as f32;
@@ -392,7 +459,7 @@ impl RowView<'_> {
             .items_center()
             .justify_end()
             .child(mark)
-            .children(buttons.into_iter().map(|button| button.build(self.app)));
+            .children(buttons);
         let reveal = |part: El, enter, exit| {
             if menu_open {
                 part
@@ -435,6 +502,7 @@ impl RowView<'_> {
             .gap(6.0)
             .items_center()
             .child(title)
+            .children(self.warning())
             .children(self.pin())
             .children(self.extras(layout, &[Item::Terminals, Item::Issues]))
             .child(self.corner_box(menu_open));
@@ -474,6 +542,7 @@ impl RowView<'_> {
                     .gap(6.0)
                     .items_center()
                     .child(self.title(false, true))
+                    .children(self.warning())
                     .children(extras)
                     .children(self.pin())
                     .children(project)

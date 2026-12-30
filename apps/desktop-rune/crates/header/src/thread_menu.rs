@@ -2,7 +2,7 @@
 
 use rune::{TextEdit, Tx};
 use t3_core::intent::Navigate;
-use t3_core::{App, Route, RpcError, ThreadRef};
+use t3_core::{App, ChatPane, Route, RpcError, ThreadRef};
 use t3_prefs::{client, server, t, t_in};
 use t3_sidebar_row::{toggle_pinned, toggle_settled};
 use t3_store::{Project, Store, Thread, ThreadGroup, Timestamp, new_id};
@@ -22,19 +22,37 @@ pub fn register(app: &mut App) {
             run(app, tx, &thread);
         }
     }
+    app.command("thread.toggleRead", |app, tx| {
+        if tx.key_repeat() || t3_ui::any_open(app) {
+            return;
+        }
+        // A page can embed a bot chat that reads incoming updates automatically.
+        let open = match ChatPane::focused(tx) {
+            ChatPane::Main => current(app),
+            ChatPane::Side => ChatPane::Side.thread(app),
+        };
+        let Some(reference) = open.cloned() else { return };
+        let Some(thread) = app.get::<Store>().thread(&reference) else { return };
+        if !t3_sidebar_row::can_mark_unread(thread) {
+            return;
+        }
+        if thread.is_unread() {
+            t3_store::visit(app, tx, &reference, false, None, report("Failed to mark thread read"));
+        } else {
+            t3_store::mark_unread(app, tx, &reference, report("Failed to mark thread unread"));
+        }
+    });
     app.command("thread.settle", |app, tx| on_current(app, tx, toggle_settled));
     app.command("thread.pin", |app, tx| on_current(app, tx, toggle_pinned));
     app.command("thread.regenerateTitle", |app, tx| on_current(app, tx, regenerate_title));
-    app.command("thread.copyReference", |app, tx| on_current(app, tx, copy_link));
+    app.command("thread.copyReference", copy_reference);
 }
 
+/// What the tab's own menu holds about its thread.
 pub fn tab_actions(app: &App, menu: Menu, reference: &ThreadRef) -> Menu {
     let Some((thread, project)) = thread_and_project(app, reference) else { return menu };
-    let settings = MenuItem::new(project.title.clone())
-        .lead(t3_images::project(app, &reference.environment, project, 16.0))
-        .detail(t(app, "Project settings", &[]));
-    let menu = menu.item(project_settings(reference, thread, settings)).separator();
-    fill(app, menu, reference, thread, Some(project)).separator()
+    let menu = menu.label(t(app, "Thread", &[]));
+    fill(app, menu, reference, thread, Some(project))
 }
 
 fn project_settings(reference: &ThreadRef, thread: &Thread, item: MenuItem) -> MenuItem {
@@ -56,10 +74,12 @@ pub fn fill(
         let reference = reference.clone();
         move |app: &mut App, tx: &mut Tx| run(app, tx, &reference)
     };
-    let pin = if thread.is_pinned() {
-        MenuItem::new(say("Unpin thread")).icon(Icon::PinOff)
-    } else {
-        MenuItem::new(say("Pin thread")).icon(Icon::Pin)
+    // A tab can be pinned too, so its menu says where this one goes.
+    let pin = match (thread.is_pinned(), tab_project.is_some()) {
+        (true, false) => MenuItem::new(say("Unpin thread")).icon(Icon::PinOff),
+        (false, false) => MenuItem::new(say("Pin thread")).icon(Icon::Pin),
+        (true, true) => MenuItem::new(say("Unpin from sidebar")).icon(Icon::PanelLeft),
+        (false, true) => MenuItem::new(say("Pin in sidebar")).icon(Icon::PanelLeft),
     };
     let settle = if thread.is_settled() {
         MenuItem::new(say("Un-settle thread")).icon(Icon::Undo2)
@@ -144,34 +164,24 @@ pub fn fill(
             )
             .item(MenuItem::new(say("Delete")).icon(Icon::Trash2).danger().on_select(act(delete)))
     };
+    let settings = MenuItem::new(say("Project settings")).icon(Icon::Settings);
+    let settings = project_settings(reference, thread, settings);
     if let Some(project) = tab_project {
-        let more = MenuItem::new(say("More thread actions")).icon(Icon::Ellipsis).submenu(|menu| {
-            let menu = organize(menu.maybe(pop_out).maybe(branch)).separator();
-            let menu = other(menu);
-            let scripts = crate::project_scripts(app, &reference.environment, project);
-            let mut menu = menu.item(
-                MenuItem::new(say("Script actions"))
-                    .icon(Icon::Play)
-                    .submenu(|menu| crate::scripts::fill(app, menu, reference, project, &scripts)),
-            );
-            if let Some(folder) = crate::target(app, reference) {
-                menu = menu.item(
-                    MenuItem::new(say("Open in editor"))
-                        .icon(Icon::ExternalLink)
-                        .submenu(|menu| t3_files::open_in::fill(app, menu, &folder, true)),
-                );
-            }
-            remove(menu)
+        let menu = menu.item(rename).item(settle).item(pin).item(copy);
+        let menu = other(organize(menu.maybe(pop_out).maybe(branch)));
+        let scripts = crate::project_scripts(app, &reference.environment, project);
+        let scripts = MenuItem::new(say("Script actions"))
+            .icon(Icon::Play)
+            .submenu(|menu| crate::scripts::fill(app, menu, reference, project, &scripts));
+        let editor = crate::target(app, reference).map(|folder| {
+            MenuItem::new(say("Open in editor"))
+                .icon(Icon::ExternalLink)
+                .submenu(|menu| t3_files::open_in::fill(app, menu, &folder, true))
         });
-        return menu.item(rename).item(pin).item(settle).item(copy).item(more);
+        return remove(menu.item(scripts).maybe(editor).item(settings));
     }
     let menu = organize(menu.maybe(pop_out).maybe(branch).item(pin).item(settle));
-    let settings = MenuItem::new(say("Project settings")).icon(Icon::Settings);
-    remove(
-        other(menu.separator().item(rename))
-            .item(copy)
-            .item(project_settings(reference, thread, settings)),
-    )
+    remove(other(menu.separator().item(rename)).item(copy).item(settings))
 }
 
 fn snooze_item(app: &App, reference: &ThreadRef, thread: &Thread) -> MenuItem {
@@ -213,8 +223,7 @@ fn auto_settle_item(app: &App, reference: &ThreadRef, thread: &Thread) -> MenuIt
     let choice = |label: &str, enabled: bool| {
         let reference = reference.clone();
         MenuItem::new(t(app, label, &[])).radio(never != enabled).on_select(move |app, tx| {
-            let done = report("Failed to update auto-settle");
-            t3_store::set_auto_settle(app, tx, &reference, enabled, done);
+            t3_sidebar_row::set_auto_settle(app, tx, &reference, enabled);
         })
     };
     let item = MenuItem::new(t(app, "Auto-settle behavior", &[])).icon(Icon::Timer);
@@ -237,6 +246,37 @@ fn copy_item(app: &App, reference: &ThreadRef, thread: &Thread) -> MenuItem {
             .item(value(branch, Icon::GitBranch, thread.branch.clone()))
             .item(value(folder, Icon::Folder, path))
     })
+}
+
+fn copy_reference(app: &mut App, tx: &mut Tx) {
+    use t3_right_panel::Reference;
+
+    let target = t3_right_panel::active_reference(app).or_else(|| {
+        let thread = current(app)?;
+        let url = app
+            .get::<Store>()
+            .thread(thread)
+            .and_then(|row| t3_sidebar_row::current_pull_request(row));
+        Some(match url {
+            Some(url) if !url.trim().is_empty() => Reference::PullRequest(url.trim().to_owned()),
+            _ => Reference::Thread(thread.clone()),
+        })
+    });
+    let (value, message) = match target {
+        Some(Reference::PullRequest(url)) => (url, "PR link copied"),
+        Some(Reference::Issue(url)) => (url, "Issue link copied"),
+        Some(Reference::Browser(url)) => (url, "Browser URL copied"),
+        Some(Reference::File(path)) => (path, "File path copied"),
+        Some(Reference::Folder(path)) => (path, "Folder path copied"),
+        Some(Reference::Commit(sha)) => (sha, "Commit SHA copied"),
+        Some(Reference::Thread(thread)) => return copy_link(app, tx, &thread),
+        None => return,
+    };
+    // A link that is still loading must not copy a different reference.
+    if !value.is_empty() {
+        copy(tx, value);
+        toast(app, tx, Toast::success(t(app, message, &[])).key("thread-copied"));
+    }
 }
 
 fn copy_link(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
@@ -401,6 +441,25 @@ pub fn group_dialog(app: &App) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_thread_without_a_panel_still_copies_its_link() {
+        let mut app = t3_core::App::default();
+        t3_ui::register(&mut app);
+        t3_store::register(&mut app);
+        super::register(&mut app);
+        let mut tx = rune::Tx::default();
+        app.route = t3_core::Route::Thread(t3_core::ThreadRef {
+            environment: "remote".into(),
+            thread: "a/b".into(),
+        });
+        assert!(app.run_command("thread.copyReference", &mut tx));
+        assert!(tx.has_pending_copy());
+        app.route = t3_core::Route::Page("issues");
+        let mut tx = rune::Tx::default();
+        assert!(app.run_command("thread.copyReference", &mut tx));
+        assert!(!tx.has_pending_copy());
+    }
+
     #[test]
     fn link_parts_are_safe_in_a_path() {
         assert_eq!(super::encoded("local:a/b (1)"), "local%3Aa%2Fb%20%281%29");

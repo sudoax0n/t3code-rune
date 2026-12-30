@@ -2,11 +2,10 @@
 
 use std::collections::HashMap;
 
+use crate::layout::{self as commands, Command, denied};
 use rune::{El, Tx, col, text};
-use serde::Deserialize;
-use serde_json::json;
 use t3_core::{App, EnvironmentId};
-use t3_prefs::{server, t};
+use t3_prefs::t;
 use t3_settings_general::scope;
 use t3_sidebar_chrome::Member;
 use t3_store::Id;
@@ -16,29 +15,6 @@ use t3_ui::{
 
 use super::{environment_label, failure};
 use crate::pages::words;
-
-#[derive(Clone, Deserialize)]
-struct Command {
-    kind: Kind,
-    command: String,
-    approved: bool,
-}
-
-#[derive(Clone, Copy, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-enum Kind {
-    Create,
-    Remove,
-}
-
-impl Kind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Create => "create",
-            Self::Remove => "remove",
-        }
-    }
-}
 
 #[derive(Default)]
 struct Read {
@@ -64,18 +40,13 @@ pub fn load(app: &mut App, _: &mut Tx, members: &[Member]) {
 
 fn read(app: &mut App, environment: &EnvironmentId, project: Id, key: String) {
     app.get_mut::<Layouts>().0.entry(key.clone()).or_default().busy = true;
-    let payload = json!({ "projectId": project });
-    app.call(environment, "workspace.layoutCommands", payload, move |app, _, answer| {
+    commands::read(app, environment, &project, move |app, _, answer| {
         let answer = answer.map_err(|error| words::why(app, &error));
         let read = app.get_mut::<Layouts>().0.entry(key).or_default();
         read.busy = false;
         read.error = None;
         match answer {
-            Ok(answer) => {
-                let commands = answer["commands"].as_array().into_iter().flatten();
-                read.commands =
-                    Some(commands.filter_map(|it| Command::deserialize(it).ok()).collect());
-            }
+            Ok(commands) => read.commands = Some(commands),
             Err(error) => read.error = Some(error),
         }
     });
@@ -86,23 +57,26 @@ fn approve(app: &mut App, member: &Member, command: &Command) {
     let key = member.key.to_string();
     app.get_mut::<Layouts>().0.entry(key.clone()).or_default().busy = true;
     let approved = !command.approved;
-    let approval =
-        json!({ "kind": command.kind.as_str(), "command": approved.then_some(&command.command) });
     let (environment, project) = (member.environment.clone(), member.project.id.clone());
-    let payload = json!({ "projectId": project, "approvals": [approval] });
-    let again = environment.clone();
-    app.call(&environment, "workspace.approveLayoutCommands", payload, move |app, tx, answer| {
-        if let Err(error) = answer {
-            let title = if approved {
-                "Could not approve the command"
-            } else {
-                "Could not revoke the approval"
-            };
-            let title = t(app, title, &[]);
-            failure(app, tx, title, &error);
-        }
-        read(app, &again, project, key);
-    });
+    commands::save(
+        app,
+        &member.environment,
+        &member.project.id,
+        std::slice::from_ref(command),
+        approved,
+        move |app, tx, answer| {
+            if let Err(error) = answer {
+                let title = if approved {
+                    "Could not approve the command"
+                } else {
+                    "Could not revoke the approval"
+                };
+                let title = t(app, title, &[]);
+                failure(app, tx, title, &error);
+            }
+            read(app, &environment, project, key);
+        },
+    );
 }
 
 pub fn sections(app: &App, members: &[Member]) -> Vec<El> {
@@ -158,13 +132,7 @@ fn section(app: &App, member: &Member, many: bool) -> Option<El> {
 
 fn listed(app: &App, member: &Member, command: &Command, denied: bool, busy: bool) -> El {
     let c = &app.colors;
-    let (title, about) = match command.kind {
-        Kind::Create => (
-            "Create command",
-            "Runs when a worktree thread starts, and when its folder is restored",
-        ),
-        Kind::Remove => ("Remove command", "Runs when a thread's worktree is removed"),
-    };
+    let (title, about) = command.labels();
     let mark = if denied {
         outline_badge(app, t(app, "Off", &[]))
     } else if command.approved {
@@ -180,7 +148,7 @@ fn listed(app: &App, member: &Member, command: &Command, denied: bool, busy: boo
     let off = busy || !scope::is_ready(app, &member.environment) || (!command.approved && denied);
     let (owner, own) = (member.clone(), command.clone());
     let button = Button::new(t(app, word, &[]))
-        .key(format!("layout-{}:{}", command.kind.as_str(), member.key))
+        .key(format!("layout-{}:{}", command.kind(), member.key))
         .kind(look)
         .size(ButtonSize::Xs)
         .disabled(off)
@@ -192,22 +160,11 @@ fn listed(app: &App, member: &Member, command: &Command, denied: bool, busy: boo
         .selectable(true)
         .w_full();
     let code = col().w_full().px(10.0).py(8.0).radius(6.0).fill(c.row_highlight).child(code);
-    let key = format!("layout-row-{}:{}", command.kind.as_str(), member.key);
+    let key = format!("layout-row-{}:{}", command.kind(), member.key);
     SettingsRow::new(key, t(app, title, &[]))
         .after_title(mark)
         .description(t(app, about, &[]))
         .control(button.build(app))
         .below(code)
         .build(app)
-}
-
-/// Why the organization's policy keeps these commands from running.
-fn denied(app: &App, environment: &str) -> Option<String> {
-    let policy = server::config(app, environment)?.get("managedPolicy")?;
-    if policy["limits"]["worktreeLayoutCommands"] != false {
-        return None;
-    }
-    let organization = policy["organization"].as_str()?.to_owned();
-    let words = "{organization}'s policy does not allow project worktree layout commands.";
-    Some(t(app, words, &[("organization", organization.into())]))
 }

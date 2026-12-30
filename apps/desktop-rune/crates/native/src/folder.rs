@@ -23,10 +23,38 @@ pub fn register(app: &mut App) {
 }
 
 pub fn open(app: &mut App, paths: &[PathBuf], tx: &mut Tx) {
-    t3_desktop::raise(app);
+    if !crate::MAC || paths.iter().any(|path| !is_html(path) || path.is_dir()) {
+        t3_desktop::raise(app);
+    }
+    if crate::MAC {
+        for path in paths.iter().filter(|path| is_html(path) && path.is_file()) {
+            if let Some(file) = path.to_str() {
+                app.emit(tx, t3_desktop::WebLink::File(file.to_owned()));
+            }
+        }
+    }
     let folders = paths.iter().filter(|path| path.is_dir()).map(|path| written(path));
     app.get_mut::<Folders>().0.extend(folders);
     deliver(app, tx);
+}
+
+fn is_html(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("htm") || ext.eq_ignore_ascii_case("html"))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn finder_only_opens_absolute_html_paths() {
+    for path in ["/tmp/home.HTM", "/tmp/a b.html"] {
+        assert!(is_html(Path::new(path)));
+    }
+    for path in ["home.html", "/tmp/home.html.js", "/tmp/home", "/tmp/home.pdf"] {
+        assert!(!is_html(Path::new(path)));
+    }
 }
 
 /// Finder ends a folder's path in a slash, projects do not.

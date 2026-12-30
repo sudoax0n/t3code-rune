@@ -58,7 +58,22 @@ pub fn view(pet: &Pet, cx: &mut Cx<Pet>) -> El {
         |key: &'static str| el().key(key).absolute(x - size / 2.0, y - size).size(size, size);
 
     let own = standing("pet").child(sprite(pet)).children(relay(pet)).children(slow_call(pet));
-    let own = own.children(speech(pet));
+    let eye = mind.shown.watching.then(|| {
+        let side = (pet.em() * 1.6).round();
+        pet.raised(side / 2.0)
+            .size(side, side)
+            .items_center()
+            .justify_center()
+            .key("watching")
+            .role("button")
+            .label(pet.t("Stop Watching My Screen"))
+            .on_press(|pet: &mut Pet, tx: &mut Tx| {
+                pet.turn(tx, |mind, _| mind.act(Action::StopWatching))
+            })
+            .child(icon(Icon::Eye, pet.em()).color(pet.colors.text))
+            .pin(Some(0.0), None, None, Some(4.0))
+    });
+    let own = own.children(speech(pet)).children(eye);
     let own = match &mind.walk {
         Some(walk) => own.live_offset(&walk.track),
         None => own,
@@ -67,7 +82,7 @@ pub fn view(pet: &Pet, cx: &mut Cx<Pet>) -> El {
         .h_full()
         .child(standing("visitor").children(visitor(mind)))
         .child(own)
-        .children(mind.menu.map(|open| menu::view(pet, open)))
+        .children(mind.menu.map(|open| menu::view(pet, open, cx.window_size())))
         .children((reduced != mind.reduced).then(|| {
             // Handlers cannot ask for this setting, so the view tells them when it changes.
             el().key(format!("reduced-{reduced}")).on_mount(move |pet: &mut Pet, tx: &mut Tx| {

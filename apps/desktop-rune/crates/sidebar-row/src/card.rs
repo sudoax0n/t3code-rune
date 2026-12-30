@@ -16,7 +16,7 @@ use crate::{actions, row_key};
 
 const PULL_REQUESTS: usize = 8;
 
-pub fn draw(app: &App) {
+pub fn draw(app: &App, width: f32) {
     let Some(target) = &rows(app).card else { return };
     let busy = [THREAD_MENU, SNOOZE_MENU, GROUP_MENU].iter().any(|menu| is_open(app, menu));
     if busy || state::is_renaming(app, target) {
@@ -37,10 +37,10 @@ pub fn draw(app: &App) {
         .on_hover_change(move |app: &mut App, inside, tx: &mut Tx| {
             state::hover(app, tx, &over, inside);
         });
-    let panel = FloatingPlacement::new(Placement::RightStart)
-        .gap(6.0)
-        .apply(panel, row_key(target).as_str());
-    app.popups(|layer| layer.push(motion::grow_from_anchor(panel)));
+    // Beside the sidebar there may be too little room even for one line.
+    let placement = if width < 640.0 { Placement::BottomStart } else { Placement::RightStart };
+    let panel = FloatingPlacement::new(placement).gap(6.0).apply(panel, row_key(target).as_str());
+    app.popups(|layer| layer.push(panel.transition(motion::overlay())));
 }
 
 fn content(app: &App, target: &ThreadRef) -> Option<El> {
@@ -76,6 +76,38 @@ fn content(app: &App, target: &ThreadRef) -> Option<El> {
     if let Some(path) = &thread.worktree_path {
         let name = path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path);
         lines.push(line(muted(Icon::FolderGit2), words(name).elide_middle()));
+    }
+    let warn = |glyph, note: String| {
+        line(
+            icon(glyph, 12.0).color(c.attention),
+            text(note).font(font::SMALL).color(c.attention).wrap().shrink().min_w(0.0),
+        )
+    };
+    if let Some(note) = t3_sidebar_chrome::thread_pressure(app, target) {
+        lines.push(warn(Icon::TriangleAlert, note));
+    }
+    if thread.worktree_path.is_none()
+        && let Some(branch) = thread.branch.as_deref().filter(|it| !it.is_empty())
+        && let Some(project) = facts.project
+        && let Some((watcher, current)) =
+            t3_branch::watch_checkout(app, &target.environment, &project.workspace_root)
+    {
+        lines.push(watcher.absolute(0.0, 0.0));
+        if let Some(actual) = current
+            && actual != branch
+        {
+            lines.push(warn(
+                Icon::CircleAlert,
+                t(app, "You're currently checked out on another branch.", &[]),
+            ));
+        }
+    }
+    let count = t3_terminal::running_count(app, target);
+    if count > 0 {
+        lines.push(line(
+            muted(Icon::SquareTerminal),
+            words(&crate::items::terminal_label(app, count)),
+        ));
     }
     lines.extend(
         model(app, target, thread)

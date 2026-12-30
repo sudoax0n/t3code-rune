@@ -1,8 +1,9 @@
 //! Picks an image in the project as its icon.
 
+use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, icon, row, text};
+use rune::{El, GrowthSpec, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, icon, row, text};
 use serde_json::json;
 use t3_core::{App, EnvironmentId};
 use t3_prefs::t;
@@ -14,7 +15,9 @@ use super::update;
 use crate::pages::words;
 
 const DIALOG: &str = "project-file-picker";
+const LIST: &str = "project-files";
 const LIMIT: usize = 50;
+const ROW_HEIGHT: f32 = 40.0;
 
 struct Search {
     title: String,
@@ -25,7 +28,7 @@ struct Search {
     /// Counts searches, so an old answer cannot replace a newer one.
     asked: u64,
     pending: bool,
-    paths: Vec<String>,
+    paths: Rc<[String]>,
     error: Option<String>,
     at: usize,
 }
@@ -51,7 +54,7 @@ pub fn open(app: &mut App, tx: &mut Tx, title: &str, members: &[Member]) {
         query: TextEdit::new(""),
         asked: 0,
         pending: true,
-        paths: Vec::new(),
+        paths: Rc::default(),
         error: None,
         at: 0,
     });
@@ -60,8 +63,10 @@ pub fn open(app: &mut App, tx: &mut Tx, title: &str, members: &[Member]) {
 }
 
 /// Waits a moment after typing before it asks.
-fn typed(app: &mut App) {
+fn typed(app: &mut App, tx: &mut Tx) {
     let Some(search) = edit(app) else { return };
+    // The first result is the one lit when the answer comes.
+    tx.scroll_to_instant(LIST, 0.0, 0.0);
     search.asked += 1;
     search.pending = true;
     let asked = search.asked;
@@ -96,7 +101,7 @@ fn ask(app: &mut App) {
                 search.error = None;
             }
             Err(error) => {
-                search.paths.clear();
+                search.paths = Rc::default();
                 search.error = Some(error);
             }
         }
@@ -122,17 +127,18 @@ pub fn dialog(app: &App) {
     Dialog::new(DIALOG, label).width(560.0).height(460.0).build(app, |dialog| {
         let field = search_input(&search.query, t(app, "Search image files…", &[]), FieldSize::Md)
             .autofocus()
-            .on_edit_opt(|app: &mut App| {
-                typed(app);
-                edit(app).map(|search| &mut search.query)
-            })
-            .on_key_preview(|app: &mut App, event: &KeyEvent, _: &mut Tx| {
+            .on_edit_opt(|app: &mut App| edit(app).map(|search| &mut search.query))
+            .on_change(typed)
+            .on_key_preview(|app: &mut App, event: &KeyEvent, tx: &mut Tx| {
                 let Some(search) = edit(app) else { return false };
                 let last = search.paths.len().saturating_sub(1);
                 match event.key {
                     Key::Down => search.at = (search.at + 1).min(last),
                     Key::Up => search.at = search.at.saturating_sub(1),
                     _ => return false,
+                }
+                if let Some(path) = search.paths.get(search.at) {
+                    tx.scroll_into_view_in(LIST, row_key(path));
                 }
                 true
             })
@@ -144,6 +150,10 @@ pub fn dialog(app: &App) {
             .build(&app.kit);
         dialog.child(col().w_full().gap(10.0).child(field).child(list(app, search)))
     });
+}
+
+fn row_key(path: &str) -> String {
+    format!("file:{path}")
 }
 
 fn list(app: &App, search: &Search) -> El {
@@ -160,35 +170,47 @@ fn list(app: &App, search: &Search) -> El {
         let words = text(words).font(font::ROW).color(c.text_muted).wrap();
         return col().w_full().py(32.0).items_center().child(words);
     }
-    let rows = search.paths.iter().enumerate().map(|(at, path)| {
-        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
-        let row = row()
-            .key(format!("file:{path}"))
-            .w_full()
-            .h(40.0)
-            .px(10.0)
-            .gap(10.0)
-            .items_center()
-            .radius(6.0)
-            .role("option")
-            .label(path.clone())
-            .cursor(rune::Cursor::Pointer)
-            .on_press(move |app: &mut App, tx: &mut Tx| choose(app, tx, at))
-            .child(icon(Icon::Image.glyph(), 16.0).color(c.text_faint))
-            .child(
-                col()
-                    .min_w(0.0)
-                    .shrink()
-                    .child(text(name).font(font::ROW).color(c.text).truncate())
-                    .child(text(path.clone()).font(font::TINY).color(c.text_faint).truncate()),
-            );
-        if at == search.at { row.fill(c.accent_soft()) } else { row.hover_fill(c.hover()) }
-    });
     let title = text(search.title.clone()).font(font::SMALL_MEDIUM).color(c.text_faint).truncate();
+    let (paths, keys) = (search.paths.clone(), search.paths.clone());
+    let (environment, cwd, lit) = (search.environment.clone(), search.cwd.clone(), search.at);
+    // Only the rows that show are built, so only their pictures are fetched.
+    let rows = col().w_full().growth(GrowthSpec::default()).virtual_rows(
+        paths.len(),
+        ROW_HEIGHT,
+        move |_: &App, at| row_key(&keys[at]).into(),
+        move |app: &App, at| file(app, &environment, &cwd, &paths[at], at, at == lit),
+    );
     col()
-        .key("project-files")
+        .key(LIST)
         .w_full()
         .h(340.0)
         .scroll(ScrollSpec::default())
-        .child(col().w_full().gap(1.0).child(title.px(10.0).pb(4.0)).children(rows))
+        .child(title.px(10.0).pb(4.0))
+        .child(rows)
+}
+
+fn file(app: &App, environment: &EnvironmentId, cwd: &str, path: &str, at: usize, lit: bool) -> El {
+    let c = &app.colors;
+    let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+    let glyph = icon(Icon::Image.glyph(), 16.0).color(c.text_faint);
+    let row = row()
+        .w_full()
+        .h(ROW_HEIGHT)
+        .px(10.0)
+        .gap(10.0)
+        .items_center()
+        .radius(6.0)
+        .role("option")
+        .label(path.to_owned())
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |app: &mut App, tx: &mut Tx| choose(app, tx, at))
+        .child(t3_images::file(app, environment, cwd, path, 24.0, glyph))
+        .child(
+            col()
+                .min_w(0.0)
+                .shrink()
+                .child(text(name).font(font::ROW).color(c.text).truncate())
+                .child(text(path.to_owned()).font(font::TINY).color(c.text_faint).truncate()),
+        );
+    if lit { row.fill(c.accent_soft()) } else { row.hover_fill(c.hover()) }
 }

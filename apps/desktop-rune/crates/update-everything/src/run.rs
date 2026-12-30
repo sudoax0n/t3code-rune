@@ -105,7 +105,7 @@ pub fn begin(app: &mut App, tx: &mut Tx, plan: Plan) {
         })
         .collect();
     let starts: Vec<_> = rows.iter().map(|row| (row.id.clone(), row.providers)).collect();
-    let local = if plan.app.is_some() { Local::Downloading } else { Local::None };
+    let local = plan.app.clone().map_or(Local::None, Local::Downloading);
     set(app, tx, local, rows);
     for (id, has_providers) in starts {
         if !has_providers {
@@ -114,8 +114,8 @@ pub fn begin(app: &mut App, tx: &mut Tx, plan: Plan) {
             finish_providers(app, tx, &id, None);
         }
     }
-    if plan.app.is_some() {
-        prepare_update(app, tx);
+    if let Some(version) = plan.app {
+        prepare_update(app, tx, &version);
         local_moved(app, tx);
     }
     advance(app, tx);
@@ -167,28 +167,31 @@ fn local_moved(app: &mut App, tx: &mut Tx) {
             ui_state::remove(app, SAVED);
             "Could not install update"
         }
-        (Phase::Updating, Local::Downloading) => match status {
-            UpdateStatus::Ready => {
-                let version = updates(app).version.clone().unwrap_or_default();
+        (Phase::Updating, Local::Downloading(version)) => {
+            if updates(app).version.as_ref() != Some(version) {
+                "The available update changed. Review the new version before updating."
+            } else if status == UpdateStatus::Ready {
+                let version = version.clone();
                 if let Some(run) = self::run(app) {
                     run.local = Local::Ready(version);
                 }
                 return;
+            } else if status == UpdateStatus::Downloading {
+                return;
+            } else {
+                "Could not download update"
             }
-            UpdateStatus::Checking | UpdateStatus::Downloading | UpdateStatus::Installing => return,
-            // A check found a newer one in the meantime.
-            UpdateStatus::Available if reason.is_none() => return prepare_update(app, tx),
-            _ => "Could not download update",
-        },
+        }
         _ => return,
     };
-    let line = reason.map(|reason| {
-        let failure = format!("{}: {reason}", t(app, failed, &[]));
-        t(app, "This app: {failure}", &[("failure", failure.into())])
-    });
+    let mut failure = t(app, failed, &[]);
+    if let Some(reason) = reason {
+        failure = format!("{failure}: {reason}");
+    }
+    let line = t(app, "This app: {failure}", &[("failure", failure.into())]);
     if let Some(run) = self::run(app) {
         (run.phase, run.local) = (Phase::Updating, Local::None);
-        run.tally.failures.extend(line);
+        run.tally.failures.push(line);
     }
     tx.animated();
 }
@@ -246,12 +249,11 @@ pub fn postpone(app: &mut App, tx: &mut Tx) {
 pub fn install(app: &mut App, tx: &mut Tx) {
     let (status, version) = (updates(app).status, updates(app).version.clone());
     let Some(run) = run(app) else { return };
-    if status != UpdateStatus::Ready {
-        // The hourly check came in between, and may have found a newer version.
-        (run.phase, run.local) = (Phase::Updating, Local::Downloading);
-        local_moved(app, tx);
-        return advance(app, tx);
+    let Local::Ready(reviewed) = &run.local else { return };
+    if status != UpdateStatus::Ready || version.as_ref() != Some(reviewed) {
+        return postpone(app, tx);
     }
+    let version = reviewed.clone();
     run.phase = Phase::Installing;
     let tally = run.tally.clone();
     let open: Vec<EnvironmentId> =
@@ -262,7 +264,7 @@ pub fn install(app: &mut App, tx: &mut Tx) {
     });
     let saved = Saved {
         at: now_ms(),
-        version: version.unwrap_or_default(),
+        version,
         servers: tally.servers,
         providers: tally.providers.into_iter().collect(),
         failures: tally.failures,
@@ -384,4 +386,18 @@ fn tick(app: &mut App) {
             tick(app);
         }
     });
+}
+
+#[test]
+fn a_different_release_cannot_trigger_the_restart_countdown() {
+    let (mut app, tx) = (App::default(), &mut Tx::default());
+    t3_desktop::register(&mut app);
+    app.insert(State::default());
+    set(&mut app, tx, Local::Downloading("0.1.15".into()), Vec::new());
+    t3_desktop::pretend_update(&mut app, tx, UpdateStatus::Ready, "0.1.16", 100);
+    local_moved(&mut app, tx);
+    let run = run(&mut app).unwrap();
+    assert_eq!(run.local, Local::None);
+    assert_eq!(run.next(|_| false), Step::Report);
+    assert_eq!(run.tally.failures.len(), 1);
 }

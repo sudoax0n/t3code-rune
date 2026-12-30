@@ -1,13 +1,10 @@
 //! The page heading, the scroller and the navigation beside it.
 
-use rune::{
-    Cx, El, Key, KeyEvent, ScrollPos, ScrollSpec, SpringPair, TextEdit, Transition, Tx, col, row,
-    text,
-};
+use rune::{Cx, El, Key, KeyEvent, ScrollPos, ScrollSpec, TextEdit, Tx, col, row, text};
 use t3_core::intent::Navigate;
-use t3_core::{App, Route, motion};
+use t3_core::{App, Route};
 use t3_prefs::t;
-use t3_ui::{Button, ButtonKind, ButtonSize, Icon, font};
+use t3_ui::{Button, ButtonKind, ButtonSize, Icon, font, scroll_bar};
 
 use crate::{Settings, jump, nav, notice, pages, scope_menus, sections};
 
@@ -82,11 +79,35 @@ pub fn frame(app: &App, cx: &mut Cx<App>, section: &'static str, content: El) ->
 }
 
 fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if page_keys(app, event, tx) {
+        return true;
+    }
     let slash = matches!(&event.key, Key::Text(typed) if typed == "/") && !tx.text_focused();
     if !slash && !(event.is_command('f') && !event.mods.shift) {
         return false;
     }
     nav::focus_search(app, tx);
+    true
+}
+
+/// Settings open with focus on the frame, outside the page. The page keys would then move the list
+/// of pages, the first thing that scrolls.
+fn page_keys(app: &App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    let mods = event.mods;
+    let plain = !(mods.cmd || mods.ctrl || mods.alt || mods.shift || mods.logo);
+    let elsewhere = tx.text_focused() || tx.focus_within(nav::NAV) || tx.focus_within(CONTENT);
+    let Some(Route::Settings(section)) = app.modal else { return false };
+    if !plain || elsewhere {
+        return false;
+    }
+    let page = scroller_key(sections::find(section).map_or(section, |section| section.id));
+    match event.key {
+        Key::PageUp => tx.scroll_page(page, -1),
+        Key::PageDown => tx.scroll_page(page, 1),
+        Key::Home => tx.scroll_to_instant(page, 0.0, 0.0),
+        Key::End => tx.scroll_to_bottom_instant(page),
+        _ => return false,
+    }
     true
 }
 
@@ -109,7 +130,8 @@ fn header(app: &App, section: &'static str, compact: bool) -> El {
         .color(c.text_strong)
         .truncate()
         .shrink()
-        .role("heading");
+        .role("heading")
+        .level(1);
     let restore = (section == "general").then(|| pages::restore::button(app, compact));
     let close = Button::icon(Icon::X, t(app, "Close settings", &[]))
         .key("settings-close")
@@ -170,10 +192,7 @@ fn page(app: &App, section: &'static str, content: El) -> El {
             tx.live_only();
             app.get_mut::<Settings>().offsets.insert(section, at.offset[1]);
         })
-        .child(page)
-        // The old page goes at once: two pages of rows showing through each other read as noise.
-        .transition(
-            Transition::opacity().springs(SpringPair::new(motion::CONTROL, SpringPair::NONE.exit)),
-        );
-    col().w_full().grow(1.0).min_h(0.0).child(scroller)
+        // The enclosing modal already fades in. Keep its text in the same layer.
+        .child(page);
+    col().w_full().grow(1.0).min_h(0.0).child(scroll_bar(app, scroller))
 }

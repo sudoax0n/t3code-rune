@@ -42,6 +42,13 @@ fn setup(app: &mut App) {
     t3_markdown::register(app);
     t3_documents::register(app);
     t3_files::register(app);
+    t3_branch::register(app);
+    t3_composer_menus::register(app);
+    t3_model_picker::register(app);
+    t3_attachments::register(app);
+    t3_queue::register(app);
+    t3_requests::register(app);
+    t3_composer::register(app);
     t3_file_preview::register(app);
     t3_settings_appearance::register(app);
     let light = std::env::var("THEME").is_ok_and(|theme| theme == "light");

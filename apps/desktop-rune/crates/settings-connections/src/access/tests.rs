@@ -157,3 +157,57 @@ fn stream_events_change_one_entry() {
     Snapshot::apply(&mut lists, gone).unwrap();
     assert!(lists.unwrap().client_sessions.is_empty());
 }
+
+#[test]
+fn new_devices_start_quiet_and_count_once_across_managed_hosts() {
+    let device = |address: &str| {
+        json!({
+            "approvedAt": iso(NOW), "proofKeyThumbprint": "phone",
+            "client": {"label":"Phone", "ipAddress":address}
+        })
+    };
+    let a = snapshot(vec![], vec![], vec![device("192.0.2.1")]);
+    let b = snapshot(vec![], vec![], vec![device("192.0.2.2")]);
+    let mut host = env("A", Some(&a));
+    let mut notice = super::notices::Notice::default();
+    assert_eq!(notice.watch(&host, Some(0)), Some(NOW));
+    host.approval_required = false;
+    assert_eq!(notice.watch(&host, None), Some(NOW));
+    assert_eq!(notice.watch(&host, Some(NOW)), None);
+    assert!(notice.hosts.is_empty());
+    assert_eq!(notice.watch(&host, Some(NOW - 1)), None);
+    host = env("B", Some(&b));
+    host.approval_required = false;
+    host.can_write = false;
+    assert_eq!(notice.watch(&host, Some(0)), None);
+    assert_eq!(notice.hosts.len(), 1);
+    host.can_write = true;
+    assert_eq!(notice.watch(&host, Some(0)), None);
+    assert_eq!(notice.hosts.len(), 2);
+    assert_eq!(notice.devices.len(), 1);
+    assert_eq!(notice.devices["phone"].ip_address, None);
+}
+
+#[test]
+fn first_sign_in_while_settings_load_is_not_part_of_the_baseline() {
+    let event = |devices: Value| {
+        json!({
+            "type":"snapshot",
+            "payload": {"clientSessions":[], "pairingLinks":[], "connectDevices":devices}
+        })
+    };
+    let joined = event(json!([{
+        "approvedAt":iso(NOW), "proofKeyThumbprint":"tablet",
+        "client":{"label":"iPad","os":"iPadOS"}
+    }]));
+    let mut lists = None;
+    let baseline =
+        Snapshot::apply_batch(&mut lists, vec![event(json!([])), joined.clone()]).unwrap();
+    assert_eq!(baseline, Some(0));
+    assert_eq!(Snapshot::apply_batch(&mut lists, vec![joined]).unwrap(), None);
+    let mut host = env("Studio", lists.as_ref());
+    host.approval_required = false;
+    let mut notice = super::notices::Notice::default();
+    notice.watch(&host, baseline);
+    assert_eq!(notice.devices["tablet"].label.as_deref(), Some("iPad"));
+}

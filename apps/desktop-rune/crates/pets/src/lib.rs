@@ -11,6 +11,7 @@ mod overlay;
 mod presence;
 mod publisher;
 mod reply;
+mod screen;
 mod sheets;
 mod snapshot;
 mod speech;
@@ -33,6 +34,7 @@ pub fn register(app: &mut App) {
     app.insert(publisher::Publisher::default());
     app.insert(sheets::Sheets::default());
     app.insert(talk::Talk::default());
+    app.insert(screen::Screen::default());
     bots::register(app);
     drift::register(app);
     app.on::<ShellChanged>(|app, tx, _| publisher::refresh(app, tx));

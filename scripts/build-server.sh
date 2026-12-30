@@ -14,6 +14,14 @@ git sparse-checkout set apps packages scripts patches oxlint-plugin-t3code infra
 git fetch --depth=1 --filter=blob:none origin "$pin"
 git checkout --quiet --detach FETCH_HEAD
 [[ $(git rev-parse HEAD) == "$pin" ]]
+# Default groups on in the bundled server. Saved settings and managed policy still take precedence.
+git apply --unidiff-zero <<'PATCH'
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -1729 +1729 @@
+-  threadGroupsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
++  threadGroupsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+PATCH
 # Changes the pinned commit does not have yet. Remove each once the pin includes it.
 git apply "$root"/scripts/server-patches/*.patch
 # Neither a local desktop session nor its relay configuration belongs in the bundle.
@@ -25,7 +33,15 @@ if [[ ${TARGET_PLATFORM:-} == win32 && $(node -p process.platform) != win32 ]]; 
   curl -fsSL --retry 3 -o "$work/$node.zip" "$url/$node.zip"
   curl -fsSL --retry 3 "$url/SHASUMS256.txt" | grep " $node.zip\$" | (cd "$work" && sha256sum -c -)
   unzip -q "$work/$node.zip" "$node/node.exe" "$node/LICENSE" -d "$work"
-  export WINDOWS_NODE=$work/$node/node.exe
+  export TARGET_NODE=$work/$node/node.exe
+elif [[ ${TARGET_PLATFORM:-$(node -p process.platform)} == darwin && ${TARGET_CPU:-$(node -p process.arch)} != "$(node -p process.arch)" ]]; then
+  # The Intel server ships the Intel build of the same Node.
+  node=node-$(node -p process.version)-darwin-$TARGET_CPU
+  url=https://nodejs.org/dist/$(node -p process.version)
+  curl -fsSL --retry 3 -o "$work/$node.tar.gz" "$url/$node.tar.gz"
+  curl -fsSL --retry 3 "$url/SHASUMS256.txt" | grep " $node.tar.gz\$" | (cd "$work" && shasum -a 256 -c -)
+  tar -xzf "$work/$node.tar.gz" -C "$work" "$node/bin/node" "$node/LICENSE"
+  export TARGET_NODE=$work/$node/bin/node
 fi
 vp install --frozen-lockfile --filter t3... --filter @t3tools/monorepo --filter @t3tools/scripts...
 (cd apps/server && vp pack)

@@ -13,12 +13,18 @@ t3-core = { path = "../core" }
 t3-cloud = { path = "../cloud" }
 t3-composer-menus = { path = "../composer-menus" }
 t3-images = { path = "../images" }
+t3-settings-system = { path = "../settings-system" }
 t3-store = { path = "../store" }
 t3-ui = { path = "../ui" }
 t3-prefs = { path = "../prefs" }
 t3-markdown = { path = "../markdown" }
 t3-diff = { path = "../diff" }
 regex = "1"
+md-5 = "0.11"
+percent-encoding = "2"
+sha1 = "0.11"
+sha2 = "0.11"
+url = "2"
 ureq = { version = "3", features = ["json"] }
 
 [dev-dependencies]

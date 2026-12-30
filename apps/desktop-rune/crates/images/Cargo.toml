@@ -12,3 +12,4 @@ t3-prefs = { path = "../prefs" }
 t3-store = { path = "../store" }
 t3-ui = { path = "../ui" }
 ureq = "3"
+unicode-segmentation = "1"

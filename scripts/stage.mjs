@@ -14,11 +14,12 @@ import root from "../package.json" with { type: "json" };
 import server from "../apps/server/package.json" with { type: "json" };
 
 const stage = path.resolve(process.argv[2]);
-const platform = { darwin: "mac", win32: "win", linux: "linux" }[process.env.TARGET_PLATFORM || process.platform];
+const os = process.env.TARGET_PLATFORM || process.platform;
+const platform = { darwin: "mac", win32: "win", linux: "linux" }[os];
 const windows = platform === "win";
-const cross = windows && process.platform !== "win32";
-const arch = cross ? "x64" : process.arch;
-const nodeProgram = process.env.WINDOWS_NODE ?? process.execPath;
+const arch = process.env.TARGET_CPU || (windows && process.platform !== "win32" ? "x64" : process.arch);
+const cross = os !== process.platform || arch !== process.arch;
+const nodeProgram = process.env.TARGET_NODE ?? process.execPath;
 const yaml = createRequire(new URL("../apps/server/package.json", import.meta.url))("yaml");
 const dest = (file) => path.join(stage, file);
 
@@ -49,7 +50,7 @@ if (process.argv[3] === "prepare") {
     pruneOnnxBindings(stage, platform, arch), pruneCursorSdkBuilds(stage),
   ]).pipe(Effect.provide(NodeServices.layer)));
   const pty = dest("node_modules/node-pty");
-  if (cross) {
+  if (cross && windows) {
     // What node-pty's own install script does on Windows.
     const conpty = path.join(pty, "third_party/conpty");
     const [version] = fs.readdirSync(conpty);
@@ -59,7 +60,7 @@ if (process.argv[3] === "prepare") {
   }
   const prebuilds = "node_modules/node-pty/prebuilds";
   for (const entry of fs.readdirSync(dest(prebuilds))) {
-    if (entry !== (windows ? "win32" : process.platform) + "-" + arch) fs.rmSync(dest(prebuilds + "/" + entry), { recursive: true });
+    if (entry !== os + "-" + arch) fs.rmSync(dest(prebuilds + "/" + entry), { recursive: true });
   }
   // The native bindings are installed now. Keep their runtime JS, binaries and licences.
   for (const entry of ["package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml", "patches",

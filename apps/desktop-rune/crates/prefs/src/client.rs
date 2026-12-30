@@ -11,6 +11,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use rune::Tx;
+use serde::Deserialize;
+use serde_json::{Map, Value};
 use t3_core::App;
 
 pub use crate::client_settings::*;
@@ -67,10 +69,31 @@ pub fn update(app: &mut App, tx: &mut Tx, change: impl FnOnce(&mut ClientSetting
     app.emit(tx, ClientSettingsChanged { before });
 }
 
+/// Takes over the settings of another app that keeps the same ones. Without `replace`, only those
+/// still at their default change.
+pub fn adopt(app: &mut App, tx: &mut Tx, theirs: Map<String, Value>, replace: bool) {
+    update(app, tx, |settings| {
+        let defaults = to_map(&ClientSettings::default());
+        let mut own = to_map(settings);
+        for (key, value) in theirs {
+            let is_free = replace || own.get(&key) == defaults.get(&key);
+            let alone = Map::from_iter([(key.clone(), value.clone())]);
+            // Onboarding is about this app.
+            if is_free
+                && key != "onboardingCompletedAt"
+                && ClientSettings::deserialize(alone).is_ok()
+            {
+                own.insert(key, value);
+            }
+        }
+        *settings = lenient(&own);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::fs;
 
     fn folder(name: &str) -> std::path::PathBuf {
@@ -122,6 +145,29 @@ mod tests {
             serde_json::from_str::<Value>(&saved).unwrap(),
             json!({"v": 1, "settings": {"confirmQuit": false, "wordWrap": false, "readAloud": {"voice": "ada"}}}),
         );
+    }
+
+    #[test]
+    fn another_apps_settings_replace_only_what_they_may() {
+        for (replace, size) in [(true, 18), (false, 15)] {
+            let dir = folder(&format!("adopt-{replace}"));
+            let mut app = App::default();
+            register(&mut app, &dir);
+            update(&mut app, &mut Tx::default(), |settings| settings.font_size_code = 15);
+            let theirs = json!({
+                "fontSizeCode": 18,
+                "wordWrap": false,
+                "chatWidth": "enormous",
+                "onboardingCompletedAt": "2026-01-01T00:00:00.000Z",
+            });
+            let Value::Object(theirs) = theirs else { unreachable!() };
+            adopt(&mut app, &mut Tx::default(), theirs, replace);
+
+            let expected =
+                ClientSettings { font_size_code: size, word_wrap: false, ..Default::default() };
+            assert_eq!(settings(&app), &expected);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

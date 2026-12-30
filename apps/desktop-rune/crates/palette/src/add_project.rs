@@ -97,7 +97,6 @@ pub fn sources(app: &App, environment: &EnvironmentId) -> Group {
     let mut items = Vec::new();
     let mut add = |key: &str, title, note, icon, terms: &[&str], page: Page, typed: String| {
         let open = move |app: &mut App, tx: &mut Tx| {
-            browse::forget(app);
             push(app, tx, page.clone(), &typed);
         };
         let mut item = Item::new(key, t(title), Lead::Icon(icon), open).terms(terms).more();
@@ -183,6 +182,10 @@ pub fn use_folder(
     match purpose {
         Purpose::AddProject => add(app, tx, environment, folder),
         Purpose::Clone(clone) => clone::start(app, tx, environment, clone, folder),
+        Purpose::Recover(request) => {
+            close(app, tx);
+            request.choose(app, tx, Some(folder));
+        }
         Purpose::Thread(thread) => {
             let branch = app.get::<Store>().thread(thread).and_then(|row| row.branch.clone());
             set_workspace(

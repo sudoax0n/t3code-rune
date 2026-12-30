@@ -16,6 +16,7 @@ t3-store = { path = "../store" }
 t3-ui = { path = "../ui" }
 t3-prefs = { path = "../prefs" }
 t3-pr-detail = { path = "../pr-detail" }
+t3-markdown = { path = "../markdown" }
 icu_normalizer = "2"
 
 [dev-dependencies]

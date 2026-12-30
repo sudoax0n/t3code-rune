@@ -1,7 +1,7 @@
 //! The system tray on Windows and Linux, and the thread menu in the Mac menu bar.
 
 use rune::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx};
-use t3_core::{App, ThreadRef};
+use t3_core::{App, ThreadRef, intent::DesktopPetVisible};
 use t3_prefs::{LanguageChanged, client, t, t_in, ui_state};
 
 use crate::overview::{Overview, Row};
@@ -23,6 +23,14 @@ struct State {
 pub fn register(app: &mut App) {
     app.insert(State::default());
     if cfg!(any(windows, target_os = "linux")) {
+        app.insert(DesktopPetVisible(false));
+        app.on::<DesktopPetVisible>(|app, _, visible| {
+            let pet = app.get_mut::<DesktopPetVisible>();
+            let was_out = std::mem::replace(&mut pet.0, visible.0);
+            if was_out && !visible.0 && !can_hide(app) {
+                restore_hidden(app);
+            }
+        });
         app.on::<client::ClientSettingsChanged>(|app, _, change| {
             if change.before.keep_running_in_tray != client::settings(app).keep_running_in_tray {
                 show(app);
@@ -40,9 +48,7 @@ pub fn set(app: &mut App, on: bool) {
 
 #[cfg(any(windows, target_os = "linux"))]
 pub fn close(app: &mut App, tx: &mut Tx) -> rune::CloseResponse {
-    // On Linux the icon can exist without a desktop panel to display it.
-    let shown = app.get::<State>().tray.as_ref().and_then(Tray::host_shown);
-    if shown == Some(true)
+    if can_hide(app)
         && let Some(handle) = &app.handle
     {
         handle.hide();
@@ -50,6 +56,12 @@ pub fn close(app: &mut App, tx: &mut Tx) -> rune::CloseResponse {
         return rune::CloseResponse::Defer;
     }
     rune::CloseResponse::Close
+}
+
+fn can_hide(app: &App) -> bool {
+    // Linux may have no panel to display the icon. The pet has its own Open Chat and Quit.
+    app.try_get::<DesktopPetVisible>().is_some_and(|pet| pet.0)
+        || app.get::<State>().tray.as_ref().and_then(Tray::host_shown) == Some(true)
 }
 
 fn restore_hidden(app: &App) {
@@ -68,10 +80,11 @@ pub fn show(app: &mut App) {
         cfg!(any(windows, target_os = "linux")) && client::settings(app).keep_running_in_tray
     };
     if !enabled {
-        if !MAC && app.get::<State>().tray.is_some() {
+        let removed = app.get::<State>().tray.is_some();
+        *app.get_mut::<State>() = State::default();
+        if !MAC && removed && !can_hide(app) {
             restore_hidden(app);
         }
-        *app.get_mut::<State>() = State::default();
         return;
     }
     if app.get::<State>().tray.is_some() || rune::is_headless() {
@@ -93,7 +106,11 @@ pub fn show(app: &mut App) {
         TrayEvent::Menu(id) => handle.update(move |app, tx| pick(app, tx, &id)),
         TrayEvent::Activate { token: Some(token) } => handle.activate(token),
         TrayEvent::Activate { token: None } => handle.open(),
-        TrayEvent::HostChanged(false) => handle.update(|app, _| restore_hidden(app)),
+        TrayEvent::HostChanged(false) => handle.update(|app, _| {
+            if !can_hide(app) {
+                restore_hidden(app);
+            }
+        }),
         _ => {}
     });
     app.get_mut::<State>().tray = tray.ok();
@@ -154,5 +171,23 @@ fn pick(app: &mut App, tx: &mut Tx, id: &str) {
                 t3_desktop::show_thread(app, tx, thread);
             }
         }
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_visible_pet_keeps_the_app_without_a_tray() {
+        let mut app = App::default();
+        let tx = &mut Tx::default();
+        register(&mut app);
+        app.emit(tx, t3_core::intent::Connected("no-bots".into()));
+        assert!(!can_hide(&app));
+        app.emit(tx, DesktopPetVisible(true));
+        assert!(can_hide(&app));
+        app.emit(tx, DesktopPetVisible(false));
+        assert!(!can_hide(&app));
     }
 }

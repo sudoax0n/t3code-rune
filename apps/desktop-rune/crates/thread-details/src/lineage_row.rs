@@ -262,7 +262,7 @@ fn merge_button(
         .build(app)
 }
 
-pub(crate) fn remote_row(app: &App, agent: &Subagent) -> El {
+pub(crate) fn remote_row(app: &App, parent: &ThreadRef, agent: &Subagent) -> El {
     let title = agent.remote_child.as_ref().and_then(|child| {
         let environment = child.environment_id.clone();
         let there = ThreadRef { environment, thread: child.thread_id.clone() };
@@ -287,12 +287,12 @@ pub(crate) fn remote_row(app: &App, agent: &Subagent) -> El {
             text(format!("{on} · {words}")).font(font::TINY).color(color).truncate().max_w(140.0),
         );
     let Some(child) = &agent.remote_child else { return row };
-    if !app.environments.contains_key(&child.environment_id) {
-        return row.help(title).help_side(Side::Left);
-    }
-    let hint = t3_prefs::t!(app, "Open on {label}", label = label);
     let environment = child.environment_id.clone();
     let there = ThreadRef { environment, thread: child.thread_id.clone() };
+    if !app.environments.contains_key(&child.environment_id) {
+        return linked_row(app, parent, &there, title, row);
+    }
+    let hint = t3_prefs::t!(app, "Open on {label}", label = label);
     let row = row.help(lines([Some(title.clone()), Some(hint)])).help_side(Side::Left);
     pressable(app, row, title, move |app: &mut App, tx: &mut Tx| {
         app.emit(tx, intent::Navigate(Route::Thread(there.clone())));
@@ -300,7 +300,7 @@ pub(crate) fn remote_row(app: &App, agent: &Subagent) -> El {
 }
 
 /// The agent on another machine that started this thread.
-pub(crate) fn delegated_row(app: &App, from: &ThreadReference) -> Option<El> {
+pub(crate) fn delegated_row(app: &App, parent: &ThreadRef, from: &ThreadReference) -> Option<El> {
     let environment = from.environment_id.clone()?;
     let there = ThreadRef { environment, thread: from.thread_id.clone() };
     let known = app.get::<Store>().thread(&there).map(|thread| thread.title.clone());
@@ -314,11 +314,20 @@ pub(crate) fn delegated_row(app: &App, from: &ThreadReference) -> Option<El> {
         .child(name(app, title.clone()))
         .children(on);
     let Some(label) = label else {
-        return Some(row.help(title).help_side(Side::Left));
+        return Some(linked_row(app, parent, &there, title, row));
     };
     let hint = t3_prefs::t!(app, "Open parent agent on {label}", label = label);
     let row = row.help(lines([Some(title.clone()), Some(hint)])).help_side(Side::Left);
     Some(pressable(app, row, title, move |app: &mut App, tx: &mut Tx| {
         app.emit(tx, intent::Navigate(Route::Thread(there.clone())));
     }))
+}
+
+fn linked_row(app: &App, parent: &ThreadRef, target: &ThreadRef, title: String, row: El) -> El {
+    let Some(request) =
+        t3_prefs::server::LinkedThreadRequest::new(app, &parent.environment, target)
+    else {
+        return row.help(title).help_side(Side::Left);
+    };
+    pressable(app, row, title, move |app: &mut App, tx: &mut Tx| app.emit(tx, request.clone()))
 }

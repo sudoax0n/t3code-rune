@@ -7,7 +7,6 @@ use rune_kit::diff::FileStatus;
 use t3_core::intent::{OpenPanel, Panel as Opened};
 use t3_core::{App, ThreadRef, motion};
 use t3_prefs::t;
-use t3_store::Store;
 use t3_ui::{Button, ButtonSize, Icon, Menu, MenuItem, font, icon, text_button};
 
 use crate::head::{FileHead, file_head, viewed_mark};
@@ -27,12 +26,13 @@ fn absolute(app: &App, thread: &ThreadRef, entry: &Entry) -> Option<String> {
         Some(Query::Git { cwd, .. }) if Some(cwd) != folder.as_ref() => Some(cwd.clone()),
         _ => {
             // Git names files from the top of the repository, which a project may be a part of.
-            let store = app.get::<Store>();
-            let row = store.thread(thread)?;
-            let project = store.project(&thread.environment, &row.project_id);
-            let top =
-                project.and_then(|project| project.repository_identity.as_ref()?.root_path.clone());
-            top.filter(|_| row.worktree_path.is_none()).or(folder)
+            let (project, cwd) = t3_branch::project_folder(app, thread)?;
+            project
+                .repository_identity
+                .as_ref()
+                .filter(|_| cwd == project.workspace_root)
+                .and_then(|repo| repo.root_path.clone())
+                .or(folder)
         }
     };
     Some(paths::join(&root?, &entry.path))

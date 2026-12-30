@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde_json::Value;
 use t3_store::{Actor, Attachment, Id, Status, UserMessage};
 
@@ -224,6 +225,44 @@ pub fn fenced(text: &str) -> Vec<Range<usize>> {
         }
     }
     found
+}
+
+/// Makes a link of each address that Chinese, Japanese or Korean words follow without a space. The
+/// renderer would take those for a part of it. Code, HTML and links stay as written.
+pub fn close_addresses(text: String) -> String {
+    if text.is_ascii() || !text.contains("://") {
+        return text;
+    }
+    let as_written: Vec<_> = Parser::new_ext(&text, Options::ENABLE_TABLES)
+        .into_offset_iter()
+        .filter(|(event, _)| {
+            matches!(
+                event,
+                Event::Code(_)
+                    | Event::Html(_)
+                    | Event::InlineHtml(_)
+                    | Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. })
+            )
+        })
+        .map(|(_, range)| range)
+        .collect();
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for (at, _) in text.match_indices("http") {
+        let (before, rest) = text.split_at(at);
+        let is_address = rest.starts_with("http://") || rest.starts_with("https://");
+        if at < from
+            || !is_address
+            || before.ends_with(|c: char| c.is_ascii_alphanumeric())
+            || as_written.iter().any(|range| range.contains(&at))
+        {
+            continue;
+        }
+        out.push_str(&text[from..at]);
+        from = at + t3_markdown::push_address(&mut out, rest).unwrap_or(0);
+    }
+    out.push_str(&text[from..]);
+    out
 }
 
 /// `text` with every reference swapped for what `with` returns.

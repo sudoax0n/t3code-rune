@@ -1,12 +1,13 @@
 //! Icons in front of links, and pictures inside table cells.
 
-use rune::{Color, El, InlineAlign, InlineBox, SurfaceFit, el, icon};
+use rune::{Color, Cursor, El, InlineAlign, InlineBox, PointerPress, SurfaceFit, Tx, el, icon};
 use rune_kit::{InlineBoxItem, InlineDecorations, InlineTextCtx};
+use t3_core::App;
 use t3_ui::Icon;
 
 use crate::links::{self, Target};
 use crate::media::icon_key;
-use crate::open::place;
+use crate::open::{self, place};
 use crate::view::Look;
 
 const SIZE: f32 = 14.0;
@@ -23,16 +24,17 @@ pub fn decorate(look: &Look, ctx: &InlineTextCtx<'_>, text: &str) -> InlineDecor
         if start >= end {
             continue;
         }
-        let lead = match links::target(href) {
+        let target = links::target(href);
+        let lead = match &target {
             Target::File(file) | Target::NamedFile(file) => t3_ui::file_icon(&file.path, SIZE),
             Target::Thread(_) => mark(Icon::MessageSquare, look.colors.text_muted),
-            Target::Web(url) if look.references.contains(&url) => continue,
-            Target::Web(url) => match site(look, &url) {
+            Target::Web(url) if look.references.contains(url) => continue,
+            Target::Web(url) => match site(look, url) {
                 Some(lead) => lead,
                 None => continue,
             },
             Target::Image(source) => {
-                if let Some((slot, picture)) = thumbnail(look, &source) {
+                if let Some((slot, picture)) = thumbnail(look, source) {
                     let item = InlineBoxItem::replace(*start..*end, slot, picture);
                     out.push_inline_box(item.copy_replaced(false));
                 }
@@ -41,13 +43,37 @@ pub fn decorate(look: &Look, ctx: &InlineTextCtx<'_>, text: &str) -> InlineDecor
             Target::Fragment(_) => continue,
         };
         let slot = InlineBox::new(SIZE + SPACE, SIZE).align(InlineAlign::TextCenter);
-        out.push_box_at(
-            *start,
-            slot.keep_with_next(true),
-            el().size(SIZE + SPACE, SIZE).child(lead),
-        );
+        let mut icon = el().size(SIZE + SPACE, SIZE).child(lead);
+        if let (Some(thread), Target::File(file) | Target::NamedFile(file)) =
+            (look.thread.as_ref(), target)
+        {
+            let thread = thread.clone();
+            icon = icon.drag_preview_label(file.name()).drag_out(move |app: &App| {
+                let root = open::root(app, Some(&thread))?;
+                let path = crate::paths::join(&root, &file.path);
+                t3_files::drag_file(app, &thread, &path)
+            });
+        }
+        if links::change(href).is_some() {
+            icon = change_icon(icon, look, href);
+        }
+        out.push_box_at(*start, slot.keep_with_next(true), icon);
     }
     out
+}
+
+// The inline box sits outside the clickable text. Keep one accessible link for both.
+fn change_icon(icon: El, look: &Look, href: &str) -> El {
+    let (thread, url) = (look.thread.clone(), href.to_owned());
+    let (menu_thread, menu_url, key) = (thread.clone(), url.clone(), look.key.clone());
+    icon.a11y_hidden()
+        .cursor(Cursor::Pointer)
+        .help(href)
+        .pointer_buttons([rune::PointerButton::Middle])
+        .on_press(move |app: &mut App, tx: &mut Tx| open::web(app, tx, thread.as_ref(), &url))
+        .on_secondary_press(move |app: &mut App, at: PointerPress, tx: &mut Tx| {
+            open::link_menu(app, tx, menu_thread.as_ref(), &key, &menu_url, [at.x, at.y]);
+        })
 }
 
 fn mark(which: Icon, color: Color) -> El {

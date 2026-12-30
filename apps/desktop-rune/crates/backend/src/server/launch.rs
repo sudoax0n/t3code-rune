@@ -113,6 +113,8 @@ pub struct Local {
     pub secret: String,
     pub port: Option<u16>,
     pub node: Option<PathBuf>,
+    /// Runs once the home is free, before the server opens its database.
+    pub before_start: Box<dyn FnMut(&Home) + Send>,
 }
 
 impl Local {
@@ -135,6 +137,9 @@ impl Local {
                 )));
             }
             std::thread::sleep(OWNER_POLL);
+        }
+        if !cancelled.load(Ordering::Relaxed) {
+            (self.before_start)(&home);
         }
 
         let entry = &self.bundle.entry;

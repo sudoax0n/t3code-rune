@@ -13,6 +13,7 @@ use rune::{
 use rune_kit::markdown::{
     Dialect, Highlight, Markdown, MarkdownStyle, MissingImage, StreamSourceKey,
 };
+use rune_kit::{ScrollBar, ScrollBarStyle};
 use t3_core::theme::Colors;
 use t3_core::{App, ThreadRef, motion};
 use t3_prefs::client::settings;
@@ -44,6 +45,8 @@ pub struct Look {
     pub key: Rc<str>,
     pub colors: Colors,
     pub thread: Option<ThreadRef>,
+    pub can_run: bool,
+    pub message: bool,
     pub choices: Rc<Choices>,
     pub media: Rc<Media>,
     picture_prefix: String,
@@ -56,6 +59,7 @@ pub struct Look {
 
 #[derive(Hash)]
 pub struct Words {
+    pub run: String,
     pub wrap: String,
     pub unwrap: String,
     pub copy: String,
@@ -72,6 +76,7 @@ pub struct Words {
 impl Words {
     fn new(app: &App) -> Self {
         Self {
+            run: t!(app, "Run in terminal"),
             wrap: t!(app, "Wrap lines"),
             unwrap: t!(app, "Disable line wrap"),
             copy: t!(app, "Copy code"),
@@ -93,7 +98,7 @@ impl Look {
     }
 }
 
-fn hash(value: impl Hash) -> u64 {
+pub(crate) fn hash(value: impl Hash) -> u64 {
     use std::hash::{DefaultHasher, Hasher};
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
@@ -129,9 +134,11 @@ fn find_thread(
 
 pub enum Source<'a> {
     Message,
-    File(&'a str),
+    Reply,
+    Reading { paragraph: &'a Range<usize>, word: &'a Range<usize> },
+    File { folder: &'a str, dialog: bool, tasks: Option<crate::TaskChange> },
     Page(&'a Page<'a>),
-    Preview(&'a Page<'a>),
+    Preview(&'a Page<'a>, Option<crate::TaskChange>),
 }
 
 pub fn draw(
@@ -144,11 +151,11 @@ pub fn draw(
     marks: Option<&Marks>,
 ) -> El {
     let folder = match origin {
-        Source::File(folder) => Some(folder),
+        Source::File { folder, .. } => Some(folder),
         _ => None,
     };
     let page = match origin {
-        Source::Page(page) | Source::Preview(page) => Some(*page),
+        Source::Page(page) | Source::Preview(page, _) => Some(*page),
         _ => None,
     };
     let state = app.get::<State>();
@@ -179,7 +186,7 @@ pub fn draw(
     let doc = message.doc.borrow();
     // A signed picture is private to its page, even if a chat uses the same URL.
     let picture_prefix = match (page, thread) {
-        (Some(page), _) => format!("page {} ", hash(page)),
+        (Some(page), _) => page.picture_prefix(),
         (_, Some(thread)) => format!("{} {} ", thread.environment, thread.thread),
         _ => String::new(),
     };
@@ -191,11 +198,29 @@ pub fn draw(
     let choices = Rc::clone(state.choices(key));
     let arrived = state.media.arrived.get();
     let words = Words::new(app);
-    let version = hash((message.id, choices.revision, prefs.word_wrap, arrived, &words, page));
+    let can_run = matches!(origin, Source::Reply | Source::Reading { .. }) && !streaming;
+    let version = hash((
+        message.id,
+        choices.revision,
+        prefs.word_wrap,
+        arrived,
+        &words,
+        page,
+        can_run,
+        thread,
+    ));
     let look = Look {
         key: key.into(),
         colors: app.colors,
         thread: thread.cloned(),
+        can_run,
+        message: matches!(
+            origin,
+            Source::Message
+                | Source::Reply
+                | Source::Reading { .. }
+                | Source::File { dialog: true, .. }
+        ),
         choices,
         media: state.media.clone(),
         picture_prefix,
@@ -223,9 +248,19 @@ pub fn draw(
         look: Rc::new(look),
         prose,
         marks,
+        reading: match origin {
+            Source::Reading { paragraph, word } => {
+                Some(Reading { source, cursor: Cell::new(0), paragraph, word })
+            }
+            _ => None,
+        },
         page,
         streaming,
-        preview: matches!(origin, Source::Preview(_)),
+        preview: matches!(origin, Source::Preview(..)),
+        tasks: match origin {
+            Source::Preview(_, tasks) | Source::File { tasks, .. } => tasks,
+            _ => None,
+        },
         dialect: Dialect::new().hard_breaks(page.is_some_and(|page| page.breaks)),
         wrap: prefs.word_wrap,
         around: hash((version, state.formulas, width.map(f32::to_bits))),
@@ -247,6 +282,72 @@ pub fn dress(markdown: Markdown, look: &Rc<Look>) -> Markdown {
         .on_inline_text(move |ctx, words| chips::decorate(&chips, ctx, words))
 }
 
+struct Reading<'a> {
+    source: &'a str,
+    cursor: Cell<usize>,
+    paragraph: &'a Range<usize>,
+    word: &'a Range<usize>,
+}
+
+impl Reading<'_> {
+    // Each rendered part has its own offsets. The document can add blank lines,
+    // split long replies and put attachments in separate parts.
+    fn ranges(
+        &self,
+        words: &str,
+        targets: &[Range<usize>],
+        hits: &mut Found,
+    ) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+        let mut paragraph = Vec::new();
+        let mut word = Vec::new();
+        let mut offset = 0;
+        for raw in words.split_inclusive('\n') {
+            let line = raw.trim_end();
+            let base = offset;
+            offset += raw.len();
+            if line.is_empty() {
+                continue;
+            }
+            let cursor = self.cursor.get();
+            let Some(start) = self.source[cursor..].find(line) else { continue };
+            let start = cursor + start;
+            self.cursor.set(start + line.len());
+            let local = |range: &Range<usize>| {
+                let at = |n: usize| base + n.saturating_sub(start).min(line.len());
+                let range = at(range.start)..at(range.end);
+                (!range.is_empty()).then_some(range)
+            };
+            paragraph.extend(local(self.paragraph));
+            word.extend(local(self.word));
+            let first = targets.partition_point(|range| range.end <= start);
+            for (i, target) in targets.iter().enumerate().skip(first) {
+                if target.start >= self.cursor.get() {
+                    break;
+                }
+                if let Some(range) = local(target) {
+                    let hit = Highlight::new().key(format!("read-at-{i}")).bg(Color::TRANSPARENT);
+                    hits.push((std::iter::once(range).collect(), hit));
+                }
+            }
+        }
+        (paragraph, word)
+    }
+}
+
+#[test]
+fn reading_marks_the_right_occurrence_across_parts() {
+    let reading = Reading {
+        source: "Read this.\n\nRead this.",
+        cursor: Cell::new(0),
+        paragraph: &(12..22),
+        word: &(17..21),
+    };
+    assert_eq!(reading.ranges("Read this.\n", &[], &mut vec![]), (vec![], vec![]));
+    let (paragraph, word) = reading.ranges("\nRead this.\n", &[], &mut vec![]);
+    assert_eq!(paragraph.first(), Some(&(1..11)));
+    assert_eq!(word.first(), Some(&(6..10)));
+}
+
 struct Painter<'a> {
     app: &'a App,
     message: &'a Message,
@@ -254,9 +355,11 @@ struct Painter<'a> {
     look: Rc<Look>,
     prose: MarkdownStyle,
     marks: Option<&'a Marks>,
+    reading: Option<Reading<'a>>,
     page: Option<Page<'a>>,
     streaming: bool,
     preview: bool,
+    tasks: Option<crate::TaskChange>,
     dialect: Dialect,
     wrap: bool,
     /// Changes with anything but its own text that a run of Markdown shows.
@@ -297,7 +400,7 @@ impl Painter<'_> {
                     // The run that grows is new every frame, so keeping it would only cost.
                     let shown = if growing {
                         self.piece(piece, number, true, self.found(document::drawable(&piece.text)))
-                    } else if self.preview {
+                    } else if self.preview || (self.tasks.is_some() && !piece.tasks.is_empty()) {
                         self.piece(piece, number, false, self.found(&piece.text))
                     } else {
                         let found = self.found(&piece.text);
@@ -323,7 +426,24 @@ impl Painter<'_> {
 
     /// What find marks in the next run of Markdown. Called in reading order, as it counts.
     fn found(&self, words: &str) -> Found {
-        self.marks.map(|marks| marks.markdown(words, self.dialect)).unwrap_or_default()
+        let Some(reading) = &self.reading else {
+            return self.marks.map(|marks| marks.markdown(words, self.dialect)).unwrap_or_default();
+        };
+        let mut found = vec![];
+        let (paragraph, current) =
+            reading.ranges(words, &self.message.hit_test.borrow(), &mut found);
+        if paragraph.is_empty() {
+            return found;
+        }
+        let colors = &self.app.colors;
+        found.push((paragraph, Highlight::new().bg(colors.accent.alpha(0.12))));
+        if !current.is_empty() {
+            found.push((
+                current,
+                Highlight::new().bg(colors.accent).fg(colors.canvas).key(crate::CURRENT_WORD),
+            ));
+        }
+        found
     }
 
     fn piece(&self, piece: &Piece, number: usize, growing: bool, found: Found) -> El {
@@ -331,10 +451,24 @@ impl Painter<'_> {
         let source = StreamSourceKey::new(self.source(number), piece.epoch, words.len());
         let look = self.look.clone();
         let fences = piece.fences.clone();
+        let shells = piece.shells.clone();
         let markdown = Markdown::for_stream(source).code_frame(move |card, frame| {
             let title = document::title(&fences, frame.index, frame.language, frame.source);
-            code::code(&look, number, title, card, frame)
+            code::code(&look, number, title, card, frame, shells.contains(&frame.index))
         });
+        let markdown = if let Some(change) = &self.tasks
+            && !piece.tasks.is_empty()
+        {
+            let tasks = piece.tasks.clone();
+            let change = change.clone();
+            markdown.on_task_tx(move |app: &mut App, _, offset, checked, tx| {
+                if let Some((_, source)) = tasks.iter().find(|(at, _)| *at == offset) {
+                    change(app, tx, *source, checked);
+                }
+            })
+        } else {
+            markdown
+        };
         self.wire(markdown.streaming(growing), number)
             .highlights(found)
             .style(self.prose.clone())
@@ -353,6 +487,8 @@ impl Painter<'_> {
         let (wrap, choices) = (self.wrap, look.choices.clone());
         let (diagrams, diffs, tables) = (look.clone(), look.clone(), look.clone());
         let (follow, menu) = (look.clone(), look.clone());
+        let thread = look.thread.clone();
+        let previews = thread.is_some();
         let (pictures, frames) = (look.clone(), look.clone());
         let image_links = Rc::clone(&self.doc.found.image_links);
         dress(markdown.dialect(self.dialect), look)
@@ -361,7 +497,8 @@ impl Painter<'_> {
             .selectable(true)
             .copy_html(true)
             .scroll_wide(true)
-            .tasks_read_only()
+            // A long address would run out of a narrow chat.
+            .wrap_anywhere(true)
             .code_frame_key(version)
             .code_wrap(move |index, _| *choices.wrap.get(&(number, index)).unwrap_or(&wrap))
             .code_wrap_key(version)
@@ -385,6 +522,9 @@ impl Painter<'_> {
                 let group = format!("{button}-group");
                 let copy = t3_ui::motion::reveal_on_hover(copy, group.clone());
                 let under = row().w_full().h(12.0).child(el().grow(1.0)).child(copy);
+                let c = &tables.colors;
+                let bar = ScrollBarStyle::table_overlay(c.text_faint, c.text_muted).horizontal();
+                let card = card.scroll_bar_styled(bar);
                 col().key(group).w_full().hover_group().child(card).child(under)
             })
             .table_frame_key(version)
@@ -394,10 +534,17 @@ impl Painter<'_> {
                     Some(position) => format!("{} · {position}", file.path),
                     None => file.path,
                 }),
+                Target::Web(url) if previews && links::change(&url).is_some() => None,
                 Target::Web(url) => Some(url),
                 _ => None,
             })
+            .link_help_key(version)
+            .on_link_hover(move |app: &mut App, url, rect, tx| {
+                crate::preview::over(app, tx, thread.as_ref(), url, rect)
+            })
+            .on_link_hover_key(version)
             .on_link_tx(move |app: &mut App, href, tx: &mut Tx| {
+                crate::preview::clear(app);
                 if follow.references.contains(href) {
                     open::reference(app, tx, follow.thread.as_ref(), href);
                 } else {
@@ -406,7 +553,7 @@ impl Painter<'_> {
             })
             .on_link_key(version)
             .on_link_secondary(move |app: &mut App, href, at: PointerPress, tx: &mut Tx| {
-                open::link_menu(app, tx, menu.thread.as_ref(), href, [at.x, at.y]);
+                open::link_menu(app, tx, menu.thread.as_ref(), &menu.key, href, [at.x, at.y]);
             })
             .on_link_secondary_key(version)
             .images(move |source| pictures.media.get(&pictures.picture_key(source)))
@@ -419,6 +566,9 @@ impl Painter<'_> {
                 let mut picture = picture.radius(8.0);
                 if let Some([width, _]) = frame.image.intrinsic_size() {
                     picture = picture.max_w(width);
+                }
+                if link.as_deref().and_then(links::web_host).is_some() {
+                    picture = picture.pointer_buttons([rune::PointerButton::Middle]);
                 }
                 picture.on_press(move |app: &mut App, tx: &mut Tx| match &link {
                     Some(href) => open::follow(app, tx, &look, href),
@@ -440,7 +590,8 @@ impl Painter<'_> {
     fn details(&self, details: &Details, growing: bool) -> El {
         let c = &self.app.colors;
         let open = self.look.choices.details.get(&details.id).copied().unwrap_or(details.open)
-            || self.marks.is_some();
+            || self.marks.is_some()
+            || self.reading.is_some();
         let (key, id) = (self.look.key.clone(), details.id);
         let summary = match details.summary.trim() {
             "" => t!(self.app, "Details"),
@@ -512,6 +663,7 @@ impl Painter<'_> {
             .focusable(true)
             .press_on_return()
             .focus_ring(1.5, 0.0, c.focus)
+            .pointer_buttons([rune::PointerButton::Middle])
             .on_press(move |app: &mut App, tx: &mut Tx| open::web(app, tx, thread.as_ref(), &url))
             .child(t3_ui::icon(Icon::Paperclip, 14.0).color(c.text_muted))
             .child(text(words).font(font::BODY).color(c.text).truncate().grow(1.0).w(0.0))
@@ -563,7 +715,7 @@ impl Painter<'_> {
             let markdown = Markdown::new(words.as_str())
                 .highlights(self.found(words))
                 .streaming(self.streaming)
-                .code_frame(move |card, frame| code::code(&look, number, None, card, frame));
+                .code_frame(move |card, frame| code::code(&look, number, None, card, frame, false));
             let body = self.wire(markdown, number).style(style.clone()).build(&self.app.kit);
             let mark = text(format!("{}.", index + 1)).font(NOTE).color(c.text_muted);
             section = section.child(

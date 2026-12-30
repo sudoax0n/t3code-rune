@@ -19,6 +19,7 @@ fn toast_key(key: &FileKey) -> String {
 
 /// The person changed the text.
 pub fn edited(app: &mut App, tx: &mut Tx, key: &FileKey) {
+    crate::comments::edited(app, key);
     let files = app.get_mut::<Files>();
     if let Some(file) = files.file_mut(key) {
         file.marked = None;
@@ -187,6 +188,9 @@ fn wrote(app: &mut App, tx: &mut Tx, key: &FileKey, result: Result<(), RpcError>
     let saved = on_disk.is_some();
     if let Some(contents) = on_disk {
         text.bytes = contents.len() as u64;
+        if crate::Kind::of(&key.path) == crate::Kind::Html && !text.saves.is_pending() {
+            text.page = t3_documents::Html::read(contents.as_bytes());
+        }
         text.loaded = contents;
     }
     let again = !matches!(text.saves.next(Instant::now()), Next::Nothing);

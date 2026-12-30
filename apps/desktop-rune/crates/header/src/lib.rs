@@ -19,7 +19,7 @@ use t3_store::{Project, ProjectScript, Store, Thread};
 use t3_ui::{Toast, toast};
 
 pub use thread_menu::tab_actions;
-pub use title::tab_rename;
+pub use title::{is_renaming, tab_rename};
 pub use tools::tab_tools;
 
 const BAR: &str = "thread-header";

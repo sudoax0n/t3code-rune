@@ -7,6 +7,7 @@ use rune::{Cx, El, TextStyle, Transition, Tx, col, el, row, text};
 use t3_core::intent::Navigate;
 use t3_core::{App, ChatPane, Route, ThreadRef};
 use t3_prefs::{now_ms, t, tr};
+use t3_settings_system::read_aloud;
 use t3_store::{Id, Item, ItemBody, Status, Store, Timestamp};
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, font, icon, motion};
 
@@ -222,9 +223,26 @@ fn assistant(
         text(t(app, "(empty response)", &[])).font(font::BODY).color(app.colors.text_faint)
     } else {
         let streaming = item.is_streaming();
-        let marks = t3_thread_find::marks(app, thread, &item.id);
+        let timeline = ChatPane::of(app, thread).get::<Timeline>(app);
+        let marks = timeline
+            .passage
+            .as_ref()
+            .filter(|(id, _)| *id == item.id)
+            .map(|(_, marks)| marks.clone())
+            .or_else(|| t3_thread_find::marks(app, thread, &item.id));
         let (words, marks) = (&message.text, marks.as_ref());
-        t3_markdown::searched(app, cx, &item.id, words, streaming, Some(thread), marks)
+        if marks.is_none()
+            && let Some(at) = read_aloud::position(app, thread, &item.id)
+        {
+            let reply =
+                t3_markdown::reading(app, cx, &item.id, words, thread, &at.paragraph, &at.word);
+            let (thread, id) = (thread.clone(), item.id.clone());
+            reply.on_background_press(move |app: &mut App, tx: &mut Tx| {
+                seek(app, tx, &thread, &id);
+            })
+        } else {
+            t3_markdown::reply(app, cx, &item.id, words, streaming, thread, marks)
+        }
     };
     let below = if has_footer {
         Some(footer(app, thread, row, item, footer::Shown::OnHover))
@@ -234,6 +252,23 @@ fn assistant(
         None
     };
     col().w_full().child(content).children(below.map(|below| el().pt(6.0).child(below)))
+}
+
+fn seek(app: &App, tx: &mut Tx, thread: &ThreadRef, id: &Id) {
+    let Some(reply) = item(app, thread, id).cloned() else { return };
+    let words = read_aloud::word_ranges(app, thread, id);
+    let thread = thread.clone();
+    t3_markdown::clicked_word(
+        app,
+        tx,
+        id,
+        crate::state::viewport_key(&thread),
+        words,
+        move |app, tx, from| {
+            let ItemBody::AssistantMessage(message) = &reply.body else { return };
+            read_aloud::seek(app, tx, &thread, &reply.id, &message.text, from);
+        },
+    );
 }
 
 fn now_since(since: Timestamp) -> i64 {

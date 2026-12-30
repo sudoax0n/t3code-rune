@@ -1,9 +1,9 @@
 //! What happens when something in a message is clicked.
 
-use rune::{Cx, El, Tx, el};
+use rune::{Cx, El, Mods, PointerButton, Tx, el};
 use rune_kit::{ImageZoom, Preview};
 use serde_json::json;
-use t3_core::intent::{Navigate, OpenPanel, OpenPicture, Panel};
+use t3_core::intent::{Navigate, OpenPanel, OpenPicture, Panel, PanelRevision};
 use t3_core::{App, Route, ThreadRef};
 use t3_prefs::client::BrowserLinkTarget;
 use t3_prefs::client::settings;
@@ -34,30 +34,128 @@ pub fn root(app: &App, thread: Option<&ThreadRef>) -> Option<String> {
     })
 }
 
-pub fn follow(app: &mut App, tx: &mut Tx, look: &Look, href: &str) {
+pub fn follow(app: &mut App, tx: &mut Tx, look: &std::rc::Rc<Look>, href: &str) {
+    let target = links::target(href);
+    if let Target::File(file) | Target::NamedFile(file) = &target {
+        let Some(thread) = look.thread.as_ref() else { return };
+        let look = look.clone();
+        let path = file.path.clone();
+        return crate::with_workspace_file(app, tx, thread, &path, move |app, tx| {
+            dispatch(app, tx, &look, target);
+        });
+    }
+    dispatch(app, tx, look, target);
+}
+
+fn dispatch(app: &mut App, tx: &mut Tx, look: &Look, target: Target) {
     let thread = look.thread.as_ref();
-    match links::target(href) {
+    match target {
         Target::File(file) | Target::NamedFile(file) => {
             let Some(thread) = thread else { return };
             let root = root(app, Some(thread));
-            let path = paths::relative_to(&file.path, root.as_deref()).to_owned();
-            show(app, tx, thread, Panel::File { path, line: file.line });
+            let path = paths::in_panel(&file.path, root.as_deref());
+            if look.message {
+                app.emit(
+                    tx,
+                    t3_core::intent::OpenFileLink { thread: thread.clone(), path, line: file.line },
+                );
+            } else {
+                show(app, tx, thread, Panel::File { path, line: file.line });
+            }
         }
-        Target::Thread(thread) => app.emit(tx, Navigate(Route::Thread(thread))),
+        Target::Thread(target) => open_thread(app, tx, thread, target),
         Target::Image(source) => enlarge(app, tx, look, &source, ""),
         Target::Fragment(name) => tx.scroll_into_view(place(&look.key, &name)),
         Target::Web(url) => web(app, tx, thread, &url),
     }
 }
 
+fn external_click(tx: &Tx) -> bool {
+    tx.mods() != Mods::NONE || tx.button() == PointerButton::Middle
+}
+
+pub fn open_thread(app: &mut App, tx: &mut Tx, source: Option<&ThreadRef>, target: ThreadRef) {
+    if let Some(request) = source.and_then(|parent| {
+        t3_prefs::server::LinkedThreadRequest::new(app, &parent.environment, &target)
+    }) {
+        app.emit(tx, request);
+    } else {
+        app.emit(tx, Navigate(Route::Thread(target)));
+    }
+}
+
 pub fn web(app: &mut App, tx: &mut Tx, thread: Option<&ThreadRef>, url: &str) {
-    let Some(thread) = thread else { return t3_ui::open_link(app, tx, url) };
+    PanelRevision::advance(app);
+    let Some(thread) = thread else {
+        if tx.mods() == rune::Mods::NONE
+            && tx.button() != rune::PointerButton::Middle
+            && settings(app).pull_request_links_open_in_app
+            && let Some(&crate::PullRequestPage(open)) = app.try_get()
+            && open(app, tx, url)
+        {
+            return;
+        }
+        return t3_ui::open_link(app, tx, url);
+    };
     if let Some(panel) = links::workflow_run(url) {
         return show(app, tx, thread, panel);
     }
+    if external_click(tx) {
+        return t3_port_forward::open_link(app, tx, &thread.environment, url);
+    }
+    let commit = commit_sha(app, thread, url);
+    if settings(app).pull_request_links_open_in_app
+        && let Some(sha) = commit
+        && let Some(cwd) = root(app, Some(thread))
+        && app.environments.contains_key(&thread.environment)
+    {
+        let revision = PanelRevision::current(app);
+        let input = json!({
+            "cwd": cwd, "commitSha": sha, "metadataOnly": true,
+            "ignoreWhitespace": settings(app).diff_ignore_whitespace,
+        });
+        let owner = thread.clone();
+        let url = url.to_owned();
+        return app.call(
+            &thread.environment,
+            "review.getDiffPreview",
+            input,
+            move |app, tx, reply| {
+                if revision != PanelRevision::current(app)
+                    || root(app, Some(&owner)) != Some(cwd)
+                    || commit_sha(app, &owner, &url).as_ref() != Some(&sha)
+                {
+                    return;
+                }
+                let found = reply.ok().is_some_and(|preview| {
+                    preview["sources"].as_array().is_some_and(|sources| {
+                        sources
+                            .iter()
+                            .any(|source| source["kind"] == "commit" && source["headRef"] == sha)
+                    })
+                });
+                if found {
+                    show(app, tx, &owner, Panel::Commit(sha.into()));
+                } else {
+                    let title = t(app, "This commit is unavailable in the thread's workspace", &[]);
+                    t3_ui::toast(app, tx, Toast::info(title));
+                    open_web(app, tx, &owner, &url);
+                }
+            },
+        );
+    }
+    open_web(app, tx, thread, url);
+}
+
+fn commit_sha(app: &App, thread: &ThreadRef, url: &str) -> Option<String> {
+    let store = app.try_get::<t3_store::Store>()?;
+    let project = store.project(&thread.environment, &store.thread(thread)?.project_id)?;
+    project.repository_identity.as_ref()?.commit_sha(url)
+}
+
+fn open_web(app: &mut App, tx: &mut Tx, thread: &ThreadRef, url: &str) {
     let environment = thread.environment.clone();
-    let change = links::change(url).filter(|_| settings(app).pull_request_links_open_in_app);
-    match change {
+    match links::change(url).filter(|_| settings(app).pull_request_links_open_in_app) {
         Some(Change::PullRequest) => {
             show(app, tx, thread, Panel::PullRequest { environment, url: url.to_owned() });
         }
@@ -73,6 +171,9 @@ pub fn web(app: &mut App, tx: &mut Tx, thread: Option<&ThreadRef>, url: &str) {
 
 /// Opens what `#12` names. GitHub writes pull requests as issues too, so its server says which.
 pub fn reference(app: &mut App, tx: &mut Tx, thread: Option<&ThreadRef>, url: &str) {
+    if external_click(tx) {
+        return web(app, tx, thread, url);
+    }
     let asked = thread.filter(|_| settings(app).pull_request_links_open_in_app).and_then(|it| {
         let project = app.try_get::<t3_store::Store>()?.thread(it)?.project_id.clone();
         let (host, repository, number) = links::bare_issue(url)?;
@@ -128,13 +229,15 @@ pub fn link_menu(
     app: &mut App,
     tx: &mut Tx,
     thread: Option<&ThreadRef>,
+    key: &str,
     href: &str,
     point: [f32; 2],
 ) {
     if matches!(links::target(href), Target::Fragment(_) | Target::Image(_) | Target::Thread(_)) {
         return;
     }
-    app.get_mut::<State>().menu = Some(LinkMenu { href: href.to_owned(), thread: thread.cloned() });
+    app.get_mut::<State>().menu =
+        Some(LinkMenu { key: key.into(), href: href.to_owned(), thread: thread.cloned() });
     t3_ui::open_menu_at(app, tx, LINK_MENU, point);
 }
 
@@ -142,10 +245,13 @@ fn fill(app: &App, open: &LinkMenu, menu: Menu) -> Menu {
     let thread = open.thread.clone();
     match links::target(&open.href) {
         Target::File(file) | Target::NamedFile(file) => file_items(app, thread, file, menu),
-        Target::Web(url) => web_items(app, thread, url, menu),
+        Target::Web(url) => web_items(app, thread, &open.key, url, menu),
         _ => menu,
     }
 }
+
+/// Adds file actions supplied by the file preview, which itself renders Markdown.
+pub struct FileMenu(pub fn(&App, &ThreadRef, &str, Option<u32>, t3_ui::Menu) -> t3_ui::Menu);
 
 fn file_items(app: &App, thread: Option<ThreadRef>, file: FileLink, menu: Menu) -> Menu {
     let root = root(app, thread.as_ref());
@@ -155,8 +261,12 @@ fn file_items(app: &App, thread: Option<ThreadRef>, file: FileLink, menu: Menu) 
         _ => file.path,
     };
     let reveal = full.clone();
-    let menu = match thread {
-        Some(thread) if paths::is_absolute(&full) => menu
+    let menu = match (thread, app.try_get::<FileMenu>()) {
+        (Some(_), _) if !paths::in_workspace(&relative) => {
+            menu.label(t(app, "The requested path is outside the workspace.", &[])).separator()
+        }
+        (Some(thread), Some(actions)) => (actions.0)(app, &thread, &relative, file.line, menu),
+        (Some(thread), None) if paths::is_absolute(&full) => menu
             .item(
                 MenuItem::new(t!(app, "Reveal in file manager"))
                     .icon(Icon::FolderOpen)
@@ -183,7 +293,11 @@ fn reveal_file(app: &App, thread: &ThreadRef, path: &str) {
     });
 }
 
-fn web_items(app: &App, thread: Option<ThreadRef>, url: String, menu: Menu) -> Menu {
+fn web_items(app: &App, thread: Option<ThreadRef>, key: &str, url: String, menu: Menu) -> Menu {
+    let menu = menu.maybe(thread.as_ref().and_then(|thread| {
+        let item = app.try_get::<crate::PullRequestMenuItem>()?;
+        (item.0)(app, thread, key, &url)
+    }));
     let environment = thread.as_ref().map(|thread| thread.environment.clone());
     let menu = match thread.filter(|_| in_app(&url)) {
         Some(thread) => {
@@ -214,6 +328,7 @@ fn web_items(app: &App, thread: Option<ThreadRef>, url: String, menu: Menu) -> M
 
 /// Menus and the enlarged diagram, which any message can open.
 pub fn overlay(app: &App, cx: &mut Cx<App>) -> El {
+    crate::preview::draw(app);
     let state = app.get::<State>();
     let mut layer = el().absolute(0.0, 0.0);
     if let Some(open) = &state.menu {

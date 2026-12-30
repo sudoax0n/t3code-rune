@@ -10,7 +10,7 @@ use rune::Tx;
 use t3_core::{App, EnvironmentId, ThreadRef, motion};
 use t3_prefs::{client, ui_state};
 use t3_sidebar_chrome::Scope;
-use t3_store::{Store, ThreadStatus, Timestamp};
+use t3_store::{Id, Status, Store, ThreadStatus, Timestamp};
 
 use crate::drafts::OnHome;
 use crate::drag::Dragging;
@@ -35,6 +35,7 @@ pub struct Sidebar {
     /// The row the arrow keys are on. The open thread when None.
     pub cursor: Option<String>,
     pub drag: Option<Dragging>,
+    pub sweep: Option<crate::sweep::Sweep>,
     pub drop_target: Option<crate::drop_files::Target>,
     /// The unsent thread on the home page, as it was when it came there.
     pub on_home: RefCell<OnHome>,
@@ -47,7 +48,7 @@ pub struct Sidebar {
     toggled: Vec<String>,
     toggled_set: HashSet<String>,
     expanded: HashSet<String>,
-    returns: Returns,
+    pub returns: Returns,
     edits: u64,
     armed: Option<Timestamp>,
     cache: RefCell<Option<Cache>>,
@@ -84,6 +85,7 @@ impl Sidebar {
             selection: Selection::default(),
             cursor: None,
             drag: None,
+            sweep: None,
             drop_target: None,
             on_home: RefCell::default(),
             draft_menu: None,
@@ -245,9 +247,9 @@ pub fn is_shown(store: &Store, thread: &t3_store::Thread) -> bool {
 }
 
 fn is_at_work(shell: &t3_store::Shell, thread: &t3_store::Thread) -> bool {
-    thread.is_working()
-        && thread.pending_guest_message_count == 0
-        && !shell.status(thread).needs_user()
+    // Offline preserves the last known active or waiting state during a disconnect.
+    let status = shell.status(thread);
+    status.is_busy() || status == ThreadStatus::Offline
 }
 
 fn folders(scope: &Scope, drag: Option<&Dragging>) -> Vec<FolderInput> {
@@ -286,20 +288,45 @@ const GRACE: i64 = 2_000;
 /// Nothing follows a run that ended this long ago; it finished while this window was away.
 const STALE: i64 = 60_000;
 
+/// How long to show Done after the thread leaves Working.
+const DONE: i64 = 5_000;
+
+struct Work {
+    /// Only a run seen live can announce its result, and only until it is read.
+    run: Option<Id>,
+    waiting_for_task: bool,
+    return_at: Option<Timestamp>,
+}
+
 #[derive(Default)]
-struct Returns {
-    working: HashMap<ThreadRef, Option<Timestamp>>,
+pub struct Returns {
+    working: HashMap<ThreadRef, Work>,
     /// When a thread was seen to finish, with the move it had then.
     finished: HashMap<ThreadRef, (Timestamp, Option<Timestamp>)>,
 }
 
 impl Returns {
     fn is_waiting(&self, thread: &ThreadRef, now: Timestamp) -> bool {
-        self.working.get(thread).copied().flatten().is_some_and(|until| now < until)
+        self.working.get(thread).and_then(|work| work.return_at).is_some_and(|at| now < at)
     }
 
     fn next_deadline(&self, now: Timestamp) -> Option<Timestamp> {
-        self.working.values().flatten().filter(|until| **until > now).min().copied()
+        self.working.values().filter_map(|work| work.return_at).filter(|at| *at > now).min()
+    }
+
+    pub fn done_until(&self, thread: &ThreadRef, now: Timestamp) -> Option<Timestamp> {
+        let work = self.working.get(thread)?;
+        let at = work.return_at?;
+        let until = at.plus(DONE);
+        (work.run.is_some() && at <= now && now < until).then_some(until)
+    }
+
+    pub fn opened(&mut self, thread: &ThreadRef) {
+        if let Some(work) = self.working.get_mut(thread)
+            && work.return_at.is_some()
+        {
+            work.run = None;
+        }
     }
 
     /// A later move of the thread wins over its return.
@@ -307,34 +334,64 @@ impl Returns {
         self.finished.get(thread).filter(|(_, then)| *then == moved).map(|(at, _)| *at)
     }
 
-    fn observe(&mut self, store: &Store, environment: &EnvironmentId, now: Timestamp) {
-        let Some(shell) = store.shell(environment) else {
-            return;
-        };
-        let finished = &mut self.finished;
-        self.working.retain(|id, waiting| {
-            let here = (id.environment == *environment).then(|| shell.thread(&id.thread));
-            let Some(thread) = here.flatten().filter(|thread| !is_at_work(shell, thread)) else {
+    fn observe(&mut self, app: &App, environment: &EnvironmentId, now: Timestamp) {
+        let shell = app.get::<Store>().shell(environment);
+        let open = crate::navigate::open_thread_of(app);
+        self.working.retain(|id, work| {
+            if id.environment != *environment {
                 return true;
-            };
-            if let Some(until) = waiting {
-                return *until > now;
             }
-            let ended = thread.latest_run_completed_at.unwrap_or(now);
-            finished.insert(id.clone(), (ended, thread.active_order_at));
+            let Some(shell) = shell else { return false };
+            let Some(thread) = shell.thread(&id.thread) else { return false };
+            if is_at_work(shell, thread) {
+                return true;
+            }
             let status = shell.status(thread);
-            *waiting = Some(now.plus(GRACE));
-            !(status.needs_user()
+            if work.return_at.is_none() {
+                // The parent can finish long before its last awaited task releases it.
+                let finished_wait = work.waiting_for_task
+                    && !shell.is_stale()
+                    && work.run.is_some()
+                    && work.run == thread.latest_run_id;
+                let ended =
+                    if finished_wait { now } else { thread.latest_run_completed_at.unwrap_or(now) };
+                self.finished.insert(id.clone(), (ended, thread.active_order_at));
+                if now.0 - ended.0 > STALE {
+                    return false;
+                }
+            }
+            if status.needs_user()
                 || status == ThreadStatus::Failed
                 || thread.is_settled()
                 || thread.is_pinned()
-                || now.0 - ended.0 > STALE)
+            {
+                return false;
+            }
+            let at = *work.return_at.get_or_insert(now.plus(GRACE));
+            if shell.is_stale()
+                || status != ThreadStatus::Ready
+                || thread.status != Status::Completed
+                || thread.latest_run_id != work.run
+                || thread.latest_run_quiet == Some(true)
+                || !thread.is_unread()
+                || thread.group.is_some()
+                || shell.is_snoozed(thread, now)
+                || open == Some(id)
+            {
+                work.run = None;
+            }
+            now < at || (work.run.is_some() && now < at.plus(DONE))
         });
+        let Some(shell) = shell else { return };
+        let live = !shell.is_stale() && client::settings(app).sidebar_working_shelf_enabled;
         // Few of the threads are at work, so only those cost more than a look.
         for thread in shell.threads().filter(|thread| is_at_work(shell, thread)) {
             let id = ThreadRef { environment: environment.clone(), thread: thread.id.clone() };
             self.finished.remove(&id);
-            self.working.insert(id, None);
+            let run = thread.latest_run_id.clone().filter(|_| live);
+            let waiting_for_task =
+                thread.pending_background_tasks.iter().any(|task| task.is_waited_for());
+            self.working.insert(id, Work { run, waiting_for_task, return_at: None });
         }
     }
 }
@@ -343,7 +400,7 @@ impl Returns {
 pub fn on_shell_changed(app: &mut App, tx: &mut Tx, environment: &EnvironmentId) {
     let before = app.get::<Sidebar>().cache.borrow().as_ref().map(|cache| cache.list.version);
     let mut returns = std::mem::take(&mut app.get_mut::<Sidebar>().returns);
-    returns.observe(app.get::<Store>(), environment, Timestamp::now());
+    returns.observe(app, environment, Timestamp::now());
     app.get_mut::<Sidebar>().returns = returns;
     crate::navigate::follow_open_thread(app, tx, environment);
     crate::select::forget_missing(app);
@@ -373,4 +430,32 @@ fn arm(app: &mut App) {
         glide(tx);
         arm(app);
     });
+}
+
+#[cfg(test)]
+#[path = "returns_tests.rs"]
+mod returns_tests;
+
+#[test]
+fn waiting_for_a_subagent_keeps_the_parent_at_work() {
+    use t3_store::{BackgroundTask, Shell, Status, TaskKind, Thread};
+
+    let shell = Shell::default();
+    let mut parent = Thread {
+        status: Status::Completed,
+        latest_run_id: Some("run".into()),
+        pending_background_tasks: vec![BackgroundTask {
+            kind: TaskKind::Subagent,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_eq!(shell.status(&parent), ThreadStatus::Waiting);
+    assert!(is_at_work(&shell, &parent));
+
+    parent.pending_background_tasks[0].needs_user_action = Some(true);
+    assert!(!is_at_work(&shell, &parent));
+
+    parent.pending_background_tasks.clear();
+    assert!(!is_at_work(&shell, &parent));
 }

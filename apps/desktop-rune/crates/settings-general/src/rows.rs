@@ -14,7 +14,7 @@ use t3_ui::{
 };
 
 use crate::scope::{self, Kind, Target};
-use crate::{Settings, index, jump};
+use crate::{Settings, index, inheritance, jump};
 
 /// How to read and change one setting. Made by [`field!`].
 pub struct Field<S, T> {
@@ -170,8 +170,11 @@ impl Scoped {
         Self { kind: found.kind, targets, blocked }
     }
 
-    /// Only the targets whose server has a setting. None when no server does.
+    /// The targets that support a setting. Bots require access on the whole selection.
     pub fn having(&self, app: &App, key: &str) -> Option<Self> {
+        if key == "botsEnabled" {
+            return scope::can_configure_bots(app).then(|| self.clone());
+        }
         let has = |target: &&Target| server::has_setting(app, &target.environment, key);
         let targets: Rc<[Target]> = self.targets.iter().filter(has).cloned().collect();
         (!targets.is_empty()).then(|| Self { targets, ..self.clone() })
@@ -183,7 +186,7 @@ impl Scoped {
 
     pub fn read<T>(&self, app: &App, get: impl Fn(&ServerSettings) -> T) -> Vec<T> {
         let read = |target: &Target| match &target.project {
-            Some(project) => get(&server::project_settings(app, &target.environment, project)),
+            Some(project) => get(&inheritance::project_settings(app, &target.environment, project)),
             None => get(server::settings(app, &target.environment)),
         };
         self.targets.iter().map(read).collect()
@@ -264,25 +267,22 @@ impl Scoped {
     ) -> SettingsRow {
         let shown = self.shown(app, field);
         let overrides = self.in_project() && self.overrides(app, wire);
-        let source = if shown.mixed {
-            Some(t(app, "Mixed across selected environments", &[]))
-        } else if overrides {
-            Some(t(app, "Overridden for this project", &[]))
-        } else if self.in_project() && PROJECT_SETTINGS.contains(&wire) {
-            Some(t(app, "Inherited from environment", &[]))
-        } else {
-            None
-        };
-        let mark = source.map(|words| {
-            text(words).font(font::SMALL).color(app.colors.text_faint).wrap().shrink()
-        });
         let locked = self.locked(app, wire);
         let changed = if self.in_project() { overrides } else { changed };
-        let row = named(app, id).locked(locked.clone());
-        let row = match mark {
-            Some(mark) => row.after_title(mark),
-            None => row,
-        };
+        let title = &index::title(app, id);
+        let mut row = SettingsRow::new(id, title).locked(locked.clone());
+        if !self.targets.is_empty() {
+            let setting = inheritance::Setting {
+                id,
+                title,
+                wire,
+                targets: &self.targets,
+                locked: locked.is_some(),
+                mixed: shown.mixed,
+                overrides,
+            };
+            row = row.after_title(inheritance::source(app, setting, field.get, field.set));
+        }
         if !changed || locked.is_some() {
             return row;
         }
@@ -311,19 +311,23 @@ impl Scoped {
         about: &str,
         field: Field<ServerSettings, bool>,
     ) -> SettingsRow {
+        let control = self.toggle(app, id, field);
+        self.row(app, id, wire, field).description(t(app, about, &[])).control(control)
+    }
+
+    pub fn toggle(&self, app: &App, id: &str, field: Field<ServerSettings, bool>) -> El {
         let shown = self.shown(app, field);
         let scoped = self.clone();
-        let control = Toggle::new(format!("{id}-switch"), index::title(app, id), shown.value)
+        Toggle::new(format!("{id}-switch"), index::title(app, id), shown.value)
             .mixed(shown.mixed)
             .hide_label()
             .on_change(move |app, on, tx| scoped.set(app, tx, field, on))
-            .switch(app);
-        self.row(app, id, wire, field).description(t(app, about, &[])).control(control)
+            .switch(app)
     }
 }
 
 /// Who manages a setting, when an organization's policy locks it.
-fn managed(app: &App, environment: &str, path: &str) -> Option<String> {
+pub(crate) fn managed(app: &App, environment: &str, path: &str) -> Option<String> {
     let policy = server::config(app, environment)?.get("managedPolicy")?;
     let inside = |outer: &str, inner: &str| {
         inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))

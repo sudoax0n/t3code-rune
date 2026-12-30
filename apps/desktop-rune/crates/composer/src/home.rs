@@ -57,6 +57,10 @@ pub(crate) fn register(app: &mut App) {
         composer.checks.remove(&moved.from);
         composer.finding.remove(&moved.from);
         composer.held.remove(&moved.from);
+        if let Some(draft) = composer.drafts.get_mut(&moved.from) {
+            draft.pending_threads.clear();
+            draft.preview = None;
+        }
         if moved.from != moved.to
             && let Some(mut draft) = composer.drafts.remove(&moved.from)
         {
@@ -95,8 +99,9 @@ pub(crate) fn ensure(app: &mut App, tx: &mut Tx) {
     let store = app.get::<Store>();
     if let Some(home) = current(app) {
         let listed = store.project(&home.environment, &home.project).is_some();
-        // Until its machine connects nobody knows whether the project is still there.
-        if listed || !home.listed || store.shell(&home.environment).is_none() {
+        // A connected machine may still be loading its projects or showing a cached list.
+        let caught_up = store.shell(&home.environment).is_some_and(|shell| shell.is_synchronized());
+        if listed || !home.listed || !caught_up {
             if listed && !home.listed {
                 app.get_mut::<Composer>().homes[0].listed = true;
                 save(app);
@@ -243,13 +248,19 @@ pub(crate) fn reopen(
             && home.in_group(group.as_ref())
     };
     let other = homes.iter().find(own).map(Home::thread_ref);
+    // A failed launch must recover its original shell even if the replacement draft is in use.
+    let mut tab = tab;
     if let Some(other) = other {
-        if !crate::is_empty(app, &other) || t3_attachments::count(app, &other) > 0 {
-            return other;
+        if !crate::is_blank(app, &other) {
+            if !t3_terminal::has_sessions(app, thread) {
+                return other;
+            }
+            tab = true;
+        } else {
+            app.get_mut::<Composer>().homes.retain(|home| home.thread_ref() != other);
+            t3_branch::end_draft(app, &other);
+            t3_model_picker::discard_draft(app, &other);
         }
-        app.get_mut::<Composer>().homes.retain(|home| home.thread_ref() != other);
-        t3_branch::end_draft(app, &other);
-        t3_model_picker::discard_draft(app, &other);
     }
     let (environment, id) = (thread.environment.clone(), thread.thread.clone());
     let listed = app.get::<Store>().project(&environment, project).is_some();
@@ -269,6 +280,113 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_project_handoff_leaves_the_old_draft_and_skips_the_default_worktree() {
+        let mut app = App::default();
+        let mut tx = Tx::default();
+        let dir = std::env::temp_dir().join(&*new_id());
+        t3_prefs::register_in(&mut app, &dir);
+        t3_store::register(&mut app);
+        t3_branch::register(&mut app);
+        t3_model_picker::register(&mut app);
+        t3_composer_menus::register(&mut app);
+        t3_attachments::register(&mut app);
+        t3_queue::register(&mut app);
+        t3_requests::register(&mut app);
+        crate::register(&mut app);
+        let environment: EnvironmentId = "here".into();
+        let project: Id = "atlas".into();
+        let projects = serde_json::json!([{
+            "id": "atlas", "title": "Atlas", "workspaceRoot": "/atlas",
+            "defaultThreadEnvMode": "worktree"
+        }]);
+        t3_store::fixtures::fill_machine(&mut app, &environment, projects);
+        let old = crate::new_thread(&mut app, &mut tx, &environment, &project);
+        assert_eq!(t3_branch::draft(&app, &old).unwrap().mode, t3_branch::Mode::Worktree);
+        crate::set_text(&mut app, &mut tx, &old, "Keep this");
+        app.emit(
+            &mut tx,
+            t3_core::intent::ComposeTask {
+                target: t3_core::intent::DraftTarget::Project {
+                    environment: environment.clone(),
+                    project: project.clone(),
+                },
+                context: vec![("PR #42".into(), "Review".into())],
+                prompt: "Explain this pull request.".into(),
+            },
+        );
+        let thread = crate::current(&app).unwrap();
+        assert_eq!(crate::text(&app, &old), "Keep this");
+        assert_eq!(thread.environment, environment);
+        assert_eq!(crate::unsent_project(&app, &thread), Some(&project));
+        assert!(app.get::<Store>().thread(&thread).is_none());
+        let draft = t3_branch::draft(&app, &thread).unwrap();
+        assert_eq!(draft.mode, t3_branch::Mode::Local);
+        assert_eq!(draft.machine, t3_branch::Machine::Picked);
+        assert!(draft.explicit && draft.branch.is_none() && draft.worktree_path.is_none());
+        let text = crate::text(&app, &thread);
+        assert!(text.contains("PR #42") && text.ends_with("Explain this pull request."));
+        let edit = &mut app.get_mut::<Composer>().draft_mut(&old).edit;
+        edit.set_selection(0, edit.text.len());
+        app.emit(
+            &mut tx,
+            t3_core::intent::ComposeTask {
+                target: t3_core::intent::DraftTarget::Thread(old.clone()),
+                context: vec![("PR #42".into(), "Review".into())],
+                prompt: "Why?".into(),
+            },
+        );
+        let appended = crate::text(&app, &old);
+        assert!(appended.starts_with("Keep this ") && appended.ends_with("Why?"));
+        assert!(appended.contains("PR #42"));
+        assert_eq!(crate::text(&app, &thread), text);
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_restored_draft_waits_for_its_machine_to_finish_listing_projects() {
+        use t3_core::intent::Connected;
+        use t3_store::fixtures::fill_machine;
+
+        let dir = std::env::temp_dir().join(&*new_id());
+        let launch = || {
+            let mut app = App::default();
+            t3_prefs::register_in(&mut app, &dir);
+            t3_store::register(&mut app);
+            t3_branch::register(&mut app);
+            t3_model_picker::register(&mut app);
+            let homes = load(&app);
+            app.insert(Composer { homes, ..Composer::default() });
+            register(&mut app);
+            app
+        };
+        let tx = &mut Tx::default();
+        let scratch = |id: &str| serde_json::json!([{ "id": id, "title": "No project", "workspaceRoot": "/scratch" }]);
+        let remote = EnvironmentId::from("remote");
+        let project = Id::from("away");
+        let mut app = launch();
+        fill_machine(&mut app, &remote, scratch(&project));
+        let thread = start(&mut app, tx, &remote, &project, None, false);
+        t3_prefs::flush(&app);
+        drop(app);
+
+        let mut app = launch();
+        fill_machine(&mut app, "studio", scratch("local"));
+        app.emit(tx, Connected(remote.clone()));
+        app.emit(tx, ShellChanged("studio".into()));
+        assert_eq!(current(&app).unwrap().thread_ref(), thread);
+
+        fill_machine(&mut app, &remote, serde_json::json!([]));
+        app.emit(tx, ShellChanged(remote.clone()));
+        fill_machine(&mut app, &remote, scratch(&project));
+        app.emit(tx, ShellChanged(remote));
+        assert_eq!(current(&app).unwrap().thread_ref(), thread);
+        assert_eq!(t3_branch::draft(&app, &thread).unwrap().project, project);
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn moving_within_a_machine_cancels_the_pending_send() {
         let mut app = App::default();
         let mut tx = Tx::default();
@@ -285,6 +403,72 @@ mod tests {
         t3_branch::move_draft(&mut app, &mut tx, &thread, &thread.environment, &"two".into());
         assert!(!app.get::<Composer>().finding.contains_key(&thread));
         drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_drawer_stays_with_its_draft_and_follows_it_to_the_sent_thread() {
+        let mut app = App::default();
+        let tx = &mut Tx::default();
+        let dir = std::env::temp_dir().join(&*new_id());
+        t3_prefs::register_in(&mut app, &dir);
+        t3_store::register(&mut app);
+        t3_attachments::register(&mut app);
+        t3_model_picker::register(&mut app);
+        t3_branch::register(&mut app);
+        t3_terminal::register(&mut app);
+        t3_queue::register(&mut app);
+        t3_requests::register(&mut app);
+        crate::register(&mut app);
+        let fixtures = t3_store::fixtures::fill(&mut app);
+        let first = start_in_tab(&mut app, tx, &fixtures.long.environment, &fixtures.project);
+        app.run_command("terminal.toggle", tx);
+        assert!(t3_terminal::is_open(&app));
+        assert!(crate::keeps_machine(&app, &first));
+        let second = start_in_tab(&mut app, tx, &fixtures.long.environment, &fixtures.project);
+        assert!(!t3_terminal::is_open(&app));
+        assert!(!crate::keeps_machine(&app, &second));
+        crate::discard_if_blank(&mut app, tx, &first);
+        assert!(crate::is_unsent(&app, &first));
+        assert_eq!(crate::unsent(&app)[0].thread, first);
+        finish(&mut app, tx, &first);
+        app.route = Route::Thread(first);
+        assert!(t3_terminal::is_open(&app));
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shells_pin_the_project_and_survive_a_failed_send_and_offline_discard() {
+        let mut app = App::default();
+        let tx = &mut Tx::default();
+        let dir = std::env::temp_dir().join(&*new_id());
+        t3_prefs::register_in(&mut app, &dir);
+        t3_store::register(&mut app);
+        t3_attachments::register(&mut app);
+        t3_model_picker::register(&mut app);
+        t3_branch::register(&mut app);
+        t3_terminal::register(&mut app);
+        t3_queue::register(&mut app);
+        t3_requests::register(&mut app);
+        crate::register(&mut app);
+        let fixtures = t3_store::fixtures::fill(&mut app);
+        let env = &fixtures.long.environment;
+        let first = start(&mut app, tx, env, &fixtures.project, None, false);
+        t3_terminal::new_in_panel(&mut app, tx, &first);
+        assert!(!t3_branch::move_draft(&mut app, tx, &first, env, &"harbor".into()));
+        assert!(!t3_branch::move_draft(&mut app, tx, &first, &"away".into(), &"two".into()));
+        finish(&mut app, tx, &first);
+        let other = current(&app).unwrap().thread_ref();
+        t3_terminal::open(&mut app, tx, &other);
+        assert_eq!(reopen(&mut app, tx, &first, &fixtures.project, None, false), first);
+        assert!(crate::is_unsent(&app, &other));
+        t3_prefs::client::update(&mut app, tx, |settings| settings.confirm_terminal_close = false);
+        crate::discard_unsent(&mut app, tx, &first);
+        assert!(crate::is_unsent(&app, &first));
+        assert!(t3_terminal::has_sessions(&app, &first));
+        assert!(t3_terminal::has_sessions(&app, &other));
+        t3_prefs::flush(&app);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -1,7 +1,6 @@
 //! What a page an agent made may not load: anything on this machine or the local network, except
 //! the page's own file on the server that holds it.
 
-#[cfg(any(windows, test))]
 use std::net::{IpAddr, Ipv4Addr};
 
 use serde_json::{Value, json};
@@ -31,7 +30,6 @@ const LOCAL: &[&str] = &[
 ];
 
 /// The same names, for a browser whose connections the app makes itself.
-#[cfg(any(windows, test))]
 pub fn is_local_name(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let endings = [".localhost", ".local", ".internal", ".ts.net"];
@@ -39,7 +37,6 @@ pub fn is_local_name(host: &str) -> bool {
 }
 
 /// Whether an address is neither this machine's nor its network's.
-#[cfg(any(windows, test))]
 pub fn is_outside(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => {

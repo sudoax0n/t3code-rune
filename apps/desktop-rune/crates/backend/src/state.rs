@@ -14,6 +14,7 @@ use crate::connection::{
     Blocked, Connection, ConnectionStatus, Connector, Failure, Link, Phase, Update,
 };
 use crate::connectors::{Credential, OwnServer, Paired, attached_server};
+use crate::copy_threads::Copier;
 use crate::http::Descriptor;
 use crate::message::Message;
 use crate::own_server::{add_own_server, save_settings, start_server, stop_server};
@@ -136,6 +137,7 @@ pub struct Running {
 type Job = Box<dyn FnOnce() + Send>;
 
 pub struct Backend {
+    pub attached: bool,
     pub home: Result<Home, String>,
     pub settings: DesktopSettings,
     /// What the running server was started with.
@@ -149,6 +151,7 @@ pub struct Backend {
     pub questions: VecDeque<PasswordQuestion>,
     pub answer: rune::TextEdit,
     pub serial: u64,
+    pub copier: Copier,
     /// Runs file and keyring writes one after another, off the UI thread.
     writer: Sender<Job>,
 }
@@ -159,6 +162,7 @@ impl Backend {
         let (writer, jobs) = channel::<Job>();
         std::thread::spawn(move || jobs.into_iter().for_each(|job| job()));
         Self {
+            attached: false,
             server_settings: Arc::new(Mutex::new(settings.clone())),
             settings,
             secret: crate::random::hex::<32>(),
@@ -169,6 +173,7 @@ impl Backend {
             questions: VecDeque::new(),
             answer: rune::TextEdit::default(),
             serial: 0,
+            copier: Copier::new(home.as_ref().ok()),
             writer,
             home,
         }
@@ -219,6 +224,7 @@ pub fn background<T: Send + 'static>(
 
 pub fn start(app: &mut App) {
     if let Some((url, token)) = attached_server() {
+        app.get_mut::<Backend>().attached = true;
         let connector = OwnServer {
             address: Arc::new(Mutex::new(Some(url.clone()))),
             credential: Credential::Once(token),

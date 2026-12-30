@@ -12,6 +12,9 @@ use crate::{dialogs, list, pets, rules};
 
 /// The bot that started or watches a thread. A watching one wins, so its tag can stop the watch.
 fn owner<'a>(app: &'a App, thread: &ThreadRef) -> Option<(BotRef, &'a Bot, &'a BotSession)> {
+    if !crate::enabled(app, &thread.environment) {
+        return None;
+    }
     let mut first = None;
     for (at, bot) in data::all(app) {
         let Some(session) = rules::session_of(&at, bot, thread) else { continue };

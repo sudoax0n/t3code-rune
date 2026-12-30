@@ -69,7 +69,11 @@ fn add_folders(app: &mut App, tx: &mut Tx, thread: &ThreadRef, folders: Vec<Path
 }
 
 /// The paperclip. It opens the file picker, or a menu where folders can be added too.
-pub fn attach_button(app: &App, thread: &ThreadRef) -> rune::El {
+pub fn attach_button(
+    app: &App,
+    thread: &ThreadRef,
+    secret: Option<fn(&mut App, &mut Tx, &ThreadRef)>,
+) -> rune::El {
     let folders = t3_backend::shares_disk(app, &thread.environment);
     let label = if folders { "Attach files or a folder" } else { "Attach files" };
     let label = t(app, label, &[]);
@@ -78,7 +82,7 @@ pub fn attach_button(app: &App, thread: &ThreadRef) -> rune::El {
         .size(ButtonSize::Sm)
         .tooltip(label);
     let to = thread.clone();
-    if !folders {
+    if !folders && secret.is_none() {
         return button.on_press(move |app, tx| crate::choose(app, tx, &to)).build(app);
     }
     let key = format!("attach-{}-{}", thread.environment, thread.thread);
@@ -89,13 +93,25 @@ pub fn attach_button(app: &App, thread: &ThreadRef) -> rune::El {
             Some(keys) => files.shortcut(keys),
             None => files,
         };
-        let folder = t_in(app, "attach menu item, opens a folder picker", "Folder…", &[]);
-        let (file_to, folder_to) = (to.clone(), to);
-        menu.item(files.on_select(move |app, tx| crate::choose(app, tx, &file_to))).item(
-            MenuItem::new(folder)
-                .icon(Icon::Folder)
-                .on_select(move |app, tx| choose_folder(app, tx, &folder_to)),
-        )
+        let file_to = to.clone();
+        let mut menu = menu.item(files.on_select(move |app, tx| crate::choose(app, tx, &file_to)));
+        if folders {
+            let folder = t_in(app, "attach menu item, opens a folder picker", "Folder…", &[]);
+            let folder_to = to.clone();
+            menu = menu.item(
+                MenuItem::new(folder)
+                    .icon(Icon::Folder)
+                    .on_select(move |app, tx| choose_folder(app, tx, &folder_to)),
+            );
+        }
+        if let Some(open) = secret {
+            menu = menu.item(
+                MenuItem::new(t(app, "Secret…", &[]))
+                    .icon(Icon::KeyRound)
+                    .on_select(move |app, tx| open(app, tx, &to)),
+            );
+        }
+        menu
     })
 }
 

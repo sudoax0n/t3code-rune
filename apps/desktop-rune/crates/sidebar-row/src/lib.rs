@@ -26,15 +26,29 @@ mod worktree;
 use rune::{Cx, El, Tx, el};
 use t3_core::{App, Slot, ThreadRef};
 
-pub use actions::{settle, snooze, toggle_pinned, toggle_settled, unpin, unpin_confirmed, wake};
+pub use actions::{
+    delete, set_auto_settle, settle, snooze, toggle_pinned, toggle_settled, unpin, unpin_confirmed,
+    unsettle, wake,
+};
 pub use group::{GroupHeading, NewThread, Section, group_row};
-pub use group_dialog::add as add_to_group;
+pub use group_dialog::{add as add_to_group, set as set_group};
 pub use menu::can_mark_unread;
+pub use pull_requests::current_pull_request;
+pub use snooze::dismiss_woke;
 pub use snooze::{ask as custom_snooze, choices as snooze_choices};
+pub use snooze_times::{INDEFINITE, wake_label};
+pub use status::{facts, working_icon};
 pub use worktree::delete_thread;
 
 /// Supplied by the sidebar, as bots themselves use the row through appearance settings.
 pub struct WatchWithBot(pub fn(&App, &ThreadRef) -> Option<t3_ui::MenuItem>);
+
+/// The list owns the range covered by dragging a row's action button.
+pub struct SweepAction(pub fn(&mut App, &mut Tx, &ThreadRef, &mut rune::Drag));
+
+impl SweepAction {
+    pub const SLOP: f32 = 6.0;
+}
 
 /// How a row looks where it stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -50,6 +64,10 @@ pub struct RowLook {
 pub enum Place {
     #[default]
     List,
+    /// The shelf already shows the working sign.
+    Working,
+    /// Back in the active list after a successful run.
+    Returned { until: t3_store::Timestamp },
     /// Under a group's heading, hanging off its line. `active` when the group holds the open thread.
     Group { last: bool, active: bool },
     /// Under a project's heading, on one line. `foreign` rows stand elsewhere, so they show which
@@ -65,6 +83,9 @@ pub struct SelectThread {
 
 /// Someone middle-clicked a row, as they would a link in a browser.
 pub struct OpenBehind(pub ThreadRef);
+
+/// Someone clicked a row with Alt held, to see it beside the open thread.
+pub struct OpenBeside(pub ThreadRef);
 
 /// Someone right-clicked a marked row, at this window point.
 pub struct SelectionMenu {
@@ -101,9 +122,30 @@ pub fn lazy_row(app: &App, thread: &ThreadRef, look: RowLook) -> El {
     row::build(app, thread, look)
 }
 
-/// The sign a thread's row carries at its start, 16 wide. None when there is nothing new.
+/// The same two halves on a tab and its sidebar row, with this thread's side filled.
+pub fn split_mark(app: &App, right: bool) -> El {
+    let ink = app.colors.text_prose;
+    let half = |lit| el().size(5.0, 8.0).radius(1.0).fill(if lit { ink } else { ink.alpha(0.2) });
+    rune::row()
+        .key(if right { "split-right" } else { "split-left" })
+        .size(15.0, 12.0)
+        .center()
+        .gap(1.0)
+        .radius(3.0)
+        .border(1.0, ink.alpha(0.65))
+        .child(half(!right))
+        .child(half(right))
+        .a11y_hidden()
+}
+
+/// The sign a thread's row carries, 16 wide. None when there is nothing new.
 pub fn mark(app: &App, thread: &ThreadRef) -> Option<El> {
     status::facts(app, thread)?.mark(app).map(|mark| mark.draw())
+}
+
+/// The colour and words of [`mark`], for a place too small for it or with room for more.
+pub fn news(app: &App, thread: &ThreadRef) -> Option<(rune::Color, String)> {
+    status::facts(app, thread)?.mark(app).map(|mark| (mark.color, mark.label))
 }
 
 /// The icon of a thread's project, 16 wide.
@@ -135,7 +177,7 @@ fn overlay(app: &App, cx: &mut Cx<App>) -> El {
     state::arm(app, cx);
     row::menus(app);
     group::menu(app);
-    card::draw(app);
+    card::draw(app, cx.window_width());
     snooze::dialog(app);
     group_dialog::dialog(app);
     el()

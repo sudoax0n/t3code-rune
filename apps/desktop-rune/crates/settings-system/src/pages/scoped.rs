@@ -2,14 +2,15 @@
 
 use std::rc::Rc;
 
-use rune::{El, Tx, text};
+use rune::{El, Tx};
 use serde_json::Value;
 use t3_core::{App, EnvironmentId};
 use t3_prefs::client::{self, ClientSettings};
 use t3_prefs::server::{self, PROJECT_SETTINGS, ServerSettings};
 use t3_prefs::{t, t_in};
+use t3_settings_general::inheritance;
 use t3_settings_general::scope::{self, Kind, Target};
-use t3_ui::{CONTROL_WIDTH, FieldSize, Select, SettingsRow, Toggle, font};
+use t3_ui::{CONTROL_WIDTH, FieldSize, Select, SettingsRow, Toggle};
 
 use super::Pages;
 
@@ -104,7 +105,7 @@ impl Scoped {
 
     pub fn read<T>(&self, app: &App, get: impl Fn(&ServerSettings) -> T) -> Vec<T> {
         let read = |target: &Target| match &target.project {
-            Some(project) => get(&server::project_settings(app, &target.environment, project)),
+            Some(project) => get(&inheritance::project_settings(app, &target.environment, project)),
             None => get(server::settings(app, &target.environment)),
         };
         self.targets.iter().map(read).collect()
@@ -168,15 +169,6 @@ impl Scoped {
     ) -> SettingsRow {
         let shown = self.shown(app, field.get);
         let overrides = self.in_project() && self.overrides(app, wire);
-        let source = if shown.mixed {
-            Some("Mixed across selected environments")
-        } else if overrides {
-            Some("Overridden for this project")
-        } else if self.in_project() && PROJECT_SETTINGS.contains(&wire) {
-            Some("Inherited from environment")
-        } else {
-            None
-        };
         let locked = self.locked(app, wire);
         let changed = if self.in_project() {
             overrides
@@ -184,8 +176,17 @@ impl Scoped {
             shown.mixed || shown.value != (field.get)(&ServerSettings::default())
         };
         let mut row = SettingsRow::new(id, title).locked(locked.clone());
-        if let Some(source) = source {
-            row = row.after_title(faint(app, t(app, source, &[])));
+        if !self.targets.is_empty() {
+            let setting = inheritance::Setting {
+                id,
+                title,
+                wire,
+                targets: &self.targets,
+                locked: locked.is_some(),
+                mixed: shown.mixed,
+                overrides,
+            };
+            row = row.after_title(inheritance::source(app, setting, field.get, field.set));
         }
         if !changed || locked.is_some() {
             return row;
@@ -227,10 +228,6 @@ impl Scoped {
 pub fn overridden<'a>(app: &'a App, target: &Target, wire: &str) -> Option<&'a Value> {
     let all = &server::settings(app, &target.environment).project_settings_overrides;
     all.get(&**target.project.as_ref()?)?.get(wire)
-}
-
-pub fn faint(app: &App, words: String) -> El {
-    text(words).font(font::SMALL).color(app.colors.text_faint).wrap().shrink()
 }
 
 /// A select over typed values. `None` shows as mixed.

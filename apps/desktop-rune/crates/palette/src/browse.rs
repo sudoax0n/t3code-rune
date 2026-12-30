@@ -64,7 +64,11 @@ pub fn ask(app: &mut App, environment: &EnvironmentId) {
     if let Some(place) = place(app).filter(|place| place.environment == *environment) {
         input["cwd"] = json!(place.folder);
     }
+    let visit = palette(app).visit;
     app.call(environment, "filesystem.browse", input, move |app, _, answer| {
+        if palette(app).visit != visit {
+            return;
+        }
         let folder = read(&key.0, answer);
         let current = wanted(palette(app).typed()) == key.1;
         let listing = &mut palette_mut(app).listing;

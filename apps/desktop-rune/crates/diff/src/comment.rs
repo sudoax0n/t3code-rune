@@ -4,6 +4,7 @@ use rune::{El, Key, KeyEvent, TextEdit, Tx, col, row};
 use rune_kit::diff::{Annotation, FileDiff, LineKind, LineRange, LineRef, Side};
 use t3_core::intent::AddContext;
 use t3_core::{App, ThreadRef};
+use t3_settings_system::voice;
 use t3_store::Store;
 use t3_ui::{Button, ButtonSize, text_area};
 
@@ -23,7 +24,8 @@ pub fn start(app: &mut App, tx: &mut Tx, thread: &ThreadRef, range: LineRange) {
     let Some(path) = panel.entry(range.file).map(|entry| entry.path.clone()) else { return };
     let (start, end) = in_order(&panel.diff.files()[range.file], range.start, range.end);
     panel.diff.set_selection(Some(LineRange { file: range.file, start, end }));
-    panel.draft = Some(Draft { path, start, end, edit: TextEdit::default() });
+    panel.draft =
+        Some(Draft { recording: t3_store::new_id(), path, start, end, edit: TextEdit::default() });
     panel.place_notes();
     spring_under(tx, head_key(range.file));
     tx.focus(FIELD, false);
@@ -42,6 +44,14 @@ fn cancel(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
 fn submit(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
     let (id, title) = section(app, thread);
     let panel = app.get::<Diffs>().panel(thread);
+    if let Some(draft) = panel.and_then(|p| p.draft.as_ref())
+        && voice::busy(app, &draft.recording)
+    {
+        let owner = draft.recording.clone();
+        let thread = thread.clone();
+        voice::submit_after(app, tx, &owner, move |app, tx| submit(app, tx, &thread));
+        return;
+    }
     let context = panel.and_then(|panel| {
         let draft = panel.draft.as_ref()?;
         let file = panel.file_of(&draft.path)?;
@@ -116,11 +126,30 @@ pub fn draft(app: &App, thread: &ThreadRef, mark: &Annotation) -> El {
     let hint =
         if cfg!(target_os = "macos") { "\u{2318} Enter to send" } else { "Ctrl + Enter to send" };
     let send = if empty { "Quote" } else { "Comment" };
+    let (read, write) = (thread.clone(), thread.clone());
+    let (a, b) = (draft.recording.clone(), draft.recording.clone());
+    let project = app.get::<Store>().thread(thread).map(|thread| thread.project_id.as_ref());
+    let microphone = voice::comment::microphone(
+        app,
+        &draft.recording,
+        &thread.environment,
+        project,
+        move |app| {
+            let draft = app.get::<Diffs>().panel(&read)?.draft.as_ref()?;
+            (draft.recording == a).then_some(&draft.edit)
+        },
+        move |app| {
+            let draft = app.get_mut::<Diffs>().panel_mut(&write).draft.as_mut()?;
+            (draft.recording == b).then_some(&mut draft.edit)
+        },
+        |_| {},
+    );
     let buttons = row()
         .w_full()
         .gap(6.0)
         .items_center()
         .justify_end()
+        .children(microphone)
         .child(
             Button::new(t3_prefs::t(app, "Cancel", &[]))
                 .ghost()

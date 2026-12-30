@@ -6,7 +6,7 @@ use rune::{Cx, El, GrowthSpec, ScrollSpec, Transition, Tx, col, el, row, text};
 use t3_core::App;
 use t3_prefs::{Arg, t, tr};
 use t3_store::Store;
-use t3_ui::{Button, ButtonSize, Icon, busy, error_state, font, motion};
+use t3_ui::{Button, ButtonKind, ButtonSize, Icon, busy, error_state, font, motion};
 
 use crate::data::{BotRef, Chat, bot, bots, state};
 use crate::model::Bot;
@@ -110,19 +110,67 @@ fn list(app: &App, cx: &mut Cx<App>, chat: &Chat) -> El {
                 col().w_full().child(row)
             },
         );
-    col()
+    let viewport = col()
         .key(LIST)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::stick_bottom())
+        .on_scroll_tail_gap(64.0, |app: &mut App, far| {
+            if let Some(chat) = &mut state(app).chat {
+                chat.far_from_end = far;
+            }
+        })
         .on_near_top(400.0, |app: &mut App, near| {
             let chat = bots(app).chat.as_ref().filter(|_| near);
             if let Some(thread) = chat.map(|chat| chat.thread.clone()) {
                 t3_store::load_older(app, &thread);
             }
         })
-        .child(list)
+        .child(list);
+    col().w_full().grow(1.0).min_h(0.0).child(viewport).children(jumps(app, chat))
+}
+
+fn jumps(app: &App, chat: &Chat) -> Option<El> {
+    let card = chat
+        .cards
+        .iter()
+        .find(|card| card.answered_at.is_none())
+        .filter(|_| chat.visible_answers.is_empty());
+    if card.is_none() && !chat.far_from_end {
+        return None;
+    }
+    let approval = card.map(|card| {
+        let label = format!("{} · {}", t(app, "Needs your OK", &[]), card.title);
+        let key = format!("card-{}/card/answers", card.id);
+        Button::new(label)
+            .key("jump-to-card")
+            .kind(ButtonKind::Outline)
+            .size(ButtonSize::Sm)
+            .pill()
+            .on_press(move |_, tx| tx.scroll_center_in(LIST, key.clone()))
+            .build(app)
+            .max_w_frac(1.0)
+    });
+    let end = chat.far_from_end.then(|| {
+        Button::new(t(app, "Scroll to end", &[]))
+            .key("scroll-to-end")
+            .kind(ButtonKind::Outline)
+            .size(ButtonSize::Sm)
+            .lead(Icon::ChevronDown)
+            .pill()
+            .on_press(|_, tx| tx.scroll_to_bottom(LIST))
+            .build(app)
+    });
+    Some(
+        col()
+            .key("jumps")
+            .pin(Some(12.0), None, Some(12.0), Some(12.0))
+            .items_center()
+            .gap(6.0)
+            .children(approval)
+            .children(end),
+    )
 }
 
 fn draw(app: &App, cx: &mut Cx<App>, rows: &[(String, Row)], index: usize) -> El {

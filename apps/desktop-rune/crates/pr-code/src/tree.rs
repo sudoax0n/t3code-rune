@@ -62,7 +62,7 @@ pub fn view(app: &App, key: &Key, review: &Review) -> El {
             if node.open.is_some() {
                 review.code.fold_folder(&node.path);
             } else {
-                review.code.wanted = Some(node.path.clone());
+                review.code.wanted = Some(crate::state::Wanted::Path(node.path.clone()));
                 load::reveal_wanted(app, tx, &pressed);
             }
         },

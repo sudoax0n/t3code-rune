@@ -21,7 +21,7 @@ pub fn key(tab: &Tab) -> String {
     }
 }
 
-pub fn view(app: &App, subject: &Subject, open: &Tab) -> El {
+pub fn view(app: &App, subject: &Subject, open: Option<&Tab>) -> El {
     let c = &app.colors;
     let star = filled_star(18.0).color(c.text_muted);
     let favorites = tab(app, Tab::Favorites, open, t(app, "Favorites", &[]), star);
@@ -52,7 +52,7 @@ pub fn view(app: &App, subject: &Subject, open: &Tab) -> El {
         .child(el().padding(4.0).child(add))
 }
 
-fn provider(app: &App, subject: &Subject, entry: &Entry, open: &Tab) -> El {
+fn provider(app: &App, subject: &Subject, entry: &Entry, open: Option<&Tab>) -> El {
     let mark = Mark::of(&subject.catalog.entries, entry).view(app, 20.0);
     let it = Tab::Provider(entry.id().to_owned());
     let allowed = subject.allows(entry);
@@ -88,8 +88,8 @@ fn state(app: &App, entry: &Entry) -> String {
     t(app, text, &args)
 }
 
-fn tab(app: &App, it: Tab, open: &Tab, label: String, mark: El) -> El {
-    let is_open = it == *open;
+fn tab(app: &App, it: Tab, open: Option<&Tab>, label: String, mark: El) -> El {
+    let is_open = open == Some(&it);
     let selection = is_open.then(|| motion::selection(app, "model-tab", 8.0));
     // The fill goes under the mark, so it has to be drawn first.
     button(

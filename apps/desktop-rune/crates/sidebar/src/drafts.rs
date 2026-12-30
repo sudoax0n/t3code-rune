@@ -18,7 +18,7 @@ pub struct OnHome {
     held: Option<Unsent>,
 }
 
-pub fn section(app: &App) -> Option<El> {
+pub fn listed(app: &App) -> Vec<Unsent> {
     let scope = t3_sidebar_chrome::scope(app);
     let mut drafts = t3_composer::unsent(app);
     let here = match app.route {
@@ -42,12 +42,27 @@ pub fn section(app: &App) -> Option<El> {
         }
     }
     drafts.retain(|draft| scope.contains(&draft.thread.environment, &draft.project));
+    drafts
+}
+
+pub fn section(app: &App, drafts: &[Unsent], hints: &[Option<String>]) -> Option<El> {
+    let here = t3_composer::current(app);
     if drafts.is_empty() {
         return None;
     }
     let cards = drafts.iter().enumerate().map(|(index, draft)| {
-        motion::list_item(card(app, draft, Some(&draft.thread) == here.as_ref()), index)
-            .key(format!("draft-{}", draft.thread.thread))
+        let open = Some(&draft.thread) == here.as_ref();
+        let row = card(app, draft, open);
+        motion::list_item(
+            row.children(
+                hints
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .map(|label| crate::view::hint(app, label, open)),
+            ),
+            index,
+        )
+        .key(format!("draft-{}", draft.thread.thread))
     });
     Some(col().key("sidebar-drafts").w_full().pb(8.0).children(cards))
 }
@@ -101,7 +116,11 @@ fn shell(
 ) -> El {
     let c = &app.colors;
     let pen = row().size(16.0, 20.0).center();
-    let pen = pen.child(icon(Icon::SquarePen, 14.0).color(c.text_faint).group_color(c.text));
+    let side = t3_core::Split::is_right(app, &draft.thread, open);
+    let pen = pen.child(match side {
+        Some(right) => t3_sidebar_row::split_mark(app, right),
+        None => icon(Icon::SquarePen, 14.0).color(c.text_faint).group_color(c.text),
+    });
     let ground = open.then(|| motion::selection(app, "sidebar", 8.0));
     let (press, menu) = (draft.thread.clone(), draft.thread.clone());
     let body = row()

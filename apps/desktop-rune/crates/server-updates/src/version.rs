@@ -1,7 +1,7 @@
 //! Which of two versions is behind, and which release track a version belongs to.
 
-/// The version this app was released as. Local builds have the package's own, which is older than
-/// any server, so they offer no updates.
+/// The version this app was released as. Servers have releases of their own, see
+/// [`t3_backend::server_version`].
 pub fn app_version() -> &'static str {
     option_env!("T3CODE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }

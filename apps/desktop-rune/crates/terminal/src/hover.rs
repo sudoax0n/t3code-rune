@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use t3_core::App;
 use t3_core::intent::{OpenPanel, Panel};
 use t3_port_forward::open_link;
+use t3_prefs::client::{BrowserLinkTarget, settings};
 
 use crate::emulator::Outbox;
 use crate::links;
@@ -28,7 +29,6 @@ const MAX_WRAPPED: i32 = 32;
 pub enum Target {
     Url(String),
     File { path: String, line: Option<u32> },
-    Folder,
 }
 
 /// What the server said about a path.
@@ -118,7 +118,7 @@ pub fn update(app: &mut App, key: &Key, cell: Option<(usize, usize)>) {
             unknown.push(path.clone());
         }
         if let Some(folder) = checked.and_then(|checked| checked.folder) {
-            let target = if folder { Target::Folder } else { Target::File { path, line } };
+            let target = Target::File { path, line: if folder { None } else { line } };
             link = Some((cells, target));
             break;
         }
@@ -167,8 +167,16 @@ fn check(app: &mut App, key: &Key, paths: Vec<String>) {
 
 pub fn open(app: &mut App, tx: &mut Tx, key: &Key, target: Target) {
     let panel = match target {
-        Target::Url(url) => return open_link(app, tx, &key.thread.environment, &url),
-        Target::Folder => Panel::Files,
+        Target::Url(url) => {
+            // Marked links can use other schemes, even though plain text links are always web URLs.
+            let web = url.split_once("://").is_some_and(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+            });
+            if !web || settings(app).browser_link_target != BrowserLinkTarget::App {
+                return open_link(app, tx, &key.thread.environment, &url);
+            }
+            Panel::Browser { url: Some(url) }
+        }
         Target::File { path, line } => {
             // The file panel names files from the thread's folder.
             let folder = session::cwd(app, &key.thread).unwrap_or_default();

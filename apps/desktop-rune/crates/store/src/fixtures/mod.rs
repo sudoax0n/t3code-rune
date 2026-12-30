@@ -62,6 +62,13 @@ pub fn fill(app: &mut App) -> Fixtures {
     shown
 }
 
+/// Lists `projects` as all that a machine has.
+pub fn fill_machine(app: &mut App, environment: &str, projects: Value) {
+    let shell = app.get_mut::<Store>().environments.entry(environment.into()).or_default();
+    let snapshot = json!({ "snapshotSequence": 1, "projects": projects, "threads": [] });
+    shell.apply(ShellEvent::read(json!({ "kind": "snapshot", "snapshot": snapshot })));
+}
+
 /// Changes fields of a thread's row, as the server would.
 pub fn patch(app: &mut App, tx: &mut Tx, thread: &str, patch: Value) {
     let store = app.get_mut::<Store>();
@@ -118,6 +125,36 @@ pub fn stream_text(app: &mut App, tx: &mut Tx, thread: &ThreadRef, chunk: &str) 
     });
     if let Some(delta) = DetailEvent::read(delta) {
         open.detail.apply(delta);
+        app.emit(tx, DetailChanged(thread.clone()));
+    }
+}
+
+/// Ends the thread with a page an agent drew, 600 points tall in a narrow chat and 300 in a wide
+/// one.
+pub fn add_page(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
+    let Some(open) = app.get_mut::<Store>().details.get_mut(thread) else { return };
+    let Some(last) = open.detail.items().next_back() else { return };
+    let now = Timestamp::now();
+    let page = json!({
+        "attachmentId": "drawn", "title": "Drawn", "height": 600,
+        "heights": [[728, 600], [1152, 300]],
+    });
+    let item = json!({
+        "id": "drawn", "threadId": thread.thread, "runId": last.run_id, "ordinal": last.ordinal + 1,
+        "type": "dynamic_tool", "status": "completed", "startedAt": now, "completedAt": now,
+        "updatedAt": now, "toolName": "mcp__t3-code__html_render", "input": {},
+        "output": { "htmlRender": page },
+    });
+    let event = json!({
+        "kind": "event",
+        "sequence": open.detail.sequence() + 1,
+        "event": {
+            "id": "drawn", "threadId": thread.thread, "type": "turn-item.updated",
+            "occurredAt": now, "payload": item,
+        },
+    });
+    if let Some(event) = DetailEvent::read(event) {
+        open.detail.apply(event);
         app.emit(tx, DetailChanged(thread.clone()));
     }
 }

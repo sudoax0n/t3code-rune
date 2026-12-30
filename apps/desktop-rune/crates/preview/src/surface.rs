@@ -104,6 +104,11 @@ fn drag(app: &mut App, tx: &mut Tx, placed: Placed, page: Size, drag: &Drag) {
     };
     let buttons = live.held.buttons;
     let [x, y] = placed.to_page(page, drag.x, drag.y);
+    if drag.phase == Phase::Down
+        && let Some(recording) = &browser(app).recording
+    {
+        recording.presses.click(x / page.width, y / page.height);
+    }
     live::send(
         app,
         json!({

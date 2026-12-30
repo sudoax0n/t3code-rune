@@ -4,20 +4,25 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::ProgressCircle;
 use t3_core::{App, Route, intent};
-use t3_prefs::{t, t_in};
-use t3_ui::{Button, Empty, Icon, font, icon, outline_badge};
+use t3_prefs::{client, now_ms, t, t_in};
+use t3_ui::{Button, Empty, Icon, Tone, font, icon, outline_badge};
 
 use crate::catalog::Model;
 use crate::choice::status_message;
+use crate::limits::{self, Limit};
 use crate::mark::{Mark, filled_star};
 use crate::picker::{self, Subject, Tab};
 use crate::provider::{Entry, kind_label};
 use crate::search::{Fields, score};
 
+pub const SEARCH_LIST: &str = "model-list-search";
+
 /// 32 for the row and 2 between two of them.
 const PITCH: f32 = 34.0;
 const HEADING_PITCH: f32 = 48.0;
+const LIMIT_SIZE: f32 = 24.0;
 
 pub enum Row {
     Model(ModelRow),
@@ -41,6 +46,7 @@ pub struct ModelRow {
     pub is_selected: bool,
     /// The star waits for the pointer even when on, as in a list of only favourites.
     star_on_hover: bool,
+    limit: Option<Limit>,
 }
 
 /// Folds the rows of one service, or the older models.
@@ -104,6 +110,7 @@ fn models<'a>(subject: &Subject<'a>, entry: &'a Entry<'a>) -> Vec<ModelRow> {
         !is_alias && (entry.is_ready() || entry.enabled && it.is_unavailable)
     };
     let mark = Mark::of(&subject.catalog.entries, entry);
+    let (windows, now) = (limits::windows(entry.it), now_ms());
     let is_selected = |slug: &str| {
         let is_it = |instance: &str, model: &str| instance == entry.id() && model == slug;
         match subject.several {
@@ -130,6 +137,7 @@ fn models<'a>(subject: &Subject<'a>, entry: &'a Entry<'a>) -> Vec<ModelRow> {
             is_favorite: subject.catalog.is_favorite(entry.id(), model.slug()),
             is_selected: is_selected(model.slug()),
             star_on_hover: false,
+            limit: limits::first(entry.it, &windows, model.slug(), now),
         })
         .collect()
 }
@@ -225,6 +233,7 @@ pub fn list(
     query: &str,
     rows: Rc<[Row]>,
     at: Option<String>,
+    compact: bool,
 ) -> El {
     let setups = if query.is_empty() { setups(subject, tab, rows.is_empty()) } else { Vec::new() };
     let notices = setups.iter().map(|entry| setup(app, entry, setups.len() > 1));
@@ -243,10 +252,14 @@ pub fn list(
             .padding(20.0)
             .children(notices);
     }
+    let show_provider = !query.is_empty() || *tab == Tab::Favorites;
     let keys = rows.clone();
     let tall = rows.iter().filter(|it| matches!(it, Row::Heading(h) if h.detail.is_some())).count();
-    let estimate = if tall * 2 > rows.len() { HEADING_PITCH } else { PITCH };
+    let estimate =
+        if (compact && show_provider) || tall * 2 > rows.len() { HEADING_PITCH } else { PITCH };
     let count = rows.len();
+    // Rows without a limit keep its room, so the stars stay in one column.
+    let has_limits = rows.iter().any(|it| matches!(it, Row::Model(m) if m.limit.is_some()));
     let body = col().key("model-rows").w_full().growth(GrowthSpec::default()).virtual_rows(
         count,
         estimate,
@@ -254,19 +267,19 @@ pub fn list(
         move |app: &App, index| {
             let is_at = at.as_deref() == Some(rows[index].key());
             match &rows[index] {
-                Row::Model(it) => model_row(app, it, is_at),
+                Row::Model(it) => model_row(app, it, is_at, show_provider, compact, has_limits),
                 Row::Heading(it) => heading(app, it, is_at),
             }
         },
     );
     // A tab of its own scroller, so going back finds it where it was left.
-    let tab = match tab {
-        _ if !query.is_empty() => "search",
-        Tab::Favorites => "favorites",
-        Tab::Provider(id) => id.as_str(),
+    let key = match tab {
+        _ if !query.is_empty() => SEARCH_LIST.to_owned(),
+        Tab::Favorites => "model-list-favorites".to_owned(),
+        Tab::Provider(id) => format!("model-list-{id}"),
     };
     let scroller = col()
-        .key(format!("model-list-{tab}"))
+        .key(key)
         .role("listbox")
         .label(t(app, "Models", &[]))
         .w_full()
@@ -290,29 +303,45 @@ fn fill(app: &App, base: El, is_at: bool) -> El {
     if is_at { base.fill(c.accent_soft()) } else { base.hover_fill(c.hover()) }
 }
 
-fn model_row(app: &App, it: &ModelRow, is_at: bool) -> El {
+fn model_row(
+    app: &App,
+    it: &ModelRow,
+    is_at: bool,
+    show_provider: bool,
+    compact: bool,
+    has_limits: bool,
+) -> El {
     let c = &app.colors;
     let name = text(it.name.clone())
         .font(font::BODY)
         .color(c.text)
-        .truncate()
         .shrink()
         .help_when_truncated(it.name.clone());
+    let name = if compact {
+        name.wrap_anywhere().max_lines(2).elide_middle()
+    } else {
+        name.truncate_middle()
+    };
     let new = it.is_new.then(|| {
         text(t_in(app, "badge on a newly added model", "New", &[]))
             .font(font::SMALL_MEDIUM)
             .color(c.link)
     });
-    let label = row()
+    let provider = it.service.as_ref().or(show_provider.then_some(&it.provider));
+    let source = provider.map(|name| {
+        text(name.clone())
+            .font(font::SMALL)
+            .color(c.text_muted)
+            .truncate_middle()
+            .help_when_truncated(name.clone())
+    });
+    let name = row()
         .grow(1.0)
         .w(0.0)
         .gap(8.0)
         .items_center()
         .child(name)
         .children(it.is_selected.then(|| icon(Icon::Check, 14.0).color(c.link)))
-        .children(it.service.as_ref().map(|service| {
-            text(service.clone()).font(font::SMALL).color(c.text_faint).truncate().shrink()
-        }))
         .children(new)
         .children(it.is_unavailable.then(|| {
             outline_badge(
@@ -320,13 +349,31 @@ fn model_row(app: &App, it: &ModelRow, is_at: bool) -> El {
                 t_in(app, "badge on a model that cannot be selected", "Unavailable", &[]),
             )
         }));
-    let label = if let Some(notice) = &it.notice {
-        let note = text(notice.clone()).font(font::SMALL).color(c.text_muted).wrap_anywhere();
-        col().grow(1.0).w(0.0).py(6.0).gap(3.0).child(label.w_full()).child(note)
+    let label = if compact && source.is_some() {
+        col().w_full().gap(2.0).child(name.w_full()).children(source)
     } else {
-        label
+        row().w_full().gap(8.0).items_center().child(name).children(source.map(|s| s.max_w(96.0)))
     };
+    let note = it
+        .notice
+        .as_ref()
+        .map(|notice| text(notice.clone()).font(font::SMALL).color(c.text_muted).wrap_anywhere());
+    let label = col().grow(1.0).w(0.0).py(5.0).gap(3.0).child(label).children(note);
     let key = it.key.clone();
+    let mut description = format!("{}, {}", it.name, it.provider);
+    if let Some(service) = &it.service {
+        description.push_str(", ");
+        description.push_str(service);
+    }
+    let limit = has_limits.then(|| {
+        let slot = el().size(LIMIT_SIZE, LIMIT_SIZE);
+        slot.children(it.limit.as_ref().map(|limit| {
+            let (ring, words) = limit_ring(app, limit);
+            description.push_str(", ");
+            description.push_str(&words);
+            ring
+        }))
+    });
     let line = row()
         .w_full()
         .min_h(32.0)
@@ -336,16 +383,51 @@ fn model_row(app: &App, it: &ModelRow, is_at: bool) -> El {
         .radius(8.0)
         .hover_group()
         .role("option")
-        .label(format!("{}, {}", it.name, it.provider))
+        .label(description)
         .a11y_selected(it.is_selected)
         .child(it.mark.view(app, 16.0))
         .child(label)
         .child(star(app, it, is_at))
+        .children(limit)
         .on_press(move |app: &mut App, tx: &mut Tx| {
             let more = tx.mods().shift;
             picker::press(app, tx, &key, more)
         });
     el().w_full().pb(2.0).child(fill(app, line, is_at))
+}
+
+/// The ring and what it says in words.
+fn limit_ring(app: &App, limit: &Limit) -> (El, String) {
+    let c = &app.colors;
+    let left = limit.left;
+    let (shown, figure) = if client::settings(app).usage_limits_show_used {
+        let used = 100 - left;
+        (used, t(app, "{used}% used", &[("used", used.into())]))
+    } else {
+        (left, t(app, "{remaining}% left", &[("remaining", left.into())]))
+    };
+    let words = format!("{}: {figure}", limit.label);
+    let ink = match left {
+        ..=10 => Tone::Error.color(app),
+        11..=20 => Tone::Warning.color(app),
+        _ => c.text_prose,
+    };
+    let ring = ProgressCircle::new(shown as f32 / 100.0)
+        .label(words.clone())
+        .size(LIMIT_SIZE)
+        .thickness(2.0)
+        .color(ink)
+        .track_color(c.text.alpha(0.14))
+        .build(&app.kit);
+    let number = text(shown.to_string()).font(font::MICRO.features("'tnum' 1")).color(ink);
+    let ring = row()
+        .size(LIMIT_SIZE, LIMIT_SIZE)
+        .center()
+        .items_center()
+        .help(words.clone())
+        .child(ring.absolute(0.0, 0.0))
+        .child(number);
+    (ring, words)
 }
 
 fn star(app: &App, it: &ModelRow, is_at: bool) -> El {

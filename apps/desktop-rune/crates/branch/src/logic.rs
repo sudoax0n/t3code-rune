@@ -104,6 +104,14 @@ pub(crate) fn local_name(picked: &Ref) -> &str {
     named.or_else(first).filter(|rest| !rest.is_empty()).unwrap_or(&picked.name)
 }
 
+/// The branch as another clone has it. A fresh one has most branches only from the remote.
+pub(crate) fn counterpart<'a>(refs: &'a [Ref], source: &Ref) -> Option<&'a Ref> {
+    refs.iter().find(|item| item.name == source.name).or_else(|| {
+        let name = local_name(source);
+        refs.iter().find(|item| item.is_remote && local_name(item) == name)
+    })
+}
+
 pub(crate) fn matches(name: &str, query: &str) -> bool {
     let query = query.trim().to_lowercase();
     let name = name.to_lowercase();
@@ -298,6 +306,29 @@ mod tests {
         assert_eq!(remote("origin/feat/a", None), "feat/a");
         assert_eq!(new_ref_name("  my new\tbranch "), "my-new-branch");
         assert!(matches("feat/my-new-branch", "My new"));
+    }
+
+    #[test]
+    fn a_base_branch_is_found_on_a_fresh_clone_by_its_remote_name() {
+        let remote =
+            Ref { is_remote: true, remote_name: Some("origin".into()), ..branch("origin/feat/a") };
+        let find =
+            |refs: &[Ref], name: &str| counterpart(refs, &branch(name)).map(|it| it.name.clone());
+        let fresh = [branch("main"), remote];
+        assert_eq!(find(&fresh, "feat/a").as_deref(), Some("origin/feat/a"));
+        assert_eq!(find(&fresh, "main").as_deref(), Some("main"));
+        assert_eq!(find(&fresh, "feat"), None);
+        let upstream = Ref {
+            is_remote: true,
+            remote_name: Some("upstream".into()),
+            ..branch("upstream/feat/a")
+        };
+        assert_eq!(counterpart(&fresh, &upstream), Some(&fresh[1]));
+        assert_eq!(find(&fresh, "upstream/feat/a"), None);
+        let remotes = [fresh[1].clone(), upstream.clone()];
+        assert_eq!(counterpart(&remotes, &upstream), Some(&upstream));
+        let both = [fresh[1].clone(), branch("feat/a")];
+        assert_eq!(find(&both, "feat/a").as_deref(), Some("feat/a"));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use rune::{El, Key as Press, KeyEvent, Tx, el, row};
 use t3_core::{App, motion};
 use t3_prefs::t;
+use t3_settings_system::voice;
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, text_area};
 
 use crate::act::{self, Place};
@@ -22,7 +23,26 @@ pub fn scope(key: &Key, review: &Review) -> Option<Scope> {
 pub fn composer(app: &App, key: &Key) -> El {
     let Some(review) = find(app, key) else { return el() };
     let Some(draft) = &review.notes.draft else { return el() };
-    let empty = draft.text.text.trim().is_empty();
+    let (read, write) = (key.clone(), key.clone());
+    let (a, b) = (draft.recording.clone(), draft.recording.clone());
+    let project = review.reference.as_ref().map(|r| r.project.as_str());
+    let mic = voice::comment::microphone(
+        app,
+        &draft.recording,
+        &key.environment,
+        project,
+        move |app| {
+            let draft = find(app, &read)?.notes.draft.as_ref()?;
+            (draft.recording == a).then_some(&draft.text)
+        },
+        move |app| {
+            let draft = find_mut(app, &write)?.notes.draft.as_mut()?;
+            (draft.recording == b).then_some(&mut draft.text)
+        },
+        |_| {},
+    );
+    let busy = voice::busy(app, &draft.recording);
+    let empty = busy || draft.text.text.trim().is_empty();
     let can_review = review.can_comment_on_lines();
     let agent = handoff::is_available(app, key);
     let in_guide = draft.place != Place::Code;
@@ -62,7 +82,7 @@ pub fn composer(app: &App, key: &Key) -> El {
                 tx.motion(motion::LAYOUT);
                 true
             }
-            Press::Enter if event.mods.cmd || event.mods.ctrl => {
+            Press::Enter if !busy && (event.mods.cmd || event.mods.ctrl) => {
                 act::add_comment(app, tx, &pressed);
                 tx.motion(motion::LAYOUT);
                 true
@@ -106,6 +126,7 @@ pub fn composer(app: &App, key: &Key) -> El {
         .items_center()
         .children(suggest)
         .child(el().grow(1.0))
+        .children(mic)
         .child(cancel.build(app))
         .children(hand)
         .child(send.build(app));

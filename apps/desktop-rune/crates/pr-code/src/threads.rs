@@ -9,6 +9,7 @@ use t3_core::{App, motion};
 use t3_diff::{InlineDiff, spring_under};
 use t3_markdown::Page;
 use t3_prefs::{now_ms, parse_time, t, t_in, tr};
+use t3_settings_system::voice;
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, font, icon, text_area};
 
 use crate::act;
@@ -18,7 +19,7 @@ use crate::load;
 use crate::model::{Comment, Pending, Thread};
 use crate::reactions::{picker, reactions};
 use crate::state::{Key, Review, find, find_mut};
-use crate::suggest::Field;
+use crate::suggest::{Editing, Field};
 
 /// Comments drawn ahead of time, by id: markdown needs the view's context, and the diff draws its
 /// rows without one.
@@ -31,7 +32,13 @@ impl Bodies {
         let Some(review) = find(app, key) else { return Self::default() };
         for thread in threads {
             for comment in review.comments(thread).0 {
-                drawn.insert(comment.id.clone(), body(app, cx, key, thread, comment));
+                let draft = review
+                    .notes
+                    .editing
+                    .as_ref()
+                    .filter(|(id, edit)| id == &comment.id && edit.preview);
+                let words = draft.map_or(&comment.body, |(_, edit)| &edit.text.text);
+                drawn.insert(comment.id.clone(), body(app, cx, key, thread, &comment.id, words));
             }
         }
         Self(Rc::new(drawn))
@@ -88,10 +95,10 @@ pub fn prose(app: &App, cx: &mut Cx<App>, owner: &Key, key: &str, words: &str, b
     t3_markdown::written_in(app, cx, key, words, None, &page)
 }
 
-fn body(app: &App, cx: &mut Cx<App>, owner: &Key, thread: &Thread, comment: &Comment) -> El {
+fn body(app: &App, cx: &mut Cx<App>, owner: &Key, thread: &Thread, id: &str, words: &str) -> El {
     let mut drawn = col().w_full().gap(8.0);
-    for (index, part) in parts(&comment.body).iter().enumerate() {
-        let key = format!("pr-comment-{}-{index}", comment.id);
+    for (index, part) in parts(words).iter().enumerate() {
+        let key = format!("pr-comment-{id}-{index}");
         drawn = drawn.child(match part {
             Part::Prose(words) => prose(app, cx, owner, &key, words, true),
             Part::Suggestion(lines) => suggestion(app, &key, thread, lines),
@@ -295,7 +302,7 @@ fn comment(app: &App, key: &Key, review: &Review, comment: &Comment, bodies: &Bo
         .child(reactions(app, key, review, comment));
     let picking = review.notes.picking.as_ref() == Some(id);
     let body = match editing {
-        Some((_, text)) => editor(app, key, review, id, text),
+        Some((_, text)) => editor(app, key, review, id, text, bodies),
         None => bodies.0.get(id).cloned().unwrap_or_else(|| {
             text(comment.body.clone()).font(font::BODY).color(c.text_prose).wrap()
         }),
@@ -316,15 +323,15 @@ fn edit_comment(app: &mut App, tx: &mut Tx, key: &Key, id: &str) {
     let more = review.notes.more.values().flat_map(|more| &more.comments);
     let mut all = threads.iter().flat_map(|thread| &thread.comments).chain(more);
     let Some(comment) = all.find(|comment| comment.id == id) else { return };
-    review.notes.editing = Some((id.to_owned(), TextEdit::new(comment.body.clone())));
+    review.notes.editing = Some((id.to_owned(), Editing::new(comment.body.clone())));
     tx.motion(motion::LAYOUT);
     tx.focus("pr-comment-field", false);
     tx.scroll_into_view("pr-comment-writer");
 }
 
-fn editor(app: &App, key: &Key, review: &Review, id: &str, edit: &TextEdit) -> El {
+fn editor(app: &App, key: &Key, review: &Review, id: &str, edit: &Editing, bodies: &Bodies) -> El {
     let saving = review.notes.busy.as_deref() == Some(id);
-    let empty = edit.text.trim().is_empty();
+    let empty = edit.text.text.trim().is_empty();
     writer(
         app,
         Writer {
@@ -332,12 +339,23 @@ fn editor(app: &App, key: &Key, review: &Review, id: &str, edit: &TextEdit) -> E
             label: t(app, "Edit comment", &[]),
             placeholder: String::new(),
             send: t(app, "Save", &[]),
-            edit,
+            edit: &edit.text,
             rows: 3,
             waiting: saving,
             ready: !empty && review.notes.busy.is_none(),
             key,
-            get: |review, _| review.notes.editing.as_mut().map(|(_, text)| text),
+            preview: Some((edit.preview, bodies.0.get(id).cloned().unwrap_or_else(el))),
+            read: |review, id| {
+                review.notes.editing.as_ref().filter(|(at, _)| at == id).map(|(_, edit)| &edit.text)
+            },
+            get: |review, id| {
+                review
+                    .notes
+                    .editing
+                    .as_mut()
+                    .filter(|(at, _)| at == id)
+                    .map(|(_, edit)| &mut edit.text)
+            },
             id,
             cancel: |app, key, _| {
                 if let Some(review) = find_mut(app, key) {
@@ -386,6 +404,8 @@ fn reply_writer(app: &App, key: &Key, review: &Review, id: &str, edit: &TextEdit
             waiting: review.notes.busy.as_deref() == Some(id),
             ready: !edit.text.trim().is_empty() && review.notes.busy.is_none(),
             key,
+            preview: None,
+            read: |review, id| review.notes.replies.get(id),
             get: |review, id| review.notes.replies.get_mut(id),
             id,
             cancel: |app, key, id| {
@@ -410,43 +430,85 @@ struct Writer<'a> {
     ready: bool,
     key: &'a Key,
     id: &'a str,
+    preview: Option<(bool, El)>,
+    read: for<'r> fn(&'r Review, &str) -> Option<&'r TextEdit>,
     get: for<'r> fn(&'r mut Review, &str) -> Option<&'r mut TextEdit>,
     cancel: fn(&mut App, &Key, &str),
     submit: fn(&mut App, &Key, &str),
 }
 
 fn writer(app: &App, w: Writer) -> El {
-    let Writer { get, cancel, submit, ready, .. } = w;
+    let Writer { cancel, submit, ready, get, .. } = w;
     let of = || (w.key.clone(), w.id.to_owned());
     let (edited, pressed, left, sent) = (of(), of(), of(), of());
+    let owner = format!("{}/{}/{}/{}", w.name, w.key.environment, w.key.url, w.id);
+    let (a, b) = (of(), of());
+    let read = w.read;
+    let project =
+        find(app, w.key).and_then(|review| review.reference.as_ref()).map(|r| r.project.as_str());
+    let mic = if w.waiting {
+        None
+    } else {
+        voice::comment::microphone(
+            app,
+            &owner,
+            &w.key.environment,
+            project,
+            move |app| read(find(app, &a.0)?, &a.1),
+            move |app| get(find_mut(app, &b.0)?, &b.1),
+            |_| {},
+        )
+    };
+    let busy = voice::busy(app, &owner);
     let field = Field {
         key: format!("{}-field", w.name),
         edit: w.edit,
         area: text_area(w.edit, w.label, w.rows, 12).placeholder(w.placeholder),
         scope: find(app, w.key).and_then(|review| compose::scope(w.key, review)),
         above: false,
-    }
-    .build(
-        app,
-        move |app| get(find_mut(app, &edited.0)?, &edited.1),
-        |_| {},
-        move |app, event: &KeyEvent, tx| match event.key {
-            Press::Escape => {
-                cancel(app, &pressed.0, &pressed.1);
-                tx.motion(motion::LAYOUT);
-                true
-            }
-            Press::Enter if event.mods.cmd || event.mods.ctrl => {
+    };
+    let keys = move |app: &mut App, event: &KeyEvent, tx: &mut Tx| match event.key {
+        Press::Escape => {
+            cancel(app, &pressed.0, &pressed.1);
+            tx.motion(motion::LAYOUT);
+            true
+        }
+        Press::Enter if event.mods.cmd || event.mods.ctrl => {
+            if !busy {
                 submit(app, &pressed.0, &pressed.1);
-                true
             }
-            _ => false,
-        },
-    );
+            true
+        }
+        _ => false,
+    };
+    let field = match w.preview {
+        Some((preview, body)) => field.editor(
+            app,
+            preview,
+            w.waiting,
+            move |app| {
+                find_mut(app, &edited.0)?
+                    .notes
+                    .editing
+                    .as_mut()
+                    .filter(|(id, _)| id == &edited.1)
+                    .map(|(_, edit)| edit)
+            },
+            |_| body,
+            keys,
+        ),
+        None => field.build(
+            app,
+            move |app| find_mut(app, &edited.0)?.notes.replies.get_mut(&edited.1),
+            |_| {},
+            keys,
+        ),
+    };
     let buttons = row()
         .w_full()
         .gap(6.0)
         .justify_end()
+        .children(mic)
         .child(
             Button::new(t(app, "Cancel", &[]))
                 .key(format!("{}-cancel", w.name))
@@ -464,7 +526,7 @@ fn writer(app: &App, w: Writer) -> El {
                 .primary()
                 .size(ButtonSize::Xs)
                 .busy(w.waiting)
-                .disabled(!ready)
+                .disabled(!ready || busy)
                 .on_press(move |app, _| submit(app, &sent.0, &sent.1))
                 .build(app),
         );

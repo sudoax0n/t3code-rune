@@ -78,7 +78,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
         .border(1.0, c.border)
         .child(strip(app, cx, &thread))
         .child(editor)
-        .child(attach_button(app, &thread));
+        .child(attach_button(app, &thread, None));
     let column = col()
         .w_full()
         .h_full()

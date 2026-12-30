@@ -160,9 +160,9 @@ fn digit(event: &KeyEvent) -> Option<usize> {
     Some(digit - 1)
 }
 
-/// Lets the number keys work as soon as a thread with a question opens.
-pub fn take_focus(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
-    if let Some(ask) = first(app, thread).filter(|_| !tx.text_focused()) {
+/// Focus the current answer field or the choices when moving to a waiting thread.
+pub fn focus_question(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
+    if let Some(ask) = first(app, thread) {
         focus_page(app, tx, &ask);
     }
 }
@@ -605,7 +605,7 @@ fn footer(app: &App, ask: &Ask, answered: &Answered, off: bool) -> El {
         let place = words::place(&ask.key, question);
         let voice = words::voice(app).filter(|_| !off && question.initial_answer.is_none());
         let voice = voice.and_then(|voice| (voice.button)(app, &place));
-        let attach = t3_attachments::attach_button(app, &place);
+        let attach = t3_attachments::attach_button(app, &place, None);
         let attach = if off { attach.inert().opacity(0.5) } else { attach };
         row().key("tools").gap(2.0).items_center().child(attach).children(voice)
     });

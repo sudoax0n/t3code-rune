@@ -11,6 +11,9 @@ t3-core = { path = "../core" }
 t3-prefs = { path = "../prefs" }
 
 [dev-dependencies]
+sha2 = "0.11"
+url = "2"
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 base64 = "0.23"
 tungstenite = "0.30"
 ureq = "3"
@@ -21,6 +24,8 @@ ureq = "3"
 webview2-com = "0.39"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
   "Win32_Graphics_DirectComposition",
   "Win32_Graphics_Gdi",
   "Win32_System_Com",
@@ -31,6 +36,9 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+sha2 = "0.11"
+url = "2"
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
@@ -51,6 +59,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
   "NSOpenPanel",
   "NSPanel",
   "NSResponder",
+  "NSRunningApplication",
+  "NSWorkspace",
   "NSSavePanel",
   "NSTextField",
   "NSUserInterfaceItemIdentification",
@@ -61,18 +71,21 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
   "std",
   "objc2-core-foundation",
   "NSArray",
+  "NSBundle",
   "NSData",
   "NSDate",
   "NSDictionary",
   "NSEnumerator",
   "NSError",
   "NSGeometry",
+  "NSHTTPCookie",
   "NSKeyValueObserving",
   "NSObject",
   "NSPathUtilities",
   "NSSet",
   "NSString",
   "NSURL",
+  "NSURLProtectionSpace",
   "NSURLRequest",
   "NSURLResponse",
   "NSUUID",
@@ -91,6 +104,7 @@ objc2-web-kit = { version = "0.3", default-features = false, features = [
   "WKFindConfiguration",
   "WKFindResult",
   "WKFrameInfo",
+  "WKHTTPCookieStore",
   "WKNavigation",
   "WKNavigationAction",
   "WKNavigationDelegate",

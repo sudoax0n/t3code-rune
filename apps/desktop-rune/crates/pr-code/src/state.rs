@@ -113,6 +113,12 @@ pub enum Extra {
     },
 }
 
+#[derive(Clone)]
+pub enum Wanted {
+    Path(String),
+    Link { file: crate::anchor::FileAnchor, scrolled: std::rc::Rc<std::cell::Cell<bool>> },
+}
+
 /// What the code tab draws.
 #[derive(Default)]
 pub struct Code {
@@ -130,7 +136,7 @@ pub struct Code {
     pub whitespace: Option<bool>,
     pub wrap: Option<bool>,
     /// A file to scroll to once it has loaded.
-    pub wanted: Option<String>,
+    pub wanted: Option<Wanted>,
     /// The last checkbox pressed, where a shift-click starts from.
     pub last_viewed: Option<String>,
     /// Conversations with no line to sit on.
@@ -172,6 +178,7 @@ struct FoldSets {
 
 /// A line comment being written.
 pub struct LineDraft {
+    pub recording: t3_store::Id,
     pub place: Place,
     pub path: String,
     pub old_path: Option<String>,
@@ -195,7 +202,7 @@ pub struct Notes {
     pub turned: HashSet<String>,
     pub replies: HashMap<String, TextEdit>,
     pub replying: HashSet<String>,
-    pub editing: Option<(String, TextEdit)>,
+    pub editing: Option<(String, crate::suggest::Editing)>,
     /// Comments past the first page, by conversation.
     pub more: HashMap<String, MoreComments>,
     /// The conversation or comment with a command under way.
@@ -344,13 +351,16 @@ impl Review {
                     notes.push(Annotation::new(file, line, format!("p:{}", comment.id)));
                 }
             }
-        }
-        if let Some(draft) = self.notes.draft.as_ref().filter(|draft| draft.place == Place::Code) {
-            let place =
-                index(&draft.path).filter(|file| files[*file].line_text(draft.at).is_some());
-            match place {
-                Some(file) => notes.push(Annotation::new(file, draft.at, "draft".to_owned())),
-                None => self.notes.draft = None,
+            // A line draft belongs to the whole change. Keep it while viewing one commit.
+            if let Some(draft) =
+                self.notes.draft.as_ref().filter(|draft| draft.place == Place::Code)
+            {
+                let place =
+                    index(&draft.path).filter(|file| files[*file].line_text(draft.at).is_some());
+                match place {
+                    Some(file) => notes.push(Annotation::new(file, draft.at, "draft".to_owned())),
+                    None => self.notes.draft = None,
+                }
             }
         }
         self.code.loose = loose;

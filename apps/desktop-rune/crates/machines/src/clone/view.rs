@@ -6,12 +6,13 @@ use rune::{El, ScrollSpec, col, row, text};
 use t3_core::App;
 use t3_prefs::t;
 use t3_ui::{
-    Button, ButtonKind, ButtonSize, Dialog, FieldSize, Icon, Segmented, Toggle, font, icon, input,
-    labelled, machine_icon,
+    Button, ButtonKind, ButtonSize, Dialog, FieldSize, Icon, Segmented, Select, SelectOption,
+    Toggle, font, icon, input, labelled, machine_icon,
 };
 
 use super::{
-    Clones, Cloning, DIALOG, FILES_LIMIT, File, clones, dismissed, fits, form, searched, submit,
+    Clones, Cloning, DIALOG, FILES_LIMIT, File, clones, dismissed, fits, form, retarget, searched,
+    submit,
 };
 use crate::handoff::kind;
 use crate::words::bytes;
@@ -62,12 +63,14 @@ pub fn dialog(app: &App) {
 /// From here, over git, to there.
 fn route(app: &App, it: &Cloning) -> El {
     let c = &app.colors;
-    let side = |environment: &str, name: String, folder: String| {
-        let name = row()
+    let named = |environment: &str, name: String| {
+        row()
             .gap(6.0)
             .items_center()
             .child(machine_icon(app, kind(app, environment), 14.0))
-            .child(text(name).font(font::BODY_MEDIUM).color(c.text).truncate());
+            .child(text(name).font(font::BODY_MEDIUM).color(c.text).truncate())
+    };
+    let side = |name: El, folder: String| {
         let folder = text(folder).font(font::MONO).color(c.text_muted).truncate().elide_middle();
         col().grow(1.0).w(0.0).gap(4.0).child(name).child(folder)
     };
@@ -89,13 +92,29 @@ fn route(app: &App, it: &Cloning) -> El {
         .child(small("git clone".into()))
         .child(icon(Icon::ArrowRight, 14.0).color(c.text_muted))
         .child(small(brings));
+    let to = if it.targets.len() > 1 {
+        let options = it.targets.iter().map(|(id, name)| SelectOption::new(&**id, name.as_str()));
+        Select::new("clone-machine", t!(app, "Machine to add the project to"))
+            .items(options)
+            .current(&*it.to)
+            .size(FieldSize::Sm)
+            .fill_width()
+            .disabled(it.busy)
+            .on_change(|app, to, tx| {
+                retarget(app, to);
+                tx.animated();
+            })
+            .build(app)
+    } else {
+        named(&it.to, it.machine.clone())
+    };
     row()
         .w_full()
         .gap(12.0)
         .items_center()
-        .child(side(from, label, it.project.workspace_root.clone()))
+        .child(side(named(from, label), it.project.workspace_root.clone()))
         .child(middle)
-        .child(side(&it.to, it.machine.clone(), app.get::<Clones>().folder.text.clone()))
+        .child(side(to, app.get::<Clones>().folder.text.clone()))
 }
 
 fn protocol(app: &App, it: &Cloning) -> El {

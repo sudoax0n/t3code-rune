@@ -70,7 +70,7 @@ fn columns(app: &App, place: &Place) -> Vec<Column> {
     if place.offers_modes(app) {
         columns.push(Column::Branch);
     }
-    if place::machines(app, place).len() > 1 {
+    if place::machines(app, place).len() > 1 || place::can_add_to_machine(app, place) {
         columns.push(Column::Machine);
     }
     columns

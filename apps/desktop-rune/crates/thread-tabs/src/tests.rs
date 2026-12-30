@@ -3,8 +3,7 @@ use std::path::PathBuf;
 use rune::{Key, KeyEvent, Mods, Tx};
 use t3_core::intent::{Navigate, NewTab};
 use t3_core::{App, Route, Split, ThreadRef};
-use t3_prefs::client;
-use t3_sidebar_row::{Leaving, OpenBehind};
+use t3_sidebar_row::{Leaving, OpenBehind, OpenBeside};
 use t3_store::Store;
 
 use crate::tabs;
@@ -17,10 +16,7 @@ struct Window {
 
 impl Window {
     fn open() -> Self {
-        let folder = std::env::temp_dir().join(&*t3_store::new_id());
-        let mut window = Self::start(folder);
-        client::update(&mut window.app, &mut window.tx, |it| it.thread_tabs_enabled = true);
-        window
+        Self::start(std::env::temp_dir().join(&*t3_store::new_id()))
     }
 
     fn start(folder: PathBuf) -> Self {
@@ -70,6 +66,15 @@ impl Window {
         assert!(hear(&mut self.app, &key, &mut self.tx), "nothing heard {letter}");
     }
 
+    /// Ctrl, Alt and an arrow, or Cmd and Option with it on a Mac.
+    fn arrow(&mut self, right: bool, shift: bool) {
+        let mac = cfg!(target_os = "macos");
+        let mods = Mods { cmd: true, ctrl: !mac, alt: true, shift, ..Mods::NONE };
+        let key = KeyEvent { key: if right { Key::Right } else { Key::Left }, mods };
+        let hear = self.app.on_key.expect("the palette takes keys");
+        assert!(hear(&mut self.app, &key, &mut self.tx));
+    }
+
     fn write(&mut self, text: &str) {
         let here = self.here();
         t3_composer::set_text(&mut self.app, &mut self.tx, &here, text);
@@ -93,7 +98,6 @@ impl Drop for Window {
     }
 }
 
-/// Goes from the empty page, whose tab is the preview, to `first`.
 fn at(first: &ThreadRef) -> Window {
     let mut window = Window::open();
     window.go(first);
@@ -106,16 +110,14 @@ fn some_threads() -> Vec<ThreadRef> {
 }
 
 #[test]
-fn a_thread_that_was_written_in_keeps_its_tab() {
+fn visiting_threads_keeps_each_tab_open_without_typing() {
     let [a, b, c, ..] = &some_threads()[..] else { panic!("too few threads") };
     let mut window = at(a);
     window.go(b);
-    window.expect(&[b], b);
-    window.write("look at this");
     window.go(c);
-    window.expect(&[b, c], c);
+    window.expect(&[a, b, c], c);
     window.go(a);
-    window.expect(&[b, a], a);
+    window.expect(&[a, b, c], a);
 }
 
 #[test]
@@ -167,7 +169,6 @@ fn closing_goes_to_the_neighbour_and_can_be_undone() {
     for behind in [c, b] {
         window.app.emit(&mut window.tx, OpenBehind(behind.clone()));
     }
-    // The first is still only a preview, which one opened behind it leaves alone.
     window.expect(&[a, b, c], a);
     window.go(b);
     window.press('w', false);
@@ -181,7 +182,7 @@ fn closing_goes_to_the_neighbour_and_can_be_undone() {
 }
 
 #[test]
-fn an_empty_tab_leaves_nothing_behind() {
+fn empty_tabs_stay_open_until_closed() {
     let [a, b, ..] = &some_threads()[..] else { panic!("too few threads") };
     let mut window = at(a);
     window.press('t', false);
@@ -190,13 +191,16 @@ fn an_empty_tab_leaves_nothing_behind() {
     window.expect(&[a], a);
     assert!(!t3_composer::is_unsent(&window.app, &blank));
 
-    // The last tab makes room for an empty one, which cannot be closed and gives way.
+    // Closing the last tab opens a blank thread that also stays open.
     window.press('w', false);
     let blank = window.here();
     window.expect(&[&blank], &blank);
     window.press('w', false);
     window.expect(&[&blank], &blank);
     window.go(b);
+    window.expect(&[&blank, b], b);
+    window.press('1', false);
+    window.press('w', false);
     window.expect(&[b], b);
     assert!(!t3_composer::is_unsent(&window.app, &blank));
 }
@@ -237,21 +241,7 @@ fn tabs_come_back_after_a_restart_with_their_words() {
     t3_prefs::flush(&window.app);
     let again = Window::start(window.folder.clone());
     assert_eq!(tabs(&again.app).open, [a.clone(), written.clone()]);
-    assert_eq!(tabs(&again.app).preview.as_ref(), Some(a));
     assert_eq!(t3_composer::text(&again.app, &written), "still here");
-}
-
-#[test]
-fn nothing_changes_while_they_are_off() {
-    let mut window = Window::start(std::env::temp_dir().join(&*t3_store::new_id()));
-    let [a, b, ..] = &window.threads()[..] else { panic!("too few threads") };
-    window.go(a);
-    window.app.emit(&mut window.tx, OpenBehind(b.clone()));
-    assert!(tabs(&window.app).open.is_empty());
-    assert_eq!(t3_prefs::keys::label(&window.app, "tabs.new"), None);
-    client::update(&mut window.app, &mut window.tx, |it| it.thread_tabs_enabled = true);
-    window.expect(&[a], a);
-    assert!(t3_prefs::keys::label(&window.app, "tabs.new").is_some());
 }
 
 #[test]
@@ -342,10 +332,69 @@ fn a_split_view_comes_back_after_a_restart() {
     let [a, b, ..] = &some_threads()[..] else { panic!("too few threads") };
     let mut window = at(a);
     super::split(&mut window.app, &mut window.tx, b, true);
-    window.write("so that the preview stays");
     t3_prefs::flush(&window.app);
     let mut again = Window::start(window.folder.clone());
     again.go(a);
     again.expect(&[a, b], a);
     assert_eq!(other_half(&again), Some(b));
+}
+
+#[test]
+fn keys_go_to_either_side_and_move_the_one_they_are_in() {
+    let [a, b, ..] = &some_threads()[..] else { panic!("too few threads") };
+    let mut window = at(a);
+    super::split(&mut window.app, &mut window.tx, b, true);
+    window.expect(&[a, b], b);
+    super::split::set_share(&mut window.app, 0.6, false);
+    // Whichever is gone to becomes the page's own, which is what every other shortcut acts on.
+    for (right, thread) in [(false, a), (false, b), (true, a), (true, b)] {
+        window.arrow(right, false);
+        window.expect(&[a, b], thread);
+        assert!(other_half(&window).is_some_and(|other| other != thread));
+    }
+    window.arrow(true, true);
+    window.expect(&[a, b], b);
+    window.arrow(false, true);
+    window.expect(&[b, a], b);
+    assert_eq!(other_half(&window), Some(a));
+    assert!((window.app.get::<super::ThreadTabs>().share - 0.4).abs() < 0.001);
+}
+
+#[test]
+fn a_pinned_tab_stays_in_front_and_comes_back_after_a_restart() {
+    let [a, b, c, ..] = &some_threads()[..] else { panic!("too few threads") };
+    let mut window = at(a);
+    for behind in [c, b] {
+        window.app.emit(&mut window.tx, OpenBehind(behind.clone()));
+    }
+    window.go(c);
+    super::toggle_pinned(&mut window.app, &mut window.tx, c);
+    window.expect(&[c, a, b], c);
+    t3_prefs::flush(&window.app);
+    let again = Window::start(window.folder.clone());
+    assert_eq!(tabs(&again.app).open, [c.clone(), a.clone(), b.clone()]);
+    assert_eq!(tabs(&again.app).pinned, std::slice::from_ref(c));
+}
+
+#[test]
+fn an_open_tab_takes_the_place_of_an_empty_half() {
+    let [a, b, ..] = &some_threads()[..] else { panic!("too few threads") };
+    let mut window = at(a);
+    window.app.emit(&mut window.tx, OpenBehind(b.clone()));
+    window.press('\\', false);
+    let blank = window.here();
+    window.expect(&[a, &blank, b], &blank);
+    super::take_place(&mut window.app, &mut window.tx, &blank, b);
+    window.expect(&[a, b], b);
+    assert_eq!(other_half(&window), Some(a));
+    assert!(!t3_composer::is_unsent(&window.app, &blank));
+}
+
+#[test]
+fn a_thread_opened_beside_the_one_on_screen_shares_the_window() {
+    let [a, b, ..] = &some_threads()[..] else { panic!("too few threads") };
+    let mut window = at(a);
+    window.app.emit(&mut window.tx, OpenBeside(b.clone()));
+    window.expect(&[a, b], b);
+    assert_eq!(tabs(&window.app).partner(a), Some((b, true)));
 }

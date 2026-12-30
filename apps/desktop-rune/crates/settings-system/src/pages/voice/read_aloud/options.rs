@@ -12,7 +12,6 @@ use crate::pages::controls::text_field;
 use crate::pages::scoped::{device_locked, device_row, device_switch};
 use crate::read_aloud::{self as reader, SPEEDS};
 
-pub const SAMPLE: &str = "read-aloud-preview";
 pub const VOICE: &str = "read-aloud-voice";
 
 pub fn voice(app: &App, model: Option<&Model>) -> El {
@@ -97,7 +96,7 @@ pub fn code_blocks(app: &App) -> El {
 }
 
 pub fn sample(app: &App) -> El {
-    let playing = reader::status(app, SAMPLE);
+    let playing = reader::preview_status(app);
     let label = if playing.is_some() { "Stop preview" } else { "Play preview" };
     let button = Button::new(t(app, label, &[]))
         .key("read-aloud-sample")
@@ -108,7 +107,7 @@ pub fn sample(app: &App) -> El {
             }
             let words = "This is T3 Code Rune. Your agent’s response is ready to read aloud.";
             let words = t(app, words, &[]);
-            reader::read_from(app, tx, SAMPLE, &words, 0);
+            reader::read_from(app, tx, None, &words, reader::Start::Byte(0));
         });
     let title = t_in(app, "noun, a sample of the voice", "Preview", &[]);
     SettingsRow::new("read-aloud-sample-row", title)

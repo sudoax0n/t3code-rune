@@ -2,10 +2,11 @@
 //! what is inside a tab. Open one with [`t3_core::intent::OpenPanel`].
 
 mod add;
-mod drag;
 mod frame;
 mod linked;
 mod page_notes;
+mod proactive;
+mod reference;
 mod reopen;
 mod state;
 mod subagents;
@@ -15,55 +16,118 @@ mod titles;
 
 use std::collections::HashMap;
 
-use rune::{Cx, Spring, Tx};
-use t3_composer::current;
+use rune::{Cx, El, Spring, Tx, el, row};
 use t3_core::intent::{Navigate, OpenPanel};
 use t3_core::{App, ChatPane, Route, Slot, Split, ThreadRef};
 use t3_prefs::{keys, ui_state};
 
+pub use add::{has_links, has_subagents, show_linked_items, show_subagents};
+pub use frame::{Drawer, HALF_WIDTH, drawer, drawer_width, leaves_card};
+pub use reference::{Reference, active_reference};
 use state::{Surface, Tabs};
 
 const THREADS: &str = "rightPanel.thread.";
 const WIDTH: &str = "rightPanel.width";
+const SPLIT_WIDTH: &str = "rightPanel.splitWidth";
 
 struct RightPanel {
-    /// By `environment:thread`. Threads without tabs or an open panel are left out.
+    /// By `environment:thread`. Includes closed panels with previous automatic offers.
     threads: HashMap<String, Tabs>,
-    /// As the person left it; a narrow window shows less without changing it.
-    width: f32,
+    /// The owner and tab where a device was picked, until it starts or the tab closes.
+    picking: HashMap<ThreadRef, (ThreadRef, String)>,
 }
 
 /// The panel as one window has it on screen.
 #[derive(Default)]
 struct Shown {
+    focused: bool,
     deleting: std::collections::HashSet<ThreadRef>,
     /// Tabs picked with a shift click, to close or move together.
     selected: Vec<String>,
-    dragging: Option<tabs::Dragging>,
-    rename: Option<rune::TextEdit>,
+    dragging: Option<t3_ui::tab_strip::Dragging>,
+    rename: Option<(String, rune::TextEdit)>,
     strip: tabs::Strip,
     widths: frame::Widths,
+    resizing: Option<(String, f32)>,
+    sheet_layout: std::cell::Cell<bool>,
     /// The row of the empty panel's list that Enter opens.
     highlight: Option<char>,
 }
 
 pub fn register(app: &mut App) {
+    app.insert(t3_workflows::ChatView(thread_pane::workflow));
     let saved: Vec<String> = ui_state::keys(app, THREADS).map(str::to_owned).collect();
     let threads = saved.into_iter().filter_map(|key| {
         let tabs = ui_state::get(app, &key)?;
         Some((key[THREADS.len()..].to_owned(), tabs))
     });
     let threads = threads.collect();
-    let width = ui_state::get(app, WIDTH).unwrap_or(frame::DEFAULT_WIDTH);
-    app.insert(RightPanel { threads, width });
+    app.insert(RightPanel { threads, picking: HashMap::new() });
     app.insert_per_window::<Shown>();
     reopen::register(app);
     page_notes::register(app);
+    proactive::register(app);
     app.fill(Slot::RightPanel, frame::docked);
     app.fill(Slot::Overlay("right-panel"), frame::sheet);
     app.on::<OpenPanel>(|app, tx, open| {
         let (owner, surface) = destination(app, &open.thread, (&open.panel).into());
         show(app, tx, &owner, surface);
+    });
+    app.on::<t3_device::Picking>(|app, _, picking| {
+        let owner = panel_owner(app, &picking.0);
+        let Some(id) = tabs(app, &owner).and_then(|tabs| tabs.active.clone()) else { return };
+        app.get_mut::<RightPanel>().picking.insert(picking.0.clone(), (owner, id));
+    });
+    app.on::<t3_device::Picked>(|app, tx, picked| {
+        let Some((owner, picker)) = app.get_mut::<RightPanel>().picking.remove(&picked.0) else {
+            return;
+        };
+        let surface = device_tab(&owner, &picked.0, picked.1.clone());
+        update(app, tx, &owner, |tabs| tabs.picked(&picker, surface));
+    });
+    app.on::<t3_device::Closed>(|app, tx, closed| {
+        let owner = panel_owner(app, &closed.0);
+        let id = tabs(app, &owner)
+            .and_then(|tabs| {
+                tabs.surfaces.iter().find(|surface| {
+                    surface.source().as_ref().unwrap_or(&owner) == &closed.0
+                        && surface.device().is_some_and(|target| target.key == closed.1)
+                })
+            })
+            .map(Surface::id);
+        if let Some(id) = id {
+            reopen::closing(app, tx, &owner, |tabs| tabs.close(|other| other == id));
+        }
+    });
+    app.on::<t3_preview::DockDevice>(|app, tx, dock| {
+        let surface = device_tab(&dock.host, &dock.thread, dock.target.clone());
+        show(app, tx, &dock.host, surface);
+    });
+    app.on::<t3_device::Revealed>(|app, tx, opened| {
+        if app.get::<Shown>().sheet_layout.get() {
+            return;
+        }
+        let Some(target) = t3_device::Target::find(app, &opened.thread, &opened.device) else {
+            return;
+        };
+        let owner = panel_owner(app, &opened.thread);
+        let surface = device_tab(&owner, &opened.thread, target);
+        if tabs(app, &owner).is_some_and(|tabs| tabs.is_showing(&surface)) {
+            return;
+        }
+        let showing_device = tabs(app, &owner)
+            .is_some_and(|tabs| tabs.open && tabs.active().and_then(Surface::device).is_some());
+        if !showing_device && t3_prefs::client::settings(app).browser_auto_show_floating_preview {
+            t3_device::select(app, &opened.thread, opened.device.clone());
+            t3_preview::float_device(app, tx, &owner, &opened.thread);
+        } else {
+            show(app, tx, &owner, surface);
+        }
+    });
+    app.on::<t3_device::FloatRequested>(|app, tx, asked| {
+        let owner = panel_owner(app, &asked.0);
+        update(app, tx, &owner, Tabs::hide);
+        t3_preview::float_device(app, tx, &owner, &asked.0);
     });
     app.on::<t3_preview::Revealed>(|app, tx, page| {
         let (owner, surface) = destination(app, &page.thread, Surface::Browser);
@@ -79,7 +143,7 @@ pub fn register(app: &mut App) {
         }
     });
     app.on::<t3_preview::FloatRequested>(|app, tx, asked| {
-        let owner = panel_owner(app, &asked.0).clone();
+        let owner = panel_owner(app, &asked.0);
         update(app, tx, &owner, Tabs::hide);
         t3_preview::float_current(app, tx, &owner, &asked.0);
     });
@@ -97,7 +161,7 @@ pub fn register(app: &mut App) {
         });
     });
     app.on::<t3_file_preview::Editing>(|app, tx, editing| {
-        let owner = panel_owner(app, &editing.0).clone();
+        let owner = panel_owner(app, &editing.0);
         if preview_has_draft(app, &owner) {
             update(app, tx, &owner, |tabs| tabs.preview = None);
         }
@@ -114,10 +178,11 @@ pub fn register(app: &mut App) {
             tabs.surfaces.retain(|tab| !matches!(tab, Surface::File { .. }));
         });
         if moved.from != moved.to
-            && tabs(app, &moved.from).is_some_and(|tabs| tabs.is_showing(&Surface::Files))
+            && let Some(old) = tabs(app, &moved.from).filter(|tabs| tabs.open)
+            && let Some(surface @ (Surface::Files | Surface::Diff)) = old.active().cloned()
         {
             update(app, tx, &moved.from, Tabs::hide);
-            show(app, tx, &moved.to, Surface::Files);
+            show(app, tx, &moved.to, surface);
         }
     });
     app.on_per_window::<Navigate>(|app, _, _| {
@@ -156,11 +221,9 @@ pub fn register(app: &mut App) {
         current(app).is_some_and(|thread| is_open(app, &thread))
     });
     // The contents rather than the panel itself, as a sheet has only those.
-    keys::when(app, "rightPanelFocus", |_, tx| tx.focus_within(frame::CONTENTS));
-    keys::only_when(app, "rightPanel.close", |app, _| {
-        current(app)
-            .and_then(|thread| tabs(app, &thread))
-            .is_some_and(|tabs| tabs.open && tabs.active().is_some())
+    keys::when(app, "rightPanelFocus", |_, tx| tx.focus_within(keys::RIGHT_PANEL));
+    keys::only_when(app, "rightPanel.close", |app, tx| {
+        !tx.focus_within("sidebar") && current(app).is_some_and(|thread| is_open(app, &thread))
     });
     keys::only_when(app, "diff.toggle", |app, _| {
         current(app).is_some_and(|thread| tabs::has_project(app, &thread))
@@ -168,6 +231,32 @@ pub fn register(app: &mut App) {
     for command in ["rightPanel.toggle", "rightPanel.toggleMaximized", "preview.toggle"] {
         keys::only_when(app, command, |app, _| current(app).is_some());
     }
+}
+
+/// The thread whose panel is on screen, or would be. A split view has one panel beside both
+/// halves, and it stays while they trade places.
+fn current(app: &App) -> Option<ThreadRef> {
+    let here = t3_composer::current(app)?;
+    if is_open(app, &here) {
+        return Some(here);
+    }
+    let other = Split::thread(app).filter(|other| is_open(app, other));
+    Some(other.cloned().unwrap_or(here))
+}
+
+/// The other half of the split view a thread is in, on screen.
+fn other_half(app: &App, thread: &ThreadRef) -> Option<ThreadRef> {
+    let (here, other) = (t3_composer::current(app)?, Split::thread(app)?);
+    if here == *thread {
+        return Some(other.clone());
+    }
+    (other == thread).then_some(here)
+}
+
+/// The panel that stands beside or over a thread, which either half of a split view can own.
+fn beside<'a>(app: &'a App, thread: &ThreadRef) -> Option<&'a Tabs> {
+    let owner = other_half(app, thread).and_then(|_| current(app));
+    tabs(app, owner.as_ref().unwrap_or(thread)).filter(|tabs| tabs.open)
 }
 
 fn preview_has_draft(app: &App, owner: &ThreadRef) -> bool {
@@ -181,6 +270,35 @@ fn preview_has_draft(app: &App, owner: &ThreadRef) -> bool {
     })
 }
 
+/// Supplied by the tabs, whose bar runs over the panel and has its button while this is true.
+pub struct ButtonAbove(pub fn(&App) -> bool);
+
+fn has_button_above(app: &App) -> bool {
+    app.try_get::<ButtonAbove>().is_some_and(|above| (above.0)(app))
+}
+
+/// Whether the panel has the keyboard, for the tab strip above the chat.
+pub fn has_focus(app: &App) -> bool {
+    app.try_get::<Shown>().is_some_and(|shown| shown.focused)
+}
+
+/// The panel is the only available pane while it covers the chats.
+pub fn covers_chats(app: &App, thread: &ThreadRef) -> bool {
+    is_maximized(app, thread) || app.get::<Shown>().widths.is_sheet()
+}
+
+/// Give the visible panel the keyboard without changing which chat owns it.
+pub fn focus_panel(app: &App, tx: &mut Tx) {
+    if let Some(owner) = current(app) {
+        focus_active(app, tx, &owner);
+    }
+}
+
+/// Whether the panel is open for a thread or, in a split view, for the other half.
+pub fn is_open_beside(app: &App, thread: &ThreadRef) -> bool {
+    beside(app, thread).is_some()
+}
+
 /// Whether the thread's panel is open, docked or as a sheet.
 pub fn is_open(app: &App, thread: &ThreadRef) -> bool {
     tabs(app, thread).is_some_and(|tabs| tabs.open)
@@ -188,12 +306,54 @@ pub fn is_open(app: &App, thread: &ThreadRef) -> bool {
 
 /// Whether the thread's panel is open beside or over the conversation, not as a sheet.
 pub fn is_docked(app: &App, cx: &Cx<App>, thread: &ThreadRef) -> bool {
-    tabs(app, thread).is_some_and(|tabs| tabs.open && !frame::is_sheet(app, cx, tabs))
+    beside(app, thread).is_some_and(|tabs| !frame::is_sheet(app, cx, tabs))
+}
+
+/// A maximized panel covers the chat without unmounting it. Keep keyboard
+/// navigation out of the controls underneath, including the terminal.
+pub fn with_chat(app: &App, cx: &mut Cx<App>, chat: El) -> El {
+    let covered = current(app).is_some_and(|thread| is_maximized(app, &thread));
+    let chat = if covered { chat.inert() } else { chat };
+    let panel = app.slot(&Slot::RightPanel, cx).unwrap_or_else(el);
+    row().w_full().h_full().child(chat).child(panel)
+}
+
+/// System links arrive in the main window, even when a pop-out has focus.
+pub fn front_browser(app: &mut App) -> Option<ThreadRef> {
+    let window = app.window_of(app.front_route()).cloned();
+    app.within(window.as_ref(), |app| {
+        let owner = current(app)?;
+        let surface = tabs(app, &owner).filter(|tabs| tabs.open)?.active()?;
+        surface.is_browser().then(|| surface.source().unwrap_or(owner))
+    })
+}
+
+#[test]
+fn incoming_links_follow_the_front_window_browser() {
+    let mut app = App::default();
+    let main = ThreadRef { environment: "local".into(), thread: "main".into() };
+    let other = ThreadRef { environment: "local".into(), thread: "other".into() };
+    let mut tabs = Tabs::default();
+    tabs.show(Surface::Browser);
+    app.insert(RightPanel {
+        threads: HashMap::from([(storage_key(&main), tabs.clone()), (storage_key(&other), tabs)]),
+        picking: HashMap::new(),
+    });
+    app.route = Route::Thread(main.clone());
+    let key = t3_core::WindowKey::from("popout");
+    app.add_window(&mut Tx::default(), key.clone(), Route::Thread(other.clone()));
+    app.within(Some(&key), App::set_front);
+    assert_eq!(front_browser(&mut app), Some(other.clone()));
+    assert_eq!(app.route, Route::Thread(main.clone()));
+    app.get_mut::<RightPanel>().threads.get_mut(&storage_key(&other)).unwrap().hide();
+    assert_eq!(front_browser(&mut app), None);
+    app.set_front();
+    assert_eq!(front_browser(&mut app), Some(main));
 }
 
 /// Whether the panel covers the conversation.
 pub fn is_maximized(app: &App, thread: &ThreadRef) -> bool {
-    tabs(app, thread).is_some_and(|tabs| tabs.open && tabs.maximized)
+    beside(app, thread).is_some_and(|tabs| tabs.maximized)
 }
 
 /// Opens the file the panel shows in the preferred editor. False when it shows none, or one that
@@ -209,6 +369,20 @@ pub fn open_file_in_editor(app: &mut App, tx: &mut Tx) -> bool {
 /// Opens or closes the thread's panel. Its tabs stay.
 pub fn toggle(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
     update(app, tx, thread, Tabs::toggle);
+    focus_active(app, tx, thread);
+}
+
+/// The panel may belong to the other half of a split. Return to the chat that was active.
+fn focus_active(app: &App, tx: &mut Tx, owner: &ThreadRef) {
+    if let Some(tabs) = tabs(app, owner).filter(|tabs| tabs.open) {
+        if let Some(id) = &tabs.active {
+            tx.focus_when_shown(tabs::tab_key(id), false);
+        } else {
+            tx.focus_when_shown(add::LAUNCHER, false);
+        }
+    } else if let Some(thread) = t3_composer::current(app) {
+        t3_composer::focus(app, tx, &thread);
+    }
 }
 
 fn storage_key(thread: &ThreadRef) -> String {
@@ -216,11 +390,15 @@ fn storage_key(thread: &ThreadRef) -> String {
 }
 
 fn tabs<'a>(app: &'a App, thread: &ThreadRef) -> Option<&'a Tabs> {
-    app.get::<RightPanel>().threads.get(&storage_key(thread))
+    app.try_get::<RightPanel>()?.threads.get(&storage_key(thread))
 }
 
-fn panel_owner<'a>(app: &'a App, source: &'a ThreadRef) -> &'a ThreadRef {
-    let Some(main) = ChatPane::Main.thread(app) else { return source };
+fn panel_owner(app: &App, source: &ThreadRef) -> ThreadRef {
+    if other_half(app, source).is_some() {
+        // Beside the tabs that are open already, for whichever half that was.
+        return current(app).filter(|owner| is_open(app, owner)).unwrap_or(source.clone());
+    }
+    let Some(main) = ChatPane::Main.thread(app) else { return source.clone() };
     // Follow links from the side chat and from a tab that has since replaced it.
     if ChatPane::Side.thread(app) == Some(source)
         || tabs(app, main)
@@ -230,10 +408,15 @@ fn panel_owner<'a>(app: &'a App, source: &'a ThreadRef) -> &'a ThreadRef {
             .as_ref()
             == Some(source)
     {
-        main
+        main.clone()
     } else {
-        source
+        source.clone()
     }
+}
+
+fn device_tab(owner: &ThreadRef, source: &ThreadRef, target: t3_device::Target) -> Surface {
+    let tab = Surface::DeviceTab { target, title: None };
+    if owner == source { tab } else { tab.in_chat(source) }
 }
 
 fn destination(app: &App, source: &ThreadRef, surface: Surface) -> (ThreadRef, Surface) {
@@ -243,8 +426,8 @@ fn destination(app: &App, source: &ThreadRef, surface: Surface) -> (ThreadRef, S
         return (owner, surface);
     }
     let owner = panel_owner(app, source);
-    let surface = if owner == source { surface } else { surface.in_chat(source) };
-    (owner.clone(), surface)
+    let surface = if owner == *source { surface } else { surface.in_chat(source) };
+    (owner, surface)
 }
 
 fn show(app: &mut App, tx: &mut Tx, thread: &ThreadRef, surface: Surface) {
@@ -255,26 +438,43 @@ fn show(app: &mut App, tx: &mut Tx, thread: &ThreadRef, surface: Surface) {
     }
     // A thread beside itself would only repeat what is already on screen.
     if child.as_ref() != Some(thread) {
+        let review = matches!(surface, Surface::PullRequest { .. } | Surface::Issue { .. });
         update(app, tx, thread, |tabs| tabs.show(surface));
+        if review && current(app).as_ref() == Some(thread) {
+            focus_active(app, tx, thread);
+        }
     }
 }
 
 fn toggle_surface(app: &mut App, tx: &mut Tx, surface: Surface) {
-    if let Some(thread) = current(app)
+    if let Some(thread) = t3_composer::current(app)
         && (surface != Surface::Diff || tabs::has_project(app, &thread))
     {
         update(app, tx, &thread, |tabs| tabs.toggle_surface(surface));
     }
 }
 
-/// Every change to a thread's tabs goes through here, so it is saved and seen.
+/// Explicit panel choices take precedence over automatic changes for the rest of the turn.
 fn update(app: &mut App, tx: &mut Tx, thread: &ThreadRef, change: impl FnOnce(&mut Tabs)) {
+    proactive::chose(app, thread);
+    let toggled = apply(app, tx, thread, change);
+    // The halves of a split view share one panel. Closed, it must not uncover another.
+    if let Some(other) = other_half(app, thread).filter(|_| toggled) {
+        apply(app, tx, &other, Tabs::hide);
+    }
+}
+
+/// Whether the panel opened or closed.
+fn apply(app: &mut App, tx: &mut Tx, thread: &ThreadRef, change: impl FnOnce(&mut Tabs)) -> bool {
     let key = storage_key(thread);
     let before = app.get::<RightPanel>().threads.get(&key).cloned().unwrap_or_default();
     let mut after = before.clone();
     change(&mut after);
     if after == before {
-        return;
+        return false;
+    }
+    if before.active != after.active || before.open != after.open {
+        t3_core::intent::PanelRevision::advance(app);
     }
     if current(app).as_ref() == Some(thread) {
         let shown = app.get_mut::<Shown>();
@@ -283,19 +483,24 @@ fn update(app: &mut App, tx: &mut Tx, thread: &ThreadRef, change: impl FnOnce(&m
         } else {
             shown.selected.retain(|id| after.surface(id).is_some());
         }
-        if !after.open || !after.surfaces.contains(&Surface::Device) {
+        if !after.open || shown.rename.as_ref().is_some_and(|(id, _)| after.surface(id).is_none()) {
             shown.rename = None;
         }
     }
     if let Some(active) = after.active.as_ref().filter(|_| after.active != before.active) {
         tx.scroll_into_view_in(tabs::STRIP, tabs::tab_key(active));
     }
-    let empty = after.open && after.active().is_none();
+    let empty =
+        after.open && after.active().is_none() && (!before.open || before.active().is_some());
     // The tab is still there, so its page can stay on screen over the chat.
-    let closed_on = before.active().filter(|active| {
-        before.open && !after.open && after.surfaces.contains(active) && active.is_browser()
-    });
-    let page = closed_on.map(|surface| surface.source().unwrap_or_else(|| thread.clone()));
+    let closed_on = before
+        .active()
+        .filter(|active| before.open && !after.open && after.surfaces.contains(active));
+    if after.open
+        && let Some(surface) = after.active().filter(|surface| surface.device().is_some())
+    {
+        t3_preview::hide_device(app, tx, surface.source().as_ref().unwrap_or(thread), None);
+    }
     let toggled = after.open != before.open;
     let saved = format!("{THREADS}{key}");
     for closed in before.surfaces.iter().filter(|surface| !after.surfaces.contains(surface)) {
@@ -303,6 +508,9 @@ fn update(app: &mut App, tx: &mut Tx, thread: &ThreadRef, change: impl FnOnce(&m
             t3_file_preview::flush(app, closed.source().as_ref().unwrap_or(thread), path);
         }
     }
+    app.get_mut::<RightPanel>()
+        .picking
+        .retain(|_, (owner, id)| owner != thread || after.surface(id).is_some());
     if after.is_blank() {
         app.get_mut::<RightPanel>().threads.remove(&key);
         ui_state::remove(app, &saved);
@@ -310,8 +518,16 @@ fn update(app: &mut App, tx: &mut Tx, thread: &ThreadRef, change: impl FnOnce(&m
         ui_state::set(app, &saved, &after);
         app.get_mut::<RightPanel>().threads.insert(key, after);
     }
-    if let Some(page) = page {
-        t3_preview::panel_closed(app, tx, thread, &page);
+    if let Some(surface) = closed_on {
+        let source = surface.source().unwrap_or_else(|| thread.clone());
+        if surface.is_browser() {
+            t3_preview::panel_closed(app, tx, thread, &source);
+        } else if let Some(target) = surface.device()
+            && t3_prefs::client::settings(app).browser_auto_show_floating_preview
+            && t3_device::active_key(app, &source).as_ref() == Some(&target.key)
+        {
+            t3_preview::float_device(app, tx, thread, &source);
+        }
     }
     tx.animated();
     if toggled {
@@ -321,4 +537,5 @@ fn update(app: &mut App, tx: &mut Tx, thread: &ThreadRef, change: impl FnOnce(&m
     if empty {
         tx.focus_when_shown(add::LAUNCHER, false);
     }
+    toggled
 }

@@ -61,16 +61,54 @@ pub fn view(app: &App, _: &mut Cx<App>) -> El {
     }
     let mut section = SettingsSection::new("").row(enabled.build(app));
     if on && available {
-        section = section.row(shortcut(app).build(app)).row(sound(app).build(app));
+        if cfg!(windows) {
+            section = section.row(option(
+                app,
+                "snap-shot-accessibility",
+                "Include app text",
+                "Include text and controls when the app makes them available.",
+                settings.snap_shot_include_accessibility,
+                |settings, on| settings.snap_shot_include_accessibility = on,
+            ));
+        }
+        section = section
+            .row(shortcut(app).build(app))
+            .row(sound(app).build(app))
+            .row(option(
+                app,
+                "snap-shot-flash",
+                "Capture flash",
+                "Highlight the new picture in your draft.",
+                settings.snap_shot_flash,
+                |settings, on| settings.snap_shot_flash = on,
+            ))
+            .row(option(
+                app,
+                "snap-shot-animations",
+                "Capture animations",
+                "Animate captured windows into your draft.",
+                settings.snap_shot_animations,
+                |settings, on| settings.snap_shot_animations = on,
+            ));
     }
     page([section.build(app)])
 }
 
+fn option(
+    app: &App,
+    key: &'static str,
+    title: &'static str,
+    description: &'static str,
+    on: bool,
+    set: fn(&mut client::ClientSettings, bool),
+) -> El {
+    device_row(app, key, title, description, false, |_| {})
+        .control(device_switch(app, key, title, on, set))
+        .build(app)
+}
+
 fn saved(app: &App) -> Option<KeyShortcut> {
-    match &client::settings(app).snap_shot_shortcut {
-        SnapShotShortcut::Keys(keys) => Some(keys.clone()),
-        SnapShotShortcut::Modifiers(_) => None,
-    }
+    t3_desktop::snapshot_keys(&client::settings(app).snap_shot_shortcut)
 }
 
 fn shortcut(app: &App) -> SettingsRow {
@@ -88,14 +126,13 @@ fn shortcut(app: &App) -> SettingsRow {
         Some(t(app, "T3 Code Rune already uses this for \"{command}\".", &[("command", command)]))
     } else if recorder.candidate.is_some() {
         None
-    } else if shown.is_none() {
-        Some(t(app, "Try a shortcut such as Ctrl+Shift+2.", &[]))
     } else {
         snapshot_problem(app).map(str::to_owned)
     };
     let label = match shown.as_ref().and_then(KeyShortcut::chord) {
         _ if recorder.on => t(app, "Press shortcut…", &[]),
         Some(chord) => chord.label_on(KeyPlatform::current()),
+        None if shown.is_none() => t(app, "Both Shift keys", &[]),
         None => t(app, "Choose shortcut", &[]),
     };
     let record = Button::new(label)
@@ -141,8 +178,11 @@ fn shortcut(app: &App) -> SettingsRow {
         "snap-shot-shortcut",
         "Capture shortcut",
         "Capture the window you're using without switching apps.",
-        false,
-        |_| (),
+        matches!(client::settings(app).snap_shot_shortcut, SnapShotShortcut::Keys(_)),
+        |settings| {
+            settings.snap_shot_shortcut =
+                SnapShotShortcut::Modifiers(client::ModifierShortcut::BothShiftKeys)
+        },
     );
     let row = row.control(control);
     match status {

@@ -25,7 +25,35 @@ pub fn open(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
     t3_ui::open(app, tx, DIALOG);
 }
 
+pub(crate) fn is_linked(
+    thread: &t3_store::Thread,
+    host: &str,
+    repository: &str,
+    number: u64,
+) -> bool {
+    thread.shown_pull_requests().any(|it| {
+        it.number == number
+            && it.host.eq_ignore_ascii_case(host)
+            && it.repository.eq_ignore_ascii_case(repository)
+    })
+}
+
 fn resolve(
+    app: &App,
+    thread: &ThreadRef,
+    value: &str,
+) -> Result<(PullRequestLink, String), String> {
+    let Some(row) = app.get::<Store>().thread(thread) else {
+        return Err(t(app, "This thread is no longer available.", &[]));
+    };
+    let (link, project) = reference(app, thread, value)?;
+    if is_linked(row, &link.host, &link.repository, link.number) {
+        return Err(t(app, "This pull request is already linked to this thread.", &[]));
+    }
+    Ok((link, project))
+}
+
+fn reference(
     app: &App,
     thread: &ThreadRef,
     value: &str,
@@ -58,14 +86,7 @@ fn resolve(
     } else {
         value.to_owned()
     };
-    let link = forge::parse(&url)
-        .filter(|link| {
-            !url.contains(char::is_whitespace)
-                && !link.host.is_empty()
-                && !link.host.contains('@')
-                && link.number <= 9_007_199_254_740_991
-        })
-        .ok_or_else(invalid)?;
+    let link = parse(&url).ok_or_else(invalid)?;
     let Some(project) = forge::project_for(app, &thread.environment, &link) else {
         return Err(t3_prefs::t!(
             app,
@@ -74,18 +95,37 @@ fn resolve(
             repository = link.repository
         ));
     };
-    Ok((
-        PullRequestLink {
-            host: link.host,
-            repository: link.repository,
-            number: link.number,
-            url,
-            repository_web_url: Some(link.repository_url),
-            source: "manual".into(),
-            ..Default::default()
-        },
-        project,
-    ))
+    Ok((manual(link, url), project))
+}
+
+fn parse(url: &str) -> Option<forge::Link> {
+    forge::parse(url).filter(|link| {
+        !url.contains(char::is_whitespace)
+            && !link.host.is_empty()
+            && !url.split('/').nth(2).is_some_and(|authority| authority.contains('@'))
+            && link.number <= 9_007_199_254_740_991
+    })
+}
+
+fn manual(link: forge::Link, url: String) -> PullRequestLink {
+    PullRequestLink {
+        host: link.host,
+        repository: link.repository,
+        number: link.number,
+        url,
+        repository_web_url: Some(link.repository_url),
+        source: "manual".into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_link_dialog_rejects_a_thread_that_disappeared() {
+    let mut app = App::default();
+    t3_store::register(&mut app);
+    let thread = ThreadRef { environment: "local".into(), thread: "gone".into() };
+    let error = resolve(&app, &thread, "https://github.com/acme/app/pull/3").err().unwrap();
+    assert_eq!(error, "This thread is no longer available.");
 }
 
 fn changed(app: &mut App, _: &mut Tx) {
@@ -149,11 +189,9 @@ fn submit(app: &mut App, tx: &mut Tx) {
     });
 }
 
-pub fn dialog(app: &App, thread: &ThreadRef) {
+pub fn dialog(app: &App) {
     let state = app.get::<Linking>();
-    if state.thread.as_ref() != Some(thread) {
-        return;
-    }
+    let Some(thread) = state.thread.as_ref() else { return };
     Dialog::new(DIALOG, t(app, "Link pull request", &[]))
         .description(t(app, "Paste a pull request URL or enter 123 / #123.", &[]))
         .width(440.0)
@@ -210,4 +248,105 @@ pub fn dialog(app: &App, thread: &ThreadRef) {
                     .on_press(submit),
             )
         });
+}
+
+fn message_thread<'a>(app: &'a App, thread: &ThreadRef, key: &str) -> Option<&'a t3_store::Thread> {
+    let store = app.try_get::<Store>()?;
+    store.detail(thread)?.item(key)?;
+    store.thread(thread).map(AsRef::as_ref)
+}
+
+pub(crate) fn message_item(
+    app: &App,
+    thread: &ThreadRef,
+    key: &str,
+    url: &str,
+) -> Option<t3_ui::MenuItem> {
+    if !t3_prefs::server::capability(app, &thread.environment, "threadPullRequests") {
+        return None;
+    }
+    let row = message_thread(app, thread, key)?;
+    let link = parse(url)?;
+    let existing = linked(row, &link);
+    let (label, icon) = if existing {
+        (t(app, "Unlink from thread", &[]), Icon::Link2Off)
+    } else {
+        (t(app, "Link to thread", &[]), Icon::Link2)
+    };
+    let thread = thread.clone();
+    let key = key.to_owned();
+    let request = manual(link.clone(), url.to_owned());
+    Some(t3_ui::MenuItem::new(label).icon(icon).on_select(move |app, tx| {
+        // The menu may outlive a rewind or a link change on another device.
+        let Some(row) = message_thread(app, &thread, &key) else {
+            t3_ui::toast(app, tx, t3_ui::Toast::error(t(app, "Message not found", &[])));
+            return;
+        };
+        if linked(row, &link) != existing {
+            return;
+        }
+        let done = move |app: &mut App, tx: &mut Tx, result: Result<(), t3_core::RpcError>| {
+            if let Err(error) = result {
+                let title = if existing {
+                    "Unable to unlink pull request"
+                } else {
+                    "Unable to link pull request"
+                };
+                t3_ui::toast(
+                    app,
+                    tx,
+                    t3_ui::Toast::error(t(app, title, &[])).description(error.to_string()),
+                );
+            }
+        };
+        if existing {
+            t3_store::unlink_pull_request(app, tx, &thread, &request, done);
+        } else {
+            t3_store::link_pull_request(app, tx, &thread, &request, done);
+        }
+    }))
+}
+
+fn linked(row: &t3_store::Thread, link: &forge::Link) -> bool {
+    row.shown_pull_requests().any(|it| {
+        it.number == link.number
+            && it.host.eq_ignore_ascii_case(&link.host)
+            && it.repository.eq_ignore_ascii_case(&link.repository)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_must_still_belong_to_the_original_thread() {
+        let mut app = App::default();
+        t3_store::register(&mut app);
+        let shown = t3_store::fixtures::fill(&mut app);
+        let detail = app.get::<Store>().detail(&shown.long).unwrap();
+        let key = &detail.items().next().unwrap().id;
+        assert!(message_thread(&app, &shown.long, key).is_some());
+        assert!(message_thread(&app, &shown.asking, key).is_none());
+        assert!(message_thread(&app, &shown.long, "removed").is_none());
+        assert!(parse("https://name:password@github.com/acme/app/pull/12").is_none());
+    }
+
+    #[test]
+    fn message_links_match_the_request_even_on_a_subpage_but_ignore_dismissals() {
+        let url = "https://github.com/acme/app/pull/12/files#diff";
+        let link = forge::parse(url).unwrap();
+        let mut request = PullRequestLink {
+            host: "github.com".into(),
+            repository: "Acme/App".into(),
+            number: 12,
+            source: "manual".into(),
+            ..Default::default()
+        };
+        let row =
+            |request| t3_store::Thread { pull_requests: Some(vec![request]), ..Default::default() };
+        assert!(linked(&row(request.clone()), &link));
+        request.source = "stack-dismissed".into();
+        assert!(!linked(&row(request), &link));
+    }
 }

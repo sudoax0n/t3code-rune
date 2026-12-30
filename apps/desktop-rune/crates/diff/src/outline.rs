@@ -229,6 +229,9 @@ mod tests {
         ];
         assert_eq!(rows(&files, &[]), named(&shown));
         let all = folders(files.iter().copied());
-        assert_eq!(all, ["web/src", "web/src/ui"].map(str::to_owned).into());
+        assert_eq!(
+            all,
+            std::collections::HashSet::from(["web/src", "web/src/ui"].map(str::to_owned))
+        );
     }
 }

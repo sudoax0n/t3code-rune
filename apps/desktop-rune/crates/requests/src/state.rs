@@ -111,6 +111,7 @@ pub fn questions(item: &Item) -> &[Question] {
 /// The values typed for a secret request. They live here only until they are sent.
 #[derive(Default)]
 pub struct SecretDraft {
+    pub source: crate::source::Source,
     fields: HashMap<String, TextEdit>,
     pub revealed: HashSet<String>,
 }
@@ -136,6 +137,7 @@ struct Followed {
 
 #[derive(Default)]
 pub struct Requests {
+    pub adding: Option<crate::pasted::Adding>,
     pub key_details: Option<crate::pasted::Details>,
     pub outbox: Outbox,
     pub errors: HashMap<Key, String>,

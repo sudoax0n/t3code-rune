@@ -4,7 +4,9 @@
 use std::cmp::Ordering;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
+use ureq::ResponseExt;
 
 use rune_update::feed::compare_semver;
 use rune_update::feed::electron_yaml::{
@@ -53,16 +55,37 @@ impl Source {
     }
 
     /// Where a person downloads the app by hand.
-    pub fn page(&self) -> String {
+    pub fn page(&self, version: &str) -> String {
         match &self.place {
-            Place::GitHub { owner, repo } => format!("https://github.com/{owner}/{repo}/releases"),
+            Place::GitHub { owner, repo } => {
+                let version = version.trim_start_matches('v');
+                format!("https://github.com/{owner}/{repo}/releases/tag/v{version}")
+            }
             Place::Url(url) => url.clone(),
         }
+    }
+
+    /// Rune publishes the changelog on the GitHub release, separately from the YAML assets.
+    /// A missing or rate-limited release body must not hide an available update.
+    pub fn github_notes(&self, version: &str) -> Option<String> {
+        let Place::GitHub { owner, repo } = &self.place else { return None };
+        let tag = format!("v{}", version.trim_start_matches('v'));
+        let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}");
+        let response = ureq::get(url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .https_only(true)
+            .build()
+            .call()
+            .ok()?;
+        let body = response.into_body().into_reader().take(MAX_TEXT);
+        github_body(body, &tag)
     }
 
     fn manifest_name(&self) -> String {
         let name = self.manifest.as_deref().unwrap_or("latest");
         let system = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "x86_64") => "-mac-x64",
             ("macos", _) => "-mac",
             ("windows", _) => "",
             (_, "aarch64") => "-linux-arm64",
@@ -80,9 +103,42 @@ impl Source {
             }
         };
         let url = format!("{base}/{}", self.manifest_name());
-        let manifest = parse_electron_yaml(&text(&url)?).map_err(|error| error.to_string())?;
+        let response = request(&url, Duration::from_secs(30))?;
+        // GitHub resolves latest to a tagged release before redirecting to its CDN.
+        // Reuse that tag so a new release cannot change the file under this manifest.
+        let url = match &self.place {
+            Place::GitHub { owner, repo } => {
+                let prefix = format!("https://github.com/{owner}/{repo}/releases/download/");
+                response
+                    .get_redirect_history()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(ToString::to_string)
+                    .find(|uri| uri.starts_with(&prefix))
+                    .unwrap_or(url)
+            }
+            Place::Url(_) => url,
+        };
+        let mut text = String::new();
+        response
+            .into_body()
+            .into_reader()
+            .take(MAX_TEXT)
+            .read_to_string(&mut text)
+            .map_err(|error| error.to_string())?;
+        let manifest = parse_electron_yaml(&text).map_err(|error| error.to_string())?;
         Ok(Release { url, manifest })
     }
+}
+
+fn github_body(reader: impl Read, tag: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Notes {
+        tag_name: String,
+        body: String,
+    }
+    let notes: Notes = serde_json::from_reader(reader).ok()?;
+    (notes.tag_name == tag && !notes.body.trim().is_empty()).then_some(notes.body)
 }
 
 fn compare(a: &str, b: &str) -> Ordering {
@@ -90,32 +146,37 @@ fn compare(a: &str, b: &str) -> Ordering {
     compare_semver(&plain(a), &plain(b)).unwrap_or(Ordering::Equal)
 }
 
-fn text(url: &str) -> Result<String, String> {
-    let mut text = String::new();
-    let body = get(url, Duration::from_secs(30))?;
-    body.take(MAX_TEXT).read_to_string(&mut text).map_err(|error| error.to_string())?;
-    Ok(text)
-}
-
 /// Reads `url`, for at most `limit` once it answers. `rune_update` has a transport too, but that
 /// one waits for the first address of a host only, and GitHub has some that do not always answer.
 pub(super) fn get(url: &str, limit: Duration) -> Result<impl Read + use<>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        // The tests serve their files over plain HTTP.
-        .https_only(!cfg!(debug_assertions))
-        .http_status_as_error(false)
-        // Shared between all addresses, half of it for the first.
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_response(Some(Duration::from_secs(30)))
+    Ok(request(url, limit)?.into_body().into_reader())
+}
+
+fn request(url: &str, limit: Duration) -> Result<ureq::http::Response<ureq::Body>, String> {
+    // Let the installer reuse the manifest's GitHub and asset connections.
+    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+        ureq::Agent::config_builder()
+            .save_redirect_history(true)
+            // The tests serve their files over plain HTTP.
+            .https_only(!cfg!(debug_assertions))
+            .http_status_as_error(false)
+            // Shared between all addresses, half of it for the first.
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .build()
+            .into()
+    });
+    let request = AGENT
+        .get(url)
+        .config()
         .timeout_recv_body(Some(limit))
         .build()
-        .into();
-    let request = agent.get(url).header("cache-control", "no-cache");
+        .header("cache-control", "no-cache");
     let response = request.call().map_err(|error| error.to_string())?;
     if response.status() != 200 {
         return Err(format!("The update server answered {}.", response.status().as_u16()));
     }
-    Ok(response.into_body().into_reader())
+    Ok(response)
 }
 
 #[derive(Clone, Debug)]
@@ -276,13 +337,25 @@ mod tests {
     }
 
     #[test]
+    fn only_the_offered_tag_supplies_release_notes() {
+        let json = r###"{"tag_name":"v0.1.15","body":"## New\n\n- **Tabs**"}"###;
+        assert_eq!(
+            github_body(json.as_bytes(), "v0.1.15").as_deref(),
+            Some("## New\n\n- **Tabs**")
+        );
+        assert_eq!(github_body(json.as_bytes(), "v0.1.14"), None);
+        assert_eq!(github_body(b"{}".as_slice(), "v0.1.15"), None);
+    }
+
+    #[test]
     fn a_packaged_source_names_its_own_manifest() {
         let source =
             Source::parse("provider: github\nowner: a\nrepo: 'b'\nchannel: rune\n").unwrap();
         assert!(source.manifest_name().starts_with("rune"));
-        assert_eq!(source.page(), "https://github.com/a/b/releases");
+        assert_eq!(source.page("0.1.15"), "https://github.com/a/b/releases/tag/v0.1.15");
         let moved = source.at("https://updates.example/");
-        assert_eq!(moved.page(), "https://updates.example");
+        assert_eq!(moved.page("0.1.15"), "https://updates.example");
+        assert_eq!(moved.github_notes("0.1.15"), None);
         assert!(moved.manifest_name().starts_with("rune"));
         assert_eq!(Source::parse("provider: s3\nbucket: x"), None);
     }

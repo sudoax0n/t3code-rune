@@ -4,7 +4,7 @@ use t3_prefs::types::{FavoriteModel, ModelPreferencesByProvider, ModelSelection}
 use t3_store::RuntimeMode;
 
 use crate::catalog::{Catalog, Keep, short_name};
-use crate::limits::{UsedUp, used_up, within_limits};
+use crate::limits::{self, UsedUp, used_up, within_limits};
 use crate::options::{self, Ultrathink};
 use crate::picker::Change;
 use crate::provider;
@@ -333,6 +333,43 @@ fn a_used_up_allowance_moves_new_threads_to_the_fallback() {
 }
 
 #[test]
+fn a_row_shows_the_session_or_else_the_week_that_counts_for_its_model() {
+    let shown = |driver: &str, windows: &[(&str, &str, u32)], model: &str| {
+        let windows = windows.iter().map(
+            |(id, kind, used)| json!({ "id": id, "kind": kind, "label": id, "usedPercent": used }),
+        );
+        let limits = json!({ "usageLimits": { "windows": windows.collect::<Vec<_>>() } });
+        let server = Server::new(json!([with(provider("one", driver, json!([])), limits)]));
+        let it = &server.providers[0];
+        limits::first(it, &limits::windows(it), model, 0).map(|it| (it.label, it.left))
+    };
+    let claude = [("seven_day_opus", "weekly", 90), ("seven_day", "weekly", 40)];
+    assert_eq!(shown("claudeAgent", &claude, "claude-sonnet-5"), Some(("seven_day".into(), 60)));
+    let both = [claude[1], ("five_hour", "session", 25)];
+    assert_eq!(shown("claudeAgent", &both, "claude-sonnet-5"), Some(("five_hour".into(), 75)));
+    let families = [("gemini-5h", "session", 10), ("3p-5h", "session", 80)];
+    assert_eq!(shown("antigravity", &families, "claude-opus-5"), Some(("3p-5h".into(), 20)));
+    assert_eq!(shown("cursor", &[("totalPercentUsed", "monthly", 50)], "auto"), None);
+}
+
+#[test]
+fn a_row_skips_a_limit_that_has_reset_since_it_was_read() {
+    let limits = json!({ "usageLimits": { "windows": [
+        { "id": "five_hour", "kind": "session", "label": "5h", "usedPercent": 100,
+            "resetsAt": "2030-01-01T00:00:00.000Z" },
+        { "id": "seven_day", "kind": "weekly", "label": "Weekly", "usedPercent": 40 },
+    ] } });
+    let server = Server::new(json!([with(provider("one", "claudeAgent", json!([])), limits)]));
+    let it = &server.providers[0];
+    let left_at = |time: &str| {
+        let now = t3_prefs::parse_time(time).unwrap();
+        limits::first(it, &limits::windows(it), "claude-opus-5", now).map(|it| it.left)
+    };
+    assert_eq!(left_at("2029-12-31T23:00:00.000Z"), Some(0));
+    assert_eq!(left_at("2030-01-01T00:00:00.000Z"), Some(60));
+}
+
+#[test]
 fn search_ranks_exact_names_first_and_forgives_gaps() {
     let fields = |name, slug| Fields {
         name,
@@ -389,4 +426,50 @@ fn the_parts_of_the_context_add_up_to_what_is_used() {
     assert_eq!(parts(&usage(178_996, 176_000, 4)), split);
     // Counted over a whole turn.
     assert_eq!(parts(&usage(900_000, 100_000, 4)), [(Part::Used, 179_000)]);
+}
+
+#[test]
+fn effort_steps_wrap_and_skip_prompt_only_choices_without_changing_other_options() {
+    let levels = with(
+        effort(&["low", "ultrathink", "high", "max"], "low"),
+        json!({"currentValue":"low","promptInjectedValues":["ultrathink"]}),
+    );
+    let controls = serde_json::from_value::<Vec<_>>(json!([
+        levels, {"type":"boolean", "id":"fastMode", "label":"Fast", "currentValue":true}
+    ]))
+    .unwrap();
+    let step = |typed, up| {
+        let options = options::step_effort(&controls, typed, up).unwrap();
+        serde_json::to_value(options).unwrap()
+    };
+    let expected =
+        |level: &str| json!([{"id":"effort","value":level},{"id":"fastMode","value":true}]);
+    assert_eq!(step(Ultrathink::None, true), expected("high"));
+    assert_eq!(step(Ultrathink::None, false), expected("max"));
+    assert_eq!(step(Ultrathink::Prefix, false), expected("low"));
+    assert!(options::step_effort(&controls, Ultrathink::Body, true).is_none());
+}
+
+#[test]
+fn effort_shortcut_targets_the_visible_control_in_both_layouts() {
+    use crate::{effort, picker::Subject};
+    let server = two_providers();
+    let catalog = server.catalog();
+    let given = Given { project_default: Some(plain("claudeAgent", "sonnet")), ..Given::default() };
+    let subject = Subject {
+        key: "test",
+        environment: "test",
+        catalog: &catalog,
+        shown: &given.shown(&catalog),
+        lock: None,
+        several: &[],
+        ultrathink: Ultrathink::None,
+        keep_hidden: false,
+        change: std::rc::Rc::new(|_, _, _| {}),
+    };
+    let app = t3_core::App::default();
+    let wide = effort::levels(&app, &subject, false);
+    assert_eq!(effort::first(&wide).unwrap().key, "model-level:effort:high");
+    let narrow = effort::levels(&app, &subject, true);
+    assert_eq!(effort::first(&narrow).unwrap().key, "model-option:effort-trigger");
 }

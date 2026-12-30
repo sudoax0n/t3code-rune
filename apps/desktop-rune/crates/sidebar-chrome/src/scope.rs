@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use rune::Tx;
-use t3_core::{App, EnvironmentId};
+use t3_core::{App, EnvironmentId, ThreadRef};
 use t3_prefs::client::{self, ProjectGrouping, ProjectSort};
 use t3_prefs::{server, ui_state};
 use t3_store::{Id, Store};
@@ -43,7 +43,19 @@ pub struct Scope {
     projects: Option<HashSet<(EnvironmentId, Id)>>,
 }
 
+pub struct ScopeChanged;
+
 impl Scope {
+    /// A thread that disappeared cannot be placed in a selected project.
+    pub fn contains_thread(&self, app: &App, thread: &ThreadRef) -> bool {
+        match app.get::<Store>().thread(thread) {
+            Some(row) => self.contains(&thread.environment, &row.project_id),
+            None => {
+                self.selected.is_empty() && !self.hidden_environments.contains(&thread.environment)
+            }
+        }
+    }
+
     pub fn contains(&self, environment: &EnvironmentId, project: &Id) -> bool {
         !self.hidden_environments.contains(environment)
             && self
@@ -179,6 +191,7 @@ pub fn set_scope(app: &mut App, tx: &mut Tx, keys: Vec<String>) {
     filter.cache.take();
     filter.selected.clone_from(&keys);
     ui_state::set(app, SELECTED, &keys);
+    app.emit(tx, ScopeChanged);
     tx.animated();
 }
 

@@ -30,13 +30,15 @@ mod update;
 
 pub use footer::{hidden_links, set_link_hidden};
 pub use groups::{Member, ProjectGroup, checkout_key};
-pub use history::{can_go_back, can_go_forward, go_back, go_forward};
+pub use history::{can_go_back, can_go_forward, go_back, go_forward, history_button};
 pub use host_pressure::set_host_pressure;
+pub use pressure_view::thread_pressure;
 pub use provider_updates::set_provider_updates;
-use rune::{Cx, El, col};
+use rune::{Color, Cx, El, col};
 pub use scope::{
-    EnvironmentName, OpenProjectSettings, Scope, clear_scope, environments, open_project_settings,
-    scope, set_environments_hidden, set_project_order, set_scope, toggle_scope,
+    EnvironmentName, OpenProjectSettings, Scope, ScopeChanged, clear_scope, environments,
+    open_project_settings, scope, set_environments_hidden, set_project_order, set_scope,
+    toggle_scope,
 };
 pub use scope_menu::group_icon;
 pub use search::{
@@ -59,6 +61,11 @@ pub fn register(app: &mut App) {
     pressure_view::register(app);
     provider_updates::register(app);
     footer::register(app);
+}
+
+/// What the sidebar and the tabs stand on. In the main window the page is a card on it.
+pub fn ground(app: &App) -> Color {
+    if app.window().is_none() { app.colors.frame() } else { app.colors.canvas }
 }
 
 /// Above the list.

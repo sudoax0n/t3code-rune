@@ -56,9 +56,14 @@ fn beta(app: &App) -> Vec<El> {
         );
         rows.push(nested(app, multiline));
     }
+    let groups = field!(ServerSettings, thread_groups_enabled);
     rows.extend([
+        // The bundled server starts with these on and others with them off, so there is no one
+        // default for a reset to put back.
         scoped
-            .switch(app, "thread-groups", "threadGroupsEnabled", "In the sidebar, choose Add to group… or Move to group… (under Organize if shown). Forks and agent-started threads join automatically. Subagents stay separate.", field!(thread_groups_enabled))
+            .row_if(app, "thread-groups", "threadGroupsEnabled", groups, false)
+            .description(say("In the sidebar, choose Add to group… or Move to group… (under Organize if shown). Forks and agent-started threads join automatically. Subagents stay separate."))
+            .control(scoped.toggle(app, "thread-groups", groups))
             .build(app),
         device_switch(
             app,
@@ -89,12 +94,6 @@ fn beta(app: &App) -> Vec<El> {
             "thread-popout-windows",
             "Open a thread in its own window, from its title or right-click menu.",
             field!(thread_popout_windows_enabled),
-        ),
-        device_switch(
-            app,
-            "thread-tabs",
-            "Keep several threads open in tabs above the conversation. The next thread you open replaces one you only looked at.",
-            field!(thread_tabs_enabled),
         ),
         scoped
             .switch(app, "guest-links", "guestSharingEnabled", "Share a thread with a guest who watches it live in a browser and sends messages you approve. Needs T3 Connect: sign in and link this machine in Sharing & access. Turning it off stops every guest link.", field!(guest_sharing_enabled))

@@ -11,6 +11,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 t3-backend = { path = "../backend" }
 t3-cloud = { path = "../cloud" }
+t3-terminal = { path = "../terminal" }
 t3-core = { path = "../core" }
 t3-store = { path = "../store" }
 t3-ui = { path = "../ui" }
@@ -19,11 +20,13 @@ t3-composer-menus = { path = "../composer-menus" }
 t3-model-picker = { path = "../model-picker" }
 t3-branch = { path = "../branch" }
 t3-attachments = { path = "../attachments" }
+t3-files = { path = "../files" }
 t3-queue = { path = "../queue" }
 t3-requests = { path = "../requests" }
 t3-server-updates = { path = "../server-updates" }
 t3-machines = { path = "../machines" }
 t3-thread-find = { path = "../thread-find" }
+t3-settings-connections = { path = "../settings-connections" }
 t3-settings-system = { path = "../settings-system" }
 t3-usage = { path = "../usage" }
 t3-timeline-cards = { path = "../timeline-cards" }

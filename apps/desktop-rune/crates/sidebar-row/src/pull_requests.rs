@@ -68,6 +68,34 @@ pub fn has_badge(thread: &Thread) -> bool {
     }
 }
 
+/// Prefer the top open layer of the most recently linked stack.
+pub fn current_pull_request(thread: &Thread) -> Option<&str> {
+    let links: Vec<_> = thread.shown_pull_requests().collect();
+    if links.is_empty() {
+        return thread.linked_pull_request.as_ref().map(|link| link.url.as_str());
+    }
+    let stacks = stacks(&links);
+    let open = stacks.iter().filter_map(|stack| {
+        let mut open = stack.iter().rev().copied().filter(|link| {
+            link.snapshot.as_ref().is_none_or(|snapshot| snapshot.state == PullRequestState::Open)
+        });
+        let top = open.next()?;
+        let newest = open.fold(top.linked_at, |at, link| at.max(link.linked_at));
+        Some((newest, top))
+    });
+    if let Some((_, top)) = open.min_by_key(|(at, _)| std::cmp::Reverse(*at)) {
+        return Some(&top.url);
+    }
+    if stacks.len() == 1 {
+        return stacks[0].last().map(|link| link.url.as_str());
+    }
+    let latest = links.into_iter().min_by_key(|link| {
+        let updated = link.snapshot.as_ref().and_then(|snapshot| snapshot.updated_at);
+        std::cmp::Reverse(updated.unwrap_or(link.linked_at))
+    })?;
+    Some(&latest.url)
+}
+
 pub fn badge(app: &App, thread: &Thread) -> Option<Badge> {
     if thread.pull_requests.is_none() {
         // An older server names one pull request and nothing about it.
@@ -174,6 +202,22 @@ mod tests {
     fn numbers(links: &[PullRequestLink]) -> Vec<Vec<u64>> {
         let links: Vec<_> = links.iter().collect();
         stacks(&links).iter().map(|chain| chain.iter().map(|link| link.number).collect()).collect()
+    }
+
+    #[test]
+    fn copying_skips_dismissed_and_finished_layers() {
+        let mut base = link(1, "base", "main");
+        base.url = "base".into();
+        let mut top = link(2, "top", "base");
+        top.url = "top".into();
+        let mut hidden = link(3, "hidden", "top");
+        hidden.source = "stack-dismissed".into();
+        let mut thread =
+            Thread { pull_requests: Some(vec![base, top, hidden]), ..Thread::default() };
+        assert_eq!(current_pull_request(&thread), Some("top"));
+        let top = &mut thread.pull_requests.as_mut().unwrap()[1];
+        top.snapshot.as_mut().unwrap().state = PullRequestState::Merged;
+        assert_eq!(current_pull_request(&thread), Some("base"));
     }
 
     #[test]

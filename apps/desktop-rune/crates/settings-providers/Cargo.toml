@@ -5,15 +5,19 @@ edition = "2024"
 publish = false
 
 [dependencies]
+httparse = "1"
+url = "2"
 rune = { workspace = true }
 rune-kit = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+t3-backend = { path = "../backend" }
 t3-core = { path = "../core" }
 t3-store = { path = "../store" }
 t3-ui = { path = "../ui" }
 t3-prefs = { path = "../prefs" }
 t3-model-picker = { path = "../model-picker" }
+t3-settings-connections = { path = "../settings-connections" }
 t3-settings-general = { path = "../settings-general" }
 
 [dev-dependencies]

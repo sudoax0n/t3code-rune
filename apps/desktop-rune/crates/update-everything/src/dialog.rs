@@ -2,9 +2,9 @@
 
 use rune::{Cx, El, GridTrack, TextStyle, Tx, col, el, row, text};
 use t3_core::App;
-use t3_desktop::{UpdateStatus, updates};
+use t3_desktop::{UpdateStatus, release_notes, updates};
 use t3_prefs::{t, t_in};
-use t3_ui::{Button, Dialog, close, disclosure_chevron, font, motion};
+use t3_ui::{Button, Dialog, close, disclosure_chevron, font, link, motion};
 
 use crate::plan::{Part, Plan, Row};
 use crate::{State, run};
@@ -40,9 +40,12 @@ fn draw(app: &App) {
     dialog.build(app, |mut dialog| {
         let own = updates(app);
         if let (UpdateStatus::Manual, Some(version)) = (own.status, &own.version) {
-            let words = "Update T3 Code to {version} manually on this machine.";
+            let words = "Update T3 Code Rune to {version} manually on this machine.";
             let words = t(app, words, &[("version", version.into())]);
             dialog = dialog.child(text(words).font(font::ROW).color(app.colors.text_muted).wrap());
+            if let Some(page) = own.page() {
+                dialog = dialog.child(link(app, &t(app, "Open downloads", &[]), page));
+            }
         }
         if count > 0 {
             dialog = dialog.child(table(app, &plan));
@@ -50,15 +53,23 @@ fn draw(app: &App) {
         if let Some(skipped) = skipped(app, &plan) {
             dialog = dialog.child(skipped);
         }
+        if plan.app.is_some() || own.status == UpdateStatus::Manual {
+            if let Some(error) = &own.message {
+                dialog = dialog
+                    .child(text(error).font(font::ROW).color(app.colors.error).wrap_anywhere());
+            }
+            dialog = dialog.scroll_body(440.0).child(release_notes(app));
+        }
         let cancel = Button::new(t(app, "Cancel", &[]))
             .key("update-everything-cancel")
             .autofocus()
             .on_press(|app, tx| close(app, tx, KEY));
+        let offered = plan.app.clone();
         let update = Button::new(t_in(app, "verb, confirms the update", "Update", &[]))
             .key("update-everything-confirm")
             .primary()
-            .disabled(count == 0)
-            .on_press(confirm);
+            .disabled(count == 0 || (offered.is_some() && own.status == UpdateStatus::Checking))
+            .on_press(move |app, tx| confirm(app, tx, offered.as_deref()));
         if let Some(words) = running(app, &plan) {
             let words = text(words).font(font::ROW).color(app.colors.text_muted);
             dialog = dialog.footer_lead(words.wrap().shrink());
@@ -67,10 +78,15 @@ fn draw(app: &App) {
     });
 }
 
-fn confirm(app: &mut App, tx: &mut Tx) {
+fn confirm(app: &mut App, tx: &mut Tx, offered: Option<&str>) {
+    // Never add or substitute a release between drawing the button and handling the press.
+    if (offered.is_some() && updates(app).status == UpdateStatus::Checking)
+        || crate::app_version(app).as_deref() != offered
+    {
+        return;
+    }
     close(app, tx, KEY);
-    let plan = crate::plan(app);
-    run::begin(app, tx, plan);
+    run::begin(app, tx, crate::plan(app));
 }
 
 /// The versions things move to. This app has releases of its own, so servers have another one.
@@ -213,4 +229,21 @@ fn running(app: &App, plan: &Plan) -> Option<String> {
     }
     let words = "{count, plural, one {{count} can resume after the restart.} other {{count} can resume after the restart.}}";
     Some(format!("{stops} {}", count(words, continuing)))
+}
+
+#[test]
+fn a_recheck_cannot_add_or_replace_the_reviewed_release() {
+    let (mut app, tx) = (App::default(), &mut Tx::default());
+    t3_ui::register(&mut app);
+    t3_desktop::register(&mut app);
+    t3_ui::open(&mut app, tx, KEY);
+    t3_desktop::pretend_update(&mut app, tx, UpdateStatus::Checking, "0.1.15", 0);
+    confirm(&mut app, tx, Some("0.1.15"));
+    assert!(t3_ui::is_open(&app, KEY));
+    t3_desktop::pretend_update(&mut app, tx, UpdateStatus::Available, "0.1.16", 0);
+    for previous in [None, Some("0.1.15")] {
+        confirm(&mut app, tx, previous);
+        assert!(t3_ui::is_open(&app, KEY));
+        assert_eq!(updates(&app).status, UpdateStatus::Available);
+    }
 }

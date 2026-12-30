@@ -49,6 +49,29 @@ pub fn choices(control: &Control) -> impl Iterator<Item = &SelectChoice> {
     options.iter().filter(|choice| !typed.contains(&choice.id))
 }
 
+/// Traverse the catalog in order, including a typed level's position but never
+/// inserting a prompt-only value with a shortcut.
+pub fn step_effort(controls: &[Control], typed: Ultrathink, up: bool) -> Option<Vec<ModelOption>> {
+    let control = groups(controls).effort?;
+    let Control::Select { id, options, current_value, prompt_injected_values, .. } = control else {
+        return None;
+    };
+    let typed = if typed.applies(controls) { typed } else { Ultrathink::None };
+    if choices(control).count() < 2 || typed == Ultrathink::Body {
+        return None;
+    }
+    let current =
+        if typed == Ultrathink::Prefix { Some("ultrathink") } else { current_value.as_deref() };
+    let at = options.iter().position(|it| Some(it.id.as_str()) == current);
+    let len = options.len();
+    let start = at.unwrap_or(if up { len - 1 } else { 0 });
+    let next = (1..=len)
+        .map(|n| if up { (start + n) % len } else { (start + len - n) % len })
+        .map(|index| &options[index])
+        .find(|it| !prompt_injected_values.contains(&it.id))?;
+    Some(changed(controls, id, OptionValue::Text(next.id.clone())))
+}
+
 pub fn value(control: &Control) -> Option<OptionValue> {
     match control {
         Control::Select { current_value, .. } => current_value.clone().map(OptionValue::Text),

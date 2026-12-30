@@ -122,15 +122,17 @@ fn answer(
                 send(json!({ "_tag": "Chunk", "requestId": id, "values": [event] }));
             }
         }
-        method @ "assets.createUrl" => match ask(real, method, input.clone()) {
-            Ok(value) => send(exit(value)),
-            Err(error) => {
-                let failure =
-                    json!([{ "_tag": "Fail", "error": { "message": error.to_string() } }]);
-                let exit = json!({ "_tag": "Failure", "cause": failure });
-                send(json!({ "_tag": "Exit", "requestId": id, "exit": exit }));
+        method @ ("assets.createUrl" | "projects.readFile" | "projects.listEntries") => {
+            match ask(real, method, input.clone()) {
+                Ok(value) => send(exit(value)),
+                Err(error) => {
+                    let failure =
+                        json!([{ "_tag": "Fail", "error": { "message": error.to_string() } }]);
+                    let exit = json!({ "_tag": "Failure", "cause": failure });
+                    send(json!({ "_tag": "Exit", "requestId": id, "exit": exit }));
+                }
             }
-        },
+        }
         method => eprintln!("Not answered: {method}"),
     }
 }

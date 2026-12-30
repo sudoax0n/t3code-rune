@@ -258,7 +258,7 @@ fn address_field(app: &App, tab: Option<&Session>, driven: bool) -> El {
     let outside = tab.and_then(Session::url).map(|url| {
         let url = url.to_owned();
         tool(Icon::ExternalLink, t(app, "Open in system browser", &[]), "browser-outside")
-            .on_press(move |app, tx| t3_ui::open_link(app, tx, &url))
+            .on_press(state::outside(app, url))
             .build(app)
     });
     let field = input(&browser(app).address, label.clone(), FieldSize::Compact)
@@ -328,12 +328,22 @@ fn more(app: &App, tab: Option<&Session>, driven: bool) -> El {
             };
             item.on_select(move |app, _| state::zoom(app, step))
         };
+        let picture = if crate::picture::showing(app) {
+            "Close separate preview window"
+        } else {
+            "Open separate preview window"
+        };
         let percent = (tab.zoom_factor.unwrap_or(1.0) * 100.0).round();
         let menu = menu
             .item(
                 MenuItem::new(t(app, "Hard reload", &[]))
                     .disabled(!driven)
                     .on_select(|app, _| reload(app, true)),
+            )
+            .item(
+                MenuItem::new(t(app, picture, &[]))
+                    .disabled(!capture::can_capture(app) && !crate::picture::showing(app))
+                    .on_select(crate::picture::toggle),
             )
             .item(MenuItem::new(t(app, device, &[])).on_select(toolbar::toggle))
             .item(MenuItem::new(t(app, "Appearance", &[])).submenu(|menu| menu.items(appearance)))
@@ -343,12 +353,33 @@ fn more(app: &App, tab: Option<&Session>, driven: bool) -> El {
             .item(zoom("Reset zoom", "preview.resetZoom", 0).detail(format!("{percent}%")))
             .separator();
         let menu = if tab.is_own() { menu.items(page_tools(app)).separator() } else { menu };
-        let menu = if tab.is_own() && agents::has_browser(app) {
-            let open = MenuItem::new(t(app, "Open in the agents' browser", &[]));
+        let target = browser(app)
+            .shown
+            .as_ref()
+            .map(|it| &*it.environment)
+            .filter(|id| web_tabs::can_move(app, id));
+        let menu = if tab.on_server() && target.is_some() && agents::has_browser(app) {
+            let open = MenuItem::new(t(app, "Open on this computer", &[]));
+            menu.item(open.disabled(tab.url().is_none()).on_select(web_tabs::move_here)).separator()
+        } else if tab.is_own() && agents::has_browser(app) {
+            let label = match target {
+                Some(id) => match app.environments.get(id).map(|it| it.label.trim()) {
+                    Some(name) if !name.is_empty() => t3_prefs::t!(
+                        app,
+                        "Open in {environment}'s browser",
+                        environment = name.to_owned()
+                    ),
+                    _ => t(app, "Open in the environment's browser", &[]),
+                },
+                None => t(app, "Open in the agents' browser", &[]),
+            };
+            let open = MenuItem::new(label);
             menu.item(open.disabled(tab.url().is_none()).on_select(agents::open)).separator()
         } else {
             menu
         };
+        #[cfg(target_os = "macos")]
+        let menu = menu.maybe(crate::passkeys::action(app, tab));
         let menu = match profile_name(app, tab) {
             Some(name) => menu.label(t3_prefs::t!(app, "Profile: {name}", name = name)),
             None => menu,

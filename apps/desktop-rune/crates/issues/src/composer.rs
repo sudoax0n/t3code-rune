@@ -4,6 +4,7 @@ use rune::{El, Key, KeyEvent, col, el, row, text};
 use t3_core::App;
 use t3_pr_code::suggest::Field;
 use t3_prefs::{t, t_in};
+use t3_settings_system::voice;
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, MenuItem, font, menu, text_area};
 
 use crate::detail::{PAD, READABLE, blocked, people};
@@ -52,6 +53,14 @@ pub fn view(app: &App, key: &DetailKey, issue: &Issue, detail: &Detail, can_comm
     let label = if reply.is_some() { "Write a reply" } else { "Add a comment" };
     let (at, typed) = (key.clone(), key.clone());
     let replying = reply.is_some();
+    let name = format!(
+        "issue/{}/{}/{}/{}",
+        key.0,
+        key.1,
+        issue.reply_to.as_deref().unwrap_or_default(),
+        internal
+    );
+    let voice_owner = name.clone();
     let area = text_area(&issue.draft, t(app, label, &[]), 2, 10)
         .placeholder(hint)
         .plain()
@@ -75,7 +84,10 @@ pub fn view(app: &App, key: &DetailKey, issue: &Issue, detail: &Detail, can_comm
                     tx.animated();
                 }
                 Key::Enter if (mods.cmd || mods.ctrl) && !mods.shift && !mods.alt => {
-                    post_comment(app, tx, &typed);
+                    let at = typed.clone();
+                    voice::submit_after(app, tx, &voice_owner, move |app, tx| {
+                        post_comment(app, tx, &at)
+                    });
                 }
                 _ => return false,
             }
@@ -104,6 +116,25 @@ pub fn view(app: &App, key: &DetailKey, issue: &Issue, detail: &Detail, can_comm
             }))
         })
     });
+    let (read, write) = (key.clone(), key.clone());
+    let reply_to = issue.reply_to.clone();
+    let public = issue.public;
+    let microphone = if locked {
+        None
+    } else {
+        voice::comment::microphone(
+            app,
+            &name,
+            &key.0,
+            Some(&detail.project_id),
+            move |app| {
+                let issue = crate::detail_state::held(app, &read)?;
+                (issue.reply_to == reply_to && issue.public == public).then_some(&issue.draft)
+            },
+            move |app| Some(&mut held_mut(app, &write).draft),
+            |_| {},
+        )
+    };
     let ready = !locked && !issue.draft.text.trim().is_empty();
     let at = key.clone();
     let label = if issue.posting {
@@ -118,7 +149,10 @@ pub fn view(app: &App, key: &DetailKey, issue: &Issue, detail: &Detail, can_comm
         .tooltip(label)
         .disabled(!ready)
         .busy(issue.posting)
-        .on_press(move |app, tx| post_comment(app, tx, &at))
+        .on_press(move |app, tx| {
+            let at = at.clone();
+            voice::submit_after(app, tx, &name, move |app, tx| post_comment(app, tx, &at))
+        })
         .build(app);
     let card = col()
         .w_full()
@@ -130,7 +164,15 @@ pub fn view(app: &App, key: &DetailKey, issue: &Issue, detail: &Detail, can_comm
         .border(1.0, if internal { c.attention.alpha(0.24) } else { c.hairline })
         .children(answering)
         .child(field)
-        .child(row().w_full().items_center().children(audience).child(el().grow(1.0)).child(send));
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .children(audience)
+                .child(el().grow(1.0))
+                .children(microphone)
+                .child(send),
+        );
     // Its words start where the conversation's cards do.
     col().w_full().px(PAD).pt(8.0).pb(16.0).child(card.max_w(READABLE))
 }

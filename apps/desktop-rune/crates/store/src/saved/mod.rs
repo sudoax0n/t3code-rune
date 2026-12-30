@@ -6,6 +6,7 @@
 //! file work happens in order on one thread of its own.
 
 mod disk;
+pub(crate) use disk::replace;
 #[cfg(test)]
 mod tests;
 
@@ -55,6 +56,8 @@ impl Saved {
 /// Saves lists and threads in `folder` from now on, and shows the lists that are there already.
 pub fn keep_on_disk(app: &mut App, folder: PathBuf) {
     let (jobs, inbox) = channel::<Job>();
+    app.get_mut::<Store>().triage =
+        crate::commands::triage::Outbox::load(folder.join("pending.json"));
     let disk = Disk::new(folder);
     let writer = std::thread::Builder::new().name("t3-saved-threads".into());
     if let Err(error) = writer.spawn(move || inbox.into_iter().for_each(|job| job(&disk))) {
@@ -83,6 +86,7 @@ fn show_list(app: &mut App, tx: &mut Tx, list: SavedList) {
     }
     shell.apply([list.event]);
     shell.set_stale();
+    store.triage.restore(&list.environment, shell);
     if shell.label.is_empty() {
         shell.label = list.label;
     }
@@ -102,7 +106,9 @@ pub(crate) fn read_thread(app: &App, thread: &ThreadRef) {
 
 fn show_thread(app: &mut App, tx: &mut Tx, thread: ThreadRef, event: DetailEvent) {
     let open = app.get_mut::<Store>().details.get_mut(&thread);
-    let Some(open) = open.filter(|open| !open.detail.is_loaded()) else { return };
+    let Some(open) = open.filter(|open| open.via.is_none() && !open.detail.is_loaded()) else {
+        return;
+    };
     // It is still loading, or stale without a connection.
     let state = open.detail.state.clone();
     open.detail.apply(event);
@@ -166,7 +172,10 @@ pub(crate) fn save_now(app: &mut App, key: &Key) {
         Key::Thread(thread) => {
             // One the list does not have was deleted or archived, and its file with it.
             let shell = store.environments.get(&thread.environment);
-            let open = store.details.get(thread).filter(|open| open.detail.is_loaded());
+            let open = store
+                .details
+                .get(thread)
+                .filter(|open| open.via.is_none() && open.detail.is_loaded());
             let Some(open) = open.filter(|_| shell.is_some_and(|it| it.lists(&thread.thread)))
             else {
                 return;

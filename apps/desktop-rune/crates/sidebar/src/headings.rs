@@ -62,6 +62,10 @@ pub fn shelf(app: &App, section: Section, threads: usize, open: bool, target: bo
     let key = shelf_key(section);
     let line = heading(app, &key, name, open)
         .gap(6.0)
+        .children(
+            (section == Section::Working)
+                .then(|| t3_sidebar_row::working_icon(c.link).a11y_hidden()),
+        )
         .child(words)
         .child(count(app, &key, threads))
         .child(el().grow(1.0))

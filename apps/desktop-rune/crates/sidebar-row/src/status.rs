@@ -26,7 +26,7 @@ pub struct Facts<'a> {
     pub now: Timestamp,
 }
 
-/// The one sign a row carries, at its start. A thread with nothing new has none.
+/// The one sign a row carries. A thread with nothing new has none.
 pub struct Mark {
     sign: Sign,
     pub color: Color,
@@ -47,12 +47,20 @@ const HALF: Glyph = Glyph::svg(
     r#"<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 4.6a3.4 3.4 0 0 1 0 6.8z" fill="currentColor"/></svg>"#,
 );
 
+pub fn working_icon(color: Color) -> El {
+    rune::icon(&HALF, 14.0).color(color)
+}
+
 impl Mark {
+    pub fn is_working_sign(&self) -> bool {
+        matches!(self.sign, Sign::Half)
+    }
+
     /// 16 wide and high.
     pub fn draw(&self) -> El {
         let (key, drawn) = match self.sign {
             Sign::Dot => ("dot", el().size(8.0, 8.0).radius(4.0).fill(self.color)),
-            Sign::Half => ("half", rune::icon(&HALF, 14.0).color(self.color)),
+            Sign::Half => ("half", working_icon(self.color)),
             Sign::Icon(which) => (which.glyph().name, icon(which, 14.0).color(self.color)),
         };
         let drawn = drawn.key(key).transition(motion::swap());

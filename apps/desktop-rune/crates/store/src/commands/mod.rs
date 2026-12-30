@@ -6,6 +6,7 @@ mod organise;
 mod projects;
 mod requests;
 mod settings;
+pub(crate) mod triage;
 
 use rune::Tx;
 use serde_json::{Value, json};

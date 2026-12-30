@@ -48,6 +48,7 @@ pub struct Workflows {
     /// A run invoked by, or that invoked, the picked one, shown in its place.
     pub other_run: Option<Id>,
     pub linked: Option<Reference>,
+    pub chat: Option<ThreadRef>,
     pub read: Option<Read>,
     /// The step picked in the run's timeline.
     pub step: Option<String>,
@@ -64,6 +65,7 @@ pub struct Server {
     subscription: Option<Subscription>,
     pub runs: Option<Runs>,
     pub tree: Vec<Node>,
+    pub peers: HashMap<EnvironmentId, String>,
     pub error: Option<String>,
     /// Counts the updates, so a run under way is read again with each.
     updates: u64,
@@ -116,13 +118,13 @@ impl Workflows {
 
     /// The run on screen, or whose steps the question on screen shows.
     pub fn shown_run(&self) -> Option<Id> {
-        if let Some(run) = &self.panel_run {
+        if let Some(run) = self.panel_run.as_ref().or(self.other_run.as_ref()) {
             return Some(run.clone());
         }
         let row = self.row()?;
         let asking = row.ask.as_ref().map(|ask| ask.question.run_id.clone());
         let own = || row.run.as_ref().map(|run| run.run_id.clone());
-        self.other_run.clone().or(asking).or_else(own)
+        asking.or_else(own)
     }
 
     pub fn detail(&self) -> Option<&Detail> {
@@ -137,6 +139,7 @@ impl Workflows {
 
     /// Closes what is open over the picked row.
     fn put_away(&mut self) {
+        self.chat = None;
         (self.run_open, self.other_run, self.linked) = (false, None, None);
         (self.step, self.armed) = (None, None);
     }
@@ -167,11 +170,13 @@ pub fn register(app: &mut App) {
     app.on::<Disconnected>(|app, _, Disconnected(environment)| {
         if let Some(server) = change(app).server.as_mut().filter(|s| s.id == *environment) {
             server.subscription = None;
+            server.peers.clear();
         }
     });
     app.on::<Navigate>(|app, _, Navigate(route)| {
         let views = app.get_mut::<Views>();
         if *route != Route::Page("workflows") {
+            views.page.chat = None;
             views.page.visit.end();
             if let Some(server) = views.page.server.as_mut() {
                 server.subscription = None;
@@ -264,6 +269,10 @@ pub fn follow(app: &mut App, tx: &mut Tx) {
     if !state(app).visit.is_on() && state(app).panel_run.is_none() {
         return;
     }
+    follow_visible(app, tx);
+}
+
+fn follow_visible(app: &mut App, tx: &mut Tx) {
     let Place::Runs(id) = place(app) else { return };
     crate::definitions::refresh(app, tx);
     let known = state(app).server.as_ref().filter(|server| server.id == id);
@@ -280,8 +289,33 @@ pub fn follow(app: &mut App, tx: &mut Tx) {
             subscription: None,
             runs: None,
             tree: Vec::new(),
+            peers: HashMap::new(),
             error: None,
             updates: 0,
+        });
+    }
+    if server::capability(app, &id, "peerLinks")
+        && server::config(app, &id)
+            .and_then(|config| config.get("managedPolicy"))
+            .is_none_or(|policy| policy["limits"]["linkedEnvironments"] != false)
+    {
+        let from = id.clone();
+        app.call(&id, "peerLinks.names", json!({}), move |app, tx, reply| {
+            let Some(server) = change(app).server.as_mut().filter(|s| s.id == from) else { return };
+            let links = reply.ok().and_then(|mut result| result.get_mut("links").map(Value::take));
+            server.peers = links
+                .as_ref()
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|link| {
+                    Some((
+                        EnvironmentId::from(link["environmentId"].as_str()?),
+                        link["label"].as_str()?.to_owned(),
+                    ))
+                })
+                .collect();
+            tx.instant();
         });
     }
     let payload = json!({ "changes": true });
@@ -319,6 +353,7 @@ pub fn follow(app: &mut App, tx: &mut Tx) {
 pub fn arrange(app: &mut App) {
     let list = change(app);
     let Some(runs) = list.server.as_ref().and_then(|server| server.runs.as_ref()) else { return };
+    let previous = list.shown_run();
     let open: HashSet<_> = runs.questions.iter().map(|asked| asked.key()).collect();
     // Coming from the runs, the rows are still runs, which are no question to keep.
     let is_question = |row: &&Row| row.ask.as_ref().is_some_and(|ask| ask.key == row.key);
@@ -366,6 +401,10 @@ pub fn arrange(app: &mut App) {
         list.other_run = None;
         list.run_open = false;
     }
+    // A live update can remove the selected row, or move its first question to another run.
+    if list.chat.is_some() && previous != list.shown_run() {
+        list.chat = None;
+    }
     read(app);
 }
 
@@ -408,6 +447,10 @@ fn read(app: &mut App) {
                     }
                     runs.with(&detail);
                     server.tree = runs.tree();
+                    // A link can be the only run on this machine outside the recent list.
+                    if list.panel_run.is_none() && !list.queue && list.rows.is_empty() {
+                        arrange(app);
+                    }
                 }
             }
             Ok(Err(error)) => read.error = Some(error.to_string()),
@@ -473,6 +516,7 @@ pub fn open_run(app: &mut App, tx: &mut Tx) {
 
 /// Shows a run by its id: one the picked run invoked, or was invoked by.
 pub fn show_run(app: &mut App, tx: &mut Tx, run: Id) {
+    change(app).chat = None;
     if state(app).panel_run.is_some()
         && let Some(environment) = state(app).asked.clone()
     {
@@ -501,9 +545,11 @@ pub fn open(app: &mut App, tx: &mut Tx, environment: &EnvironmentId, run: Id) {
     let list = change(app);
     (list.asked, list.queue, list.definitions) = (Some(environment.clone()), false, None);
     list.put_away();
-    list.reading = true;
-    follow(app, tx);
+    // A link from another page arrives before the workflows page mounts. Select the server
+    // now, so its first subscription does not clear the run we are about to show.
+    follow_visible(app, tx);
     let list = change(app);
+    list.reading = true;
     list.at = Some(format!("run:{run}"));
     list.other_run = Some(run);
     list.run_open = true;
@@ -514,6 +560,11 @@ pub fn open(app: &mut App, tx: &mut Tx, environment: &EnvironmentId, run: Id) {
 /// Closes the topmost thing that is open: the armed choice, a linked item, a run, the detail.
 pub fn back(app: &mut App, tx: &mut Tx) -> bool {
     let list = change(app);
+    if list.chat.take().is_some() {
+        tx.focus_when_shown(LIST, false);
+        tx.animated();
+        return true;
+    }
     if list.armed.take().is_none() && list.linked.take().is_none() {
         if list.other_run.take().is_some() {
             list.step = None;
@@ -535,27 +586,32 @@ pub fn back(app: &mut App, tx: &mut Tx) -> bool {
     true
 }
 
-/// Opens an issue or pull request over the run, or an agent's thread on its own page.
+/// Opens an issue or pull request over the run, or an agent's thread beside it.
 pub fn open_reference(app: &mut App, tx: &mut Tx, reference: &Reference) {
     if reference.what() == ReferenceKind::Thread {
-        let environment = reference.address["environmentId"].as_str().map(Id::from);
+        let environment = reference.address["environmentId"]
+            .as_str()
+            .map(EnvironmentId::from)
+            .or_else(|| state(app).server.as_ref().map(|server| server.id.clone()));
         let thread = reference.address["threadId"].as_str().map(Id::from);
-        if let Some(thread) = thread {
-            open_thread(app, tx, environment, thread);
+        if let (Some(environment), Some(thread)) = (environment, thread) {
+            open_thread(app, tx, ThreadRef { environment, thread });
         }
         return;
     }
     let list = change(app);
+    list.chat = None;
     let same = list.linked.as_ref().is_some_and(|open| open.same(reference));
     list.linked = (!same).then(|| reference.clone());
     tx.animated();
 }
 
-pub fn open_thread(app: &mut App, tx: &mut Tx, environment: Option<Id>, thread: Id) {
-    let here = state(app).server.as_ref().map(|server| server.id.clone());
-    if let Some(environment) = environment.map(|id| EnvironmentId::from(&*id)).or(here) {
-        app.emit(tx, Navigate(Route::Thread(ThreadRef { environment, thread })));
-    }
+pub fn open_thread(app: &mut App, tx: &mut Tx, target: ThreadRef) {
+    let list = change(app);
+    list.armed = None;
+    list.linked = None;
+    list.chat = (list.chat.as_ref() != Some(&target)).then_some(target);
+    tx.animated();
 }
 
 /// Picks a choice for the confirming Enter.
@@ -716,6 +772,62 @@ mod tests {
     use t3_core::intent::{OpenPanel, Panel};
 
     #[test]
+    fn a_live_list_update_cannot_leave_a_chat_beside_a_different_run() {
+        let mut app = App::default();
+        register(&mut app);
+        let list = change(&mut app);
+        let runs = |id: &str| {
+            Runs::apply(
+                None,
+                json!({
+                    "runs": [{"runId":id, "title":id, "workflow":"deploy", "status":"running",
+                        "startedAt":"2026-12-23T12:00:00Z","updatedAt":"2026-12-23T12:00:00Z"}],
+                    "questions":[]
+                }),
+            )
+        };
+        list.server = Some(Server {
+            id: "studio".into(),
+            subscription: None,
+            runs: runs("first"),
+            tree: Vec::new(),
+            peers: HashMap::new(),
+            error: None,
+            updates: 0,
+        });
+        arrange(&mut app);
+        let thread = ThreadRef { environment: "rack".into(), thread: "agent".into() };
+        open_thread(&mut app, &mut Tx::default(), thread);
+        arrange(&mut app);
+        assert!(state(&app).chat.is_some());
+        change(&mut app).server.as_mut().unwrap().runs = runs("next");
+        arrange(&mut app);
+        assert_eq!(state(&app).shown_run().as_deref(), Some("next"));
+        assert!(state(&app).chat.is_none());
+    }
+
+    #[test]
+    fn closing_the_chat_keeps_the_run_and_step() {
+        let mut app = App::default();
+        register(&mut app);
+        let mut tx = Tx::default();
+        let list = change(&mut app);
+        list.step = Some("review".to_owned());
+        list.other_run = Some("current".into());
+        list.reading = true;
+        app.route = Route::Page("workflows");
+        let target = ThreadRef { environment: "studio".into(), thread: "agent".into() };
+        open_thread(&mut app, &mut tx, target.clone());
+        assert_eq!(state(&app).chat.as_ref(), Some(&target));
+        assert_eq!(app.route, Route::Page("workflows"));
+        assert!(back(&mut app, &mut tx));
+        assert!(state(&app).chat.is_none());
+        assert_eq!(state(&app).other_run.as_deref(), Some("current"));
+        assert_eq!(state(&app).step.as_deref(), Some("review"));
+        assert!(state(&app).reading);
+    }
+
+    #[test]
     fn a_run_from_chat_keeps_the_thread_and_targets_the_originating_server() {
         let mut app = App::default();
         let thread = ThreadRef { environment: "laptop".into(), thread: "thread".into() };
@@ -727,5 +839,11 @@ mod tests {
         assert_eq!(app.route, Route::Thread(thread.clone()));
         let panel = Panel::WorkflowRun { environment: "studio".into(), run: "run".into() };
         assert_eq!(app.get::<(ThreadRef, Panel)>(), &(thread, panel));
+    }
+
+    #[test]
+    fn a_link_can_show_an_older_run_before_any_rows_arrive() {
+        let list = Workflows { other_run: Some("older".into()), ..Workflows::default() };
+        assert_eq!(list.shown_run().as_deref(), Some("older"));
     }
 }

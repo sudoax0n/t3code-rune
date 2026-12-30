@@ -94,8 +94,8 @@ pub fn keycaps(app: &App, keys: &str) -> El {
 /// The printed keys of a shortcut, in the way this system writes them.
 pub fn split_keys(keys: &str) -> Vec<String> {
     let mac = cfg!(target_os = "macos");
-    // A trailing plus is the plus key itself: "ctrl++".
-    let (keys, plus) = match keys.strip_suffix("++") {
+    // A trailing plus is the plus key itself: "ctrl++", or "⌘+" as a Mac label writes it.
+    let (keys, plus) = match keys.strip_suffix('+') {
         Some(rest) => (rest, true),
         None => (keys, false),
     };
@@ -166,10 +166,19 @@ pub fn status_line(app: &App, mark: Icon, label: impl Into<String>, tone: Tone) 
         .child(text(label.into()).font(font::SMALL).color(ink).truncate().shrink())
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(test)]
 mod tests {
     use super::split_keys;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_label_keeps_its_plus_key() {
+        assert_eq!(split_keys("⌘+"), ["⌘", "+"]);
+        assert_eq!(split_keys("ctrl++"), ["⌃", "+"]);
+        assert_eq!(split_keys("mod+shift+k"), ["⌘", "⇧", "K"]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn shortcuts_split_into_printed_keys() {
         assert_eq!(split_keys("mod+shift+k"), ["Ctrl", "Shift", "K"]);

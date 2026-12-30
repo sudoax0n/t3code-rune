@@ -13,7 +13,7 @@ use t3_ui::{Toast, toast};
 use crate::item::{Button, Item, Lead};
 use crate::new_thread::{failed, new_thread};
 use crate::state::{Page, Purpose, begin, close, finish, palette, palette_mut, push, refresh};
-use crate::{add_project, browse, paths};
+use crate::{add_project, paths};
 
 #[derive(Debug, PartialEq)]
 pub struct Host {
@@ -204,7 +204,6 @@ fn choose_folder(
     let base = paths::first(&settings.add_project_base_directory);
     let typed = if folder.is_empty() { base } else { paths::join(&base, &folder) };
     let clone = CloneOf { remote, repository, folder };
-    browse::forget(app);
     push(app, tx, Page::Folder(environment.clone(), Purpose::Clone(clone)), &typed);
 }
 

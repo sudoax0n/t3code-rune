@@ -17,5 +17,8 @@ if [[ $platform == windows ]]; then
     export ARCH=x64 BINARY="$PWD/target/x86_64-pc-windows-msvc/release/t3code"
   fi
   BINARY+=.exe
+elif [[ $platform == macos && ${TARGET_CPU:-$ARCH} != "$ARCH" ]]; then
+  [[ $TARGET_CPU == x64 ]] || { echo "only Intel Macs are cross-compiled" >&2; exit 1; }
+  export ARCH=x64 BINARY="$PWD/target/x86_64-apple-darwin/release/t3code"
 fi
 bash "packaging/$platform/build.sh"

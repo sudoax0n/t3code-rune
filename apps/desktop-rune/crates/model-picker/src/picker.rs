@@ -24,8 +24,11 @@ use crate::{effort, rail};
 
 pub const SEARCH: &str = "model-picker-search";
 const HEIGHT: f32 = 346.0;
-const LIST_WIDTH: f32 = 360.0;
-const EFFORT_WIDTH: f32 = 192.0;
+const LIST_WIDTH: f32 = 440.0;
+const MIN_LIST_WIDTH: f32 = 360.0;
+/// FloatingPlacement leaves 8 points on either side of the popup.
+const MARGINS: f32 = 16.0;
+const EFFORT_WIDTH: f32 = 160.0;
 /// The search row and the heading of the levels beside it share one rule.
 pub const HEAD: f32 = 42.0;
 
@@ -54,6 +57,7 @@ pub type OnChange = Rc<dyn Fn(&mut App, &mut Tx, Change)>;
 #[derive(Default)]
 pub struct Picker {
     pub query: TextEdit,
+    pub focus_effort: bool,
     /// None until a tab is picked, which means the one that fits the selection.
     pub tab: Option<Tab>,
     /// The row the arrow keys are on.
@@ -177,6 +181,11 @@ pub fn popup(app: &App, subject: &Subject, anchor: &str, extra: impl FnOnce() ->
 fn content(app: &App, subject: &Subject, extra: Option<El>) -> El {
     let c = &app.colors;
     let picker = &app.get::<State>().picker;
+    // Keep the same geometry for every query, including empty results.
+    let available = (rune::memo::window_width().unwrap_or(f32::INFINITY) - MARGINS).max(0.0);
+    let stacked = available < MIN_LIST_WIDTH + EFFORT_WIDTH;
+    let width = available.min(if stacked { LIST_WIDTH } else { LIST_WIDTH + EFFORT_WIDTH });
+    let list_width = if stacked { width } else { width - EFFORT_WIDTH };
     let query = picker.query.text.trim();
     let tab = picker.tab.clone().unwrap_or_else(|| subject.first_tab());
     let rows: Rc<[Row]> = rows::build(app, subject, &tab, query, &picker.turned).into();
@@ -191,7 +200,7 @@ fn content(app: &App, subject: &Subject, extra: Option<El>) -> El {
         rows: rows.clone(),
         tabs: [Tab::Favorites].into_iter().chain(tabs).collect(),
         tab: tab.clone(),
-        levels: effort::levels(app, subject),
+        levels: effort::levels(app, subject, stacked),
         change: subject.change.clone(),
     };
     picker.live.replace(Some(Rc::new(live)));
@@ -202,7 +211,16 @@ fn content(app: &App, subject: &Subject, extra: Option<El>) -> El {
         .autofocus()
         .active_descendant(at.clone())
         .on_edit(|app: &mut App| &mut app.get_mut::<State>().picker.query)
-        .on_change(|app: &mut App, _: &mut Tx| app.get_mut::<State>().picker.at = None)
+        .on_change(|app: &mut App, tx: &mut Tx| {
+            app.get_mut::<State>().picker.at = None;
+            tx.scroll_to(rows::SEARCH_LIST, 0.0, 0.0);
+        })
+        .on_action(|app: &mut App, tx| {
+            let picker = &mut app.get_mut::<State>().picker;
+            picker.query.clear();
+            picker.at = None;
+            tx.focus(SEARCH, false);
+        })
         .on_key_preview(search_key)
         .build(&app.kit)
         .key(SEARCH);
@@ -219,18 +237,31 @@ fn content(app: &App, subject: &Subject, extra: Option<El>) -> El {
                 .border_sides([0.0, 0.0, 1.0, 0.0], c.hairline)
                 .child(search),
         )
-        .child(rows::list(app, subject, &tab, query, rows, at));
-    let rail = (query.is_empty() && !entries.is_empty()).then(|| rail::view(app, subject, &tab));
-    let models = row().w(LIST_WIDTH).h_full().children(rail).child(list);
-    let levels = col()
-        .w(EFFORT_WIDTH)
-        .h_full()
-        .border_sides([0.0, 0.0, 0.0, 1.0], c.hairline)
-        .child(effort::column(app, subject));
+        .child(rows::list(app, subject, &tab, query, rows, at, list_width < LIST_WIDTH));
+    let rail =
+        (!entries.is_empty()).then(|| rail::view(app, subject, query.is_empty().then_some(&tab)));
+    let models = row().children(rail).child(list);
+    let mut levels = effort::column(app, subject, stacked);
+    if picker.focus_effort {
+        levels = levels.on_mount(|app: &mut App, tx| {
+            app.get_mut::<State>().picker.focus_effort = false;
+            focus_levels(app, tx);
+        });
+    }
     let footer = effort::footer(app, subject, extra);
     // In a low window the lists give way and the footer stays.
-    let lists = row().h(HEIGHT).min_h(0.0).shrink().child(models).child(levels);
+    let lists = if stacked {
+        col()
+            .child(models.grow(1.0).h(0.0).w_full())
+            .child(levels.max_h(112.0).border_sides([1.0, 0.0, 0.0, 0.0], c.hairline))
+    } else {
+        row()
+            .child(models.w(list_width).h_full())
+            .child(levels.w(EFFORT_WIDTH).h_full().border_sides([0.0, 0.0, 0.0, 1.0], c.hairline))
+    };
+    let lists = lists.w_full().h(HEIGHT).min_h(0.0).shrink();
     col()
+        .w(width)
         .min_h(0.0)
         .shrink()
         .clip_rounded(12.0)
@@ -270,6 +301,7 @@ pub fn toggle(app: &mut App, tx: &mut Tx, key: &str, environment: &str) {
     }
     let picker = &mut app.get_mut::<State>().picker;
     picker.query = TextEdit::default();
+    picker.focus_effort = false;
     picker.tab = None;
     picker.at = None;
     picker.turned.clear();
@@ -438,7 +470,27 @@ fn thread_on_screen(app: &App, tx: &Tx) -> Option<ThreadRef> {
     if app.route == Route::Home { app.get::<State>().picker.thread.borrow().clone() } else { None }
 }
 
+fn step_effort(app: &mut App, tx: &mut Tx, up: bool) {
+    if tx.key_repeat() {
+        return;
+    }
+    let Some(thread) = thread_on_screen(app, tx) else { return };
+    let now = crate::choice::Situation::of(app, &thread);
+    let Some(instance) = now.shown.instance.as_deref() else { return };
+    let Some(controls) =
+        crate::choice::shown_controls(&now.catalog, instance, &now.shown.model, &now.shown.options)
+    else {
+        return;
+    };
+    if let Some(options) = crate::options::step_effort(&controls, now.ultrathink, up) {
+        let strips_prefix = now.ultrathink.applies(&controls);
+        crate::choice::pick_options(app, tx, &thread, options, strips_prefix);
+    }
+}
+
 pub fn register(app: &mut App) {
+    app.command("composer.increaseEffort", |app, tx| step_effort(app, tx, true));
+    app.command("composer.decreaseEffort", |app, tx| step_effort(app, tx, false));
     keys::when(app, "modelPickerOpen", |app, _| is_open(app));
     app.command("modelPicker.toggle", |app, tx| {
         if let Some(thread) = thread_on_screen(app, tx) {

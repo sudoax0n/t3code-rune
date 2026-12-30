@@ -17,6 +17,7 @@ mod actions;
 mod checkout;
 mod draft;
 mod logic;
+mod mismatch;
 mod picker;
 mod place;
 mod pull_request;
@@ -32,27 +33,49 @@ use t3_store::{Id, ShellChanged};
 pub use draft::{
     Balancing, Draft, DraftMoved, Machine, Mode, PullRequestCheckout, balance_draft,
     balanced_machines, begin_draft, draft, end_draft, is_finding_base, is_same_repository,
-    keep_machine_while, launches, move_draft, show_balancing, start_beside, start_like, workspace,
+    keep_machine_while, keep_project_while, launches, move_draft, move_draft_to_clone,
+    show_balancing, start_beside, start_in_project, start_like, workspace,
 };
-pub use place::project_folder;
+pub use mismatch::branch_notice;
+pub use place::{machines_to_add, project_folder};
 pub use pull_request::open_pull_request_checkout;
+pub use rows::pending_machine;
 pub use toolbar::toolbar;
+
+/// Hold a subscription while the hover card is mounted, sharing it with the toolbar.
+pub fn watch_checkout<'a>(
+    app: &'a App,
+    environment: &EnvironmentId,
+    cwd: &str,
+) -> Option<(rune::El, Option<&'a str>)> {
+    app.try_get::<Branches>()?;
+    if !app.environments.contains_key(environment) {
+        return None;
+    }
+    let branch = checkout::status(app, environment, cwd)
+        .filter(|status| status.is_repo)
+        .and_then(|status| status.branch.as_deref())
+        .filter(|name| !name.is_empty());
+    Some((toolbar::watch(environment, cwd), branch))
+}
 
 #[derive(Default)]
 pub(crate) struct Branches {
     pub drafts: HashMap<ThreadRef, Draft>,
     pub checkouts: HashMap<(EnvironmentId, String), checkout::Checkout>,
     pub repositories: HashMap<(EnvironmentId, Id), Vec<repositories::Repository>>,
+    pub notices: mismatch::Notices,
     /// Branches shown before the checkout reports them.
     pub holds: HashMap<ThreadRef, actions::Hold>,
     /// The latest pick of each thread. An older one still being confirmed gives way.
     pub picks: HashMap<ThreadRef, u64>,
-    /// The pick of "No project" that waits for its folder. Any newer pick takes its place.
-    pub making_scratch: Option<u64>,
+    /// Drafts waiting for the target machine to list its "No project" folder.
+    pub making_scratch: HashMap<ThreadRef, rows::ScratchPick>,
     pub tickets: u64,
     /// Drafts whose base branch is being looked for on the machine they moved to.
     pub carrying: HashSet<ThreadRef>,
     pub balancing: HashMap<ThreadRef, Balancing>,
+    pub keeps_project: Option<fn(&App, &ThreadRef) -> bool>,
     pub keeps_machine: Option<fn(&App, &ThreadRef) -> bool>,
     pub picker: picker::Picker,
     /// The thread whose toolbar is drawn. The home page has no thread in its route.
@@ -67,6 +90,12 @@ impl Branches {
         self.tickets += 1;
         self.tickets
     }
+}
+
+/// What the branch toolbar has learned about this checkout. Unknown until status arrives.
+pub fn is_git_repo(app: &App, thread: &ThreadRef) -> Option<bool> {
+    let (_, cwd) = project_folder(app, thread)?;
+    checkout::is_repo(app, &thread.environment, cwd)
 }
 
 /// A project's folder has its repository now, so what was known of it is out of date.
@@ -86,10 +115,12 @@ pub fn register(app: &mut App) {
     app.on::<ShellChanged>(|app, tx, ShellChanged(environment)| {
         draft::retire(app, tx, environment);
         actions::prune_holds(app);
+        rows::scratch_listed(app, tx, environment);
     });
     app.command("composer.workspace", |app, tx| picker::open(app, tx, picker::Column::Project));
     app.command("composer.branch", |app, tx| picker::open(app, tx, picker::Column::Branch));
     app.command("composer.host", |app, tx| picker::open(app, tx, picker::Column::Machine));
+    app.command("composer.cycleHost", rows::cycle_host);
     app.command("composer.toggleWorktree", actions::toggle_worktree);
     app.command("composer.previousWorktree", actions::use_previous_worktree);
 }

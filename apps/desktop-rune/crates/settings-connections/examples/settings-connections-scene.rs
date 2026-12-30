@@ -1,6 +1,6 @@
 //! One page on a throwaway server, with a few clients and links to show:
 //! `PAGE=access scripts/test-server.sh <this example> --realtime --at 5 --snap out.png`.
-//! `OTHER_URL` and `OTHER_TOKEN` name a second throwaway server to pair with, `OTHER_ROUTE` is one
+//! `OTHER_URL` and `OTHER_TOKEN` name a second server, `LAST_URL` and `LAST_TOKEN` a third. `OTHER_ROUTE` is one
 //! more address of it, `EMPTY=1` leaves
 //! the first as it starts, and `PRETEND=1` shares links on a
 //! made-up network address once they are made.
@@ -56,11 +56,15 @@ fn setup(app: &mut App) {
     if std::env::var_os("PRETEND").is_some() {
         pretend(app);
     }
-    if let Some((url, token)) = named("OTHER_URL", "OTHER_TOKEN") {
+    for (peer, route) in [
+        (named("OTHER_URL", "OTHER_TOKEN"), std::env::var("OTHER_ROUTE").ok()),
+        (named("LAST_URL", "LAST_TOKEN"), None),
+    ] {
+        let Some((url, token)) = peer else { continue };
         let session = Session::sign_in(&url, &token).expect("signs in to the other server");
         let code = invite(&url, &session.access_token, json!({ "label": "Desktop app" }));
         let target = t3_backend::PairingTarget::from_host(&url, &code).expect("an address");
-        let route = std::env::var("OTHER_ROUTE").ok().map(|route| {
+        let route = route.map(|route| {
             let code = invite(&url, &session.access_token, json!({ "label": "Desktop app" }));
             t3_backend::PairingTarget::from_host(&route, &code).expect("an address")
         });
@@ -91,13 +95,13 @@ fn cloud(app: &mut App) {
 /// Shows the first server as if it answered on the network. The address is one of those set aside
 /// for examples, which lead nowhere, so whatever is sent after this reaches nobody.
 fn pretend(app: &App) {
-    const ADDRESS: &str = "http://192.0.2.20:8080";
+    const ADDRESS: &str = "http://192.0.2.20:808";
     let handle = app.handle.clone().expect("a running app");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(12));
         handle.update(move |app: &mut App, tx| {
-            for environment in app.environments.values_mut() {
-                environment.http_base = ADDRESS.to_owned();
+            for (i, environment) in app.environments.values_mut().enumerate() {
+                environment.http_base = format!("{ADDRESS}{}", i);
             }
             tx.animated();
         });

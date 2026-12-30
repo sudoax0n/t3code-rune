@@ -511,6 +511,10 @@ fn close(app: &mut App, tx: &mut Tx, over: impl Fn(&Shown) -> bool) {
     }
 }
 
+pub fn disconnected(app: &mut App, tx: &mut Tx, environment: &EnvironmentId) {
+    close(app, tx, |shown| shown.news.at.environment == *environment);
+}
+
 /// Takes down what was answered elsewhere.
 pub fn review(app: &mut App, tx: &mut Tx) {
     let over: Vec<String> = bots(app)
@@ -530,15 +534,32 @@ pub fn opened(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
     close(app, tx, |shown| shown.news.is_about(thread));
 }
 
+/// A request from a watched session follows the project of the thread it opens.
+pub fn close_hidden(app: &mut App, tx: &mut Tx, scope: &t3_sidebar_chrome::Scope) {
+    let Some(bots) = app.try_get::<data::Bots>() else { return };
+    let hidden: Vec<_> = bots
+        .shown
+        .iter()
+        .filter(|shown| !scope.contains_thread(app, &shown.news.opens(app)))
+        .map(|shown| shown.toast.clone())
+        .collect();
+    if !hidden.is_empty() {
+        close(app, tx, |shown| hidden.contains(&shown.toast));
+    }
+}
+
 /// Closes every notice, for when they are turned off.
 pub fn close_all(app: &mut App, tx: &mut Tx) {
     close(app, tx, |_| true);
 }
 
 /// Whether a notice in the window asks this already.
-pub fn is_asking(app: &App, request: &str) -> bool {
+pub fn is_asking(app: &App, thread: &ThreadRef, request: &str) -> bool {
     let shown = app.try_get::<data::Bots>().into_iter().flat_map(|bots| &bots.shown);
-    let mut asking = shown.filter(|shown| shown.news.request.as_deref() == Some(request));
+    let mut asking = shown.filter(|shown| {
+        shown.news.asked_in.as_ref() == Some(thread)
+            && shown.news.request.as_deref() == Some(request)
+    });
     asking.any(|shown| is_toast_shown(app, &shown.toast))
 }
 

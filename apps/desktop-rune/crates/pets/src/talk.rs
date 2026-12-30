@@ -9,10 +9,11 @@ use serde_json::{Map, json};
 use t3_core::{App, Route, RpcError, intent};
 use t3_prefs::{client, t, ui_state};
 use t3_settings_system::voice::{self as mic, Phase};
-use t3_store::{Answers, NewMessage, Timestamp, answer_questions, send_message};
+use t3_store::{Answers, NewMessage, Timestamp, answer_questions};
 
 use crate::bots::{self, Entry};
 use crate::publisher::{self, Publisher};
+use crate::screen;
 use crate::snapshot::{Action, Asked, Voice};
 use crate::wire::{Bot, Notice};
 
@@ -29,6 +30,14 @@ pub struct Talk {
     /// The words of the recording under way, and the bot they are for.
     heard: String,
     to: String,
+}
+
+/// The overlay can disappear during recording or transcription without a pointer release.
+pub fn reset(app: &mut App) {
+    if mic::busy(app, OWNER) || mic::error(app, OWNER).is_some() {
+        mic::cancel(app);
+    }
+    *app.get_mut::<Talk>() = Talk::default();
 }
 
 pub fn voice(app: &App) -> Voice {
@@ -58,9 +67,27 @@ fn find(app: &App, key: &str) -> Option<Entry> {
 }
 
 pub fn act(app: &mut App, tx: &mut Tx, action: Action) {
+    if matches!(
+        action,
+        Action::Click
+            | Action::BriefSeen
+            | Action::Open(_)
+            | Action::Talk
+            | Action::Switch(_)
+            | Action::Hide
+    ) {
+        let stopped = publisher::stop_speaking(app);
+        if stopped && action == Action::Click {
+            return;
+        }
+    }
     match action {
+        Action::Click => publisher::click(app),
         Action::Hide => hide(app, tx),
-        Action::Quit => tx.request_quit(),
+        Action::Quit => {
+            screen::stop(app);
+            tx.request_quit();
+        }
         Action::Switch(key) => {
             if mic::busy(app, OWNER) {
                 mic::cancel(app);
@@ -74,22 +101,34 @@ pub fn act(app: &mut App, tx: &mut Tx, action: Action) {
         Action::Open(key) => {
             if let Some(entry) = find(app, &key) {
                 app.emit(tx, intent::Navigate(Route::Thread(entry.thread())));
-                tx.focus_window("main");
+                if let Some(handle) = &app.handle {
+                    handle.open();
+                }
             }
         }
         Action::Reply { to, text } => {
             clear(app);
-            send(app, tx, &to, text);
+            send(app, tx, &to, text, false);
         }
         Action::AnswerCard { of, card, approve } => {
             clear(app);
             answer_card(app, &of, &card, approve);
+        }
+        Action::Look(request) => screen::look(app, request),
+        Action::Watch(request) => screen::start(app, request),
+        Action::StopWatching => screen::stop(app),
+        Action::ScreenSettings => {
+            app.emit(tx, intent::Navigate(Route::Settings("pet")));
+            if let Some(handle) = &app.handle {
+                handle.open();
+            }
         }
         Action::DismissCall(id) => app.get_mut::<Publisher>().dismissed_call = Some(id),
         Action::BriefSeen => publisher::brief_seen(app),
         Action::Talk => listen(app, tx),
         Action::StopTalking => stop(app, tx),
         Action::CancelTalking => {
+            screen::cancel_voice(app);
             if mic::busy(app, OWNER) {
                 mic::cancel(app);
             }
@@ -101,22 +140,19 @@ pub fn act(app: &mut App, tx: &mut Tx, action: Action) {
 
 /// A bot that watches the screen for a hidden pet would have nobody to tell.
 fn hide(app: &mut App, tx: &mut Tx) {
-    let shown = publisher::master(app, &bots::entries(app));
-    if let Some(entry) = shown.filter(|entry| entry.bot.screen_watch.is_some()) {
-        let payload = json!({ "botId": entry.bot.id, "on": false });
-        app.call(&entry.environment, "bots.setScreenWatch", payload, |_, _, _| {});
-    }
+    screen::stop(app);
     client::update(app, tx, |settings| settings.desktop_pets_enabled = false);
 }
 
 fn clear(app: &mut App) {
+    screen::cancel_voice(app);
     app.get_mut::<Talk>().error = None;
     if mic::error(app, OWNER).is_some() {
         mic::cancel(app);
     }
 }
 
-fn fail(app: &mut App, message: String) {
+pub fn fail(app: &mut App, message: String) {
     app.get_mut::<Talk>().error = Some(message);
 }
 
@@ -152,8 +188,13 @@ fn listen(app: &mut App, tx: &mut Tx) {
         let message = t(app, "Set up voice input in Settings first.", &[]);
         fail(app, message);
         app.emit(tx, intent::Navigate(Route::Settings("voice")));
-        tx.focus_window("main");
+        if let Some(handle) = &app.handle {
+            handle.open();
+        }
         return;
+    }
+    if voice(app) == Voice::Listening {
+        screen::listen(app, &entry.key());
     }
     follow_recording(app, voice(app));
 }
@@ -169,6 +210,9 @@ fn follow_recording(app: &App, before: Voice) {
         }
         if busy {
             follow_recording(app, now);
+        } else {
+            // A permission refusal or failed transcription has no submit callback.
+            screen::cancel_voice(app);
         }
     });
 }
@@ -186,7 +230,7 @@ fn stop(app: &mut App, tx: &mut Tx) {
                 missed(app);
             } else {
                 talk.transcript = Some(text.clone());
-                send(app, tx, &to, text);
+                send(app, tx, &to, text, true);
             }
             publisher::refresh(app, tx);
         }),
@@ -195,23 +239,30 @@ fn stop(app: &mut App, tx: &mut Tx) {
 }
 
 fn missed(app: &mut App) {
+    screen::cancel_voice(app);
     let message = t(app, "I didn't catch that. Hold me and try again.", &[]);
     fail(app, message);
 }
 
 /// Sends the person's words: as the answer when the bot waits on one, else as a message.
-fn send(app: &mut App, tx: &mut Tx, to: &str, text: String) {
+fn send(app: &mut App, tx: &mut Tx, to: &str, text: String, spoken: bool) {
     let Some(entry) = find(app, to) else {
         let message = t(app, "Could not send your message.", &[]);
         return fail(app, message);
     };
-    let after = publisher::newest_line(app, to);
+    let after = entry.bot.last_reply.as_ref().map(|reply| reply.at);
     let talk = app.get_mut::<Talk>();
-    talk.asked = Some(Asked { key: to.to_owned(), after, at: Timestamp(tx.unix_ms()) });
+    let asked = Asked { key: to.to_owned(), after, at: Timestamp(tx.unix_ms()), spoken };
+    talk.asked = Some(asked.clone());
     talk.sending = true;
-    let done = |app: &mut App, tx: &mut Tx, result: Result<(), RpcError>| {
-        app.get_mut::<Talk>().sending = false;
+    let done = move |app: &mut App, tx: &mut Tx, result: Result<(), RpcError>| {
+        let talk = app.get_mut::<Talk>();
+        if !talk.asked.as_ref().is_some_and(|it| it.key == asked.key && it.at == asked.at) {
+            return;
+        }
+        talk.sending = false;
         if result.is_err() {
+            talk.asked = None;
             let message = t(app, "Could not send your message.", &[]);
             fail(app, message);
         }
@@ -221,13 +272,14 @@ fn send(app: &mut App, tx: &mut Tx, to: &str, text: String) {
         question(&entry.bot).and_then(|it| Some((it.request_id.clone()?, it.question_id.clone()?)));
     let thread = entry.thread();
     if let Some((request, question)) = ask {
+        screen::cancel_voice(app);
         let answers = Map::from_iter([(question.to_string(), text.into())]);
         let answers = Answers { answers, ..Answers::default() };
         answer_questions(app, tx, &thread, &request, answers, done);
     } else {
         let context = json!({ "version": 1, "records": [], "source": "desktop-pet" });
         let message = NewMessage { context: Some(context), ..NewMessage::text(text) };
-        send_message(app, tx, &thread, message, done);
+        screen::send(app, tx, &entry, message, done);
     }
 }
 

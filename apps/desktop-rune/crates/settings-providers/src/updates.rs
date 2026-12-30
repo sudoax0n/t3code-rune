@@ -1,5 +1,7 @@
 //! Checking providers again and installing newer versions of them.
 
+pub mod review;
+
 use std::collections::{HashMap, HashSet};
 
 use rune::{El, Tx, col, el, row, text};
@@ -20,6 +22,7 @@ pub struct Updates {
     refreshing: HashSet<EnvironmentId>,
     /// When a person last asked for a check that the server answered.
     refreshed: HashMap<EnvironmentId, i64>,
+    review: review::Review,
     all: Option<Batch>,
     /// By machine, for a run that updates more than providers.
     by_machine: HashMap<EnvironmentId, Batch>,
@@ -63,43 +66,47 @@ pub struct MachineUpdated {
     pub failures: Vec<String>,
 }
 
-pub fn refresh(app: &mut App, env: &EnvironmentId) {
+fn can_manage(app: &App, env: &str) -> bool {
+    t3_settings_connections::permission(app, env, "providers:manage") == Some(true)
+}
+
+fn refresh(app: &mut App, env: &EnvironmentId, reload_secrets: bool) {
     if !app.get_mut::<Updates>().refreshing.insert(env.clone()) {
         return;
     }
     let asked = env.clone();
-    let payload = json!({ "refreshModels": true, "reloadSecrets": true });
+    let mut payload = json!({ "refreshModels": true });
+    if reload_secrets {
+        payload["reloadSecrets"] = true.into();
+    }
     app.call(env, "server.refreshProviders", payload, move |app, tx, reply| {
         let updates = app.get_mut::<Updates>();
-        updates.refreshing.remove(&asked);
-        if let Err(error) = reply {
+        if !updates.refreshing.remove(&asked) {
+            return;
+        }
+        if reply.is_ok() {
+            updates.refreshed.insert(asked.clone(), now_ms());
+        }
+        if t3_ui::is_open(app, review::KEY) {
+            review::checked(app, asked, reply);
+        } else if reload_secrets && let Err(error) = reply {
             toast(
                 app,
                 tx,
                 Toast::error(t!(app, "Could not refresh providers")).description(error.to_string()),
             );
-        } else {
-            updates.refreshed.insert(asked, now_ms());
         }
+        tx.animated();
     });
 }
 
-/// Has every connected server look for newer providers again, without a notice when one cannot.
+/// Ask each connected server where we can manage providers for a fresh version check.
 pub fn check_all(app: &mut App, tx: &mut Tx) {
     let connected: Vec<EnvironmentId> = app.environments.keys().cloned().collect();
     for env in connected {
-        if !app.get_mut::<Updates>().refreshing.insert(env.clone()) {
-            continue;
+        if can_manage(app, &env) {
+            refresh(app, &env, false);
         }
-        let payload = json!({ "refreshModels": true });
-        app.call(&env.clone(), "server.refreshProviders", payload, move |app, tx, reply| {
-            let updates = app.get_mut::<Updates>();
-            updates.refreshing.remove(&env);
-            if reply.is_ok() {
-                updates.refreshed.insert(env, now_ms());
-            }
-            tx.animated();
-        });
     }
     tx.animated();
 }
@@ -112,6 +119,7 @@ pub fn is_checking(app: &App) -> bool {
 pub fn forget(app: &mut App, env: &EnvironmentId) {
     let updates = app.get_mut::<Updates>();
     updates.refreshing.remove(env);
+    updates.review.checks.remove(env);
     updates.running.retain(|target| target.env != *env);
 }
 
@@ -121,7 +129,7 @@ pub fn checked_at(app: &App, env: &str) -> Option<i64> {
     reported.chain(app.get::<Updates>().refreshed.get(env).copied()).max()
 }
 
-pub fn refresh_button(app: &App, env: &EnvironmentId) -> El {
+pub fn refresh_button(app: &App, env: &EnvironmentId, compact: bool) -> El {
     let refreshing = app.get::<Updates>().refreshing.contains(env);
     let tip = t!(app, "Refresh provider status");
     let label = if refreshing {
@@ -132,14 +140,18 @@ pub fn refresh_button(app: &App, env: &EnvironmentId) -> El {
         tip.clone()
     };
     let to = env.clone();
-    Button::new(label)
+    let button = if compact {
+        Button::icon(Icon::RefreshCw, tip.clone())
+    } else {
+        Button::new(label).lead(Icon::RefreshCw)
+    };
+    button
         .key("providers-refresh")
         .size(ButtonSize::Xs)
         .kind(ButtonKind::GhostMuted)
-        .lead(Icon::RefreshCw)
         .tooltip(tip)
         .disabled(refreshing)
-        .on_press(move |app, _| refresh(app, &to))
+        .on_press(move |app, _| refresh(app, &to, true))
         .build(app)
 }
 
@@ -158,12 +170,11 @@ pub fn progress(app: &App, target: &Target, provider: &ServerProvider) -> Option
 }
 
 fn run(app: &mut App, target: &Target, driver: &str, version: Option<&str>) {
-    if !app.get_mut::<Updates>().running.insert(target.clone()) {
+    if !can_manage(app, &target.env) || app.get::<Updates>().running.contains(target) {
         return;
     }
-    let (to, name) = (target.clone(), driver_label(driver).to_owned());
+    let name = driver_label(driver).to_owned();
     ask(app, target, driver, version, move |app, tx, reply| {
-        app.get_mut::<Updates>().running.remove(&to);
         if let Err(why) = reply {
             let title = t!(app, "Could not update {provider}", provider = name);
             toast(app, tx, Toast::error(title).description(why.to_string()));
@@ -172,7 +183,7 @@ fn run(app: &mut App, target: &Target, driver: &str, version: Option<&str>) {
 }
 
 fn ask(
-    app: &App,
+    app: &mut App,
     target: &Target,
     driver: &str,
     version: Option<&str>,
@@ -182,7 +193,12 @@ fn ask(
     if let Some(version) = version {
         payload["targetVersion"] = version.into();
     }
-    app.call(&target.env, "server.updateProvider", payload, reply);
+    app.get_mut::<Updates>().running.insert(target.clone());
+    let to = target.clone();
+    app.call(&target.env, "server.updateProvider", payload, move |app, tx, result| {
+        app.get_mut::<Updates>().running.remove(&to);
+        reply(app, tx, result);
+    });
 }
 
 /// The button that installs what an advisory asks for.
@@ -193,7 +209,7 @@ pub fn action(
     advisory: &Advisory,
     place: &str,
 ) -> Option<El> {
-    if !advisory.runnable {
+    if !advisory.runnable || !can_manage(app, &target.env) {
         return None;
     }
     let running = is_running(app, target, provider);
@@ -298,20 +314,19 @@ pub fn advisory_mark(
 
 /// The providers of an environment that "Update all" can bring up to date, one per driver.
 fn updatable(providers: &[ServerProvider]) -> Vec<&ServerProvider> {
-    let text = |p: &ServerProvider, part: &str, key: &str| {
-        Some(p.rest.get(part)?.get(key)?.as_str()?.to_owned())
-    };
-    let is_behind = |p: &&ServerProvider| {
-        let latest = text(p, "compatibilityAdvisory", "latestVersionStatus");
-        p.enabled
-            && !matches!(latest.as_deref(), Some("broken" | "unsupported"))
-            && text(p, "versionAdvisory", "status").as_deref() == Some("behind_latest")
-            && text(p, "versionAdvisory", "latestVersion").is_some()
-    };
-    let can_update = |p: &&ServerProvider| {
-        p.rest.get("versionAdvisory").and_then(|a| a.get("canUpdate")) == Some(&Value::Bool(true))
-    };
-    let behind: Vec<&ServerProvider> = providers.iter().filter(is_behind).collect();
+    let behind: Vec<_> = providers
+        .iter()
+        .filter(|p| {
+            let Some(release) = p.rest.get("versionAdvisory") else { return false };
+            let latest =
+                p.rest.get("compatibilityAdvisory").and_then(|a| a["latestVersionStatus"].as_str());
+            p.enabled
+                && p.installed
+                && !matches!(latest, Some("broken" | "unsupported"))
+                && release["status"] == "behind_latest"
+                && release["latestVersion"].as_str().is_some_and(|v| !v.trim().is_empty())
+        })
+        .collect();
     let mut chosen: Vec<&ServerProvider> = Vec::new();
     for &provider in &behind {
         match chosen.iter_mut().find(|other| other.driver == provider.driver) {
@@ -322,70 +337,47 @@ fn updatable(providers: &[ServerProvider]) -> Vec<&ServerProvider> {
         }
     }
     chosen.retain(|provider| {
-        let same = || behind.iter().copied().filter(|other| other.driver == provider.driver);
-        let commands: HashSet<_> =
-            same().map(|p| text(p, "versionAdvisory", "updateCommand")).collect();
         // A driver installed in two ways needs two updates, so it is left to its own button.
-        same().all(|p| can_update(&p))
-            && commands.len() == 1
-            && !matches!(update_state(provider), UpdateState::Running(_))
+        let command = &provider.rest["versionAdvisory"]["updateCommand"];
+        behind.iter().filter(|p| p.driver == provider.driver).all(|p| {
+            let release = &p.rest["versionAdvisory"];
+            release["canUpdate"] == true
+                && release["checkFailed"] != true
+                && release["updateCommand"] == *command
+                && !matches!(update_state(p), UpdateState::Running(_))
+        })
     });
     chosen
 }
 
-type Machine = (EnvironmentId, String, Vec<(Target, String)>);
-
-fn machines(app: &App) -> Vec<Machine> {
-    let mut machines: Vec<_> = app
-        .environments
-        .iter()
-        .filter_map(|(id, environment)| {
-            let found: Vec<(Target, String)> = updatable(server::providers(app, id))
-                .into_iter()
-                .map(|p| (Target::new(id, &p.instance_id), p.driver.clone()))
-                .collect();
-            (!found.is_empty()).then(|| (id.clone(), environment.label.clone(), found))
-        })
-        .collect();
-    machines.sort_by(|a, b| a.1.cmp(&b.1));
-    machines
-}
-
-pub fn update_all_button(app: &App) -> Option<El> {
-    let running = app.get::<Updates>().all.is_some();
-    let machines = machines(app);
-    if machines.is_empty() && !running {
-        return None;
+fn available<'a>(app: &'a App, env: &str) -> Vec<&'a ServerProvider> {
+    let Some((env, _)) = app.environments.get_key_value(env) else { return Vec::new() };
+    if !can_manage(app, env) {
+        return Vec::new();
     }
-    let lines = machines.iter().map(|(_, label, found)| {
-        let names: Vec<&str> = found.iter().map(|(_, driver)| driver_label(driver)).collect();
-        format!("{label}: {}", names.join(", "))
-    });
-    let tip = lines.collect::<Vec<_>>().join("\n");
-    let label = if running { t!(app, "Updating…") } else { t!(app, "Update all") };
-    let button = Button::new(label)
-        .key("providers-update-all")
-        .size(ButtonSize::Xs)
-        .kind(ButtonKind::GhostMuted)
-        .disabled(running)
-        .on_press(|app, _| update_all(app));
-    Some(if tip.is_empty() { button } else { button.tooltip(tip) }.build(app))
+    updatable(server::providers(app, env))
+        .into_iter()
+        .filter(|p| !is_running(app, &Target::new(env, &p.instance_id), p))
+        .collect()
 }
 
 /// The names of the providers [`update_machine`] would update.
 pub fn outdated<'a>(app: &'a App, env: &str) -> Vec<&'a str> {
-    let found = updatable(server::providers(app, env)).into_iter();
+    let found = available(app, env).into_iter();
     found.map(|provider| driver_label(&provider.driver)).collect()
 }
 
 /// Updates the providers of one machine, and emits [`MachineUpdated`] at the end instead of showing
 /// a notice. False when there is nothing to update.
 pub fn update_machine(app: &mut App, env: &EnvironmentId) -> bool {
-    let found = machines(app).into_iter().find(|(id, ..)| id == env);
-    let Some((_, machine, found)) = found else { return false };
-    if app.get::<Updates>().by_machine.contains_key(env) {
+    let found: Vec<_> = available(app, env)
+        .into_iter()
+        .map(|p| (Target::new(env, &p.instance_id), p.driver.clone()))
+        .collect();
+    if found.is_empty() || app.get::<Updates>().by_machine.contains_key(env) {
         return false;
     }
+    let machine = t3_settings_connections::environment_label(app, env).to_owned();
     app.get_mut::<Updates>().by_machine.insert(env.clone(), Batch::of(found.len()));
     for (target, driver) in found {
         let to = target.clone();
@@ -404,28 +396,26 @@ pub fn update_machine(app: &mut App, env: &EnvironmentId) -> bool {
     true
 }
 
-fn update_all(app: &mut App) {
-    let machines = machines(app);
-    let waiting = machines.iter().map(|(_, _, found)| found.len()).sum();
-    if waiting == 0 || app.get::<Updates>().all.is_some() {
+fn update_selected(app: &mut App, selected: &[(Target, String)]) {
+    if selected.is_empty() || app.get::<Updates>().all.is_some() {
         return;
     }
-    app.get_mut::<Updates>().all = Some(Batch::of(waiting));
-    for (_, machine, found) in machines {
-        for (target, driver) in found {
-            let to = target.clone();
-            let label = format!("{machine} · {}", driver_label(&driver));
-            ask(app, &target, &driver.clone(), None, move |app, tx, reply| {
-                let outcome = outcome(app, &to, reply);
-                let running = &mut app.get_mut::<Updates>().all;
-                let Some(batch) = running else { return };
-                if batch.add(&label, driver, outcome)
-                    && let Some(batch) = running.take()
-                {
-                    report(app, tx, batch);
-                }
-            });
-        }
+    app.get_mut::<Updates>().all = Some(Batch::of(selected.len()));
+    for (target, driver) in selected {
+        let to = target.clone();
+        let machine = t3_settings_connections::environment_label(app, &to.env);
+        let label = format!("{machine} · {}", driver_label(driver));
+        let name = driver.clone();
+        ask(app, target, driver, None, move |app, tx, reply| {
+            let outcome = outcome(app, &to, reply);
+            let running = &mut app.get_mut::<Updates>().all;
+            let Some(batch) = running else { return };
+            if batch.add(&label, name, outcome)
+                && let Some(batch) = running.take()
+            {
+                report(app, tx, batch);
+            }
+        });
     }
 }
 
@@ -483,7 +473,7 @@ mod tests {
 
     fn provider(id: &str, driver: &str, command: &str) -> ServerProvider {
         serde_json::from_value(json!({
-            "instanceId": id, "driver": driver, "enabled": true,
+            "instanceId": id, "driver": driver, "enabled": true, "installed": true,
             "versionAdvisory": {
                 "status": "behind_latest", "latestVersion": "2.0.0", "canUpdate": true,
                 "updateCommand": command,
@@ -502,5 +492,51 @@ mod tests {
         ];
         let ids: Vec<&str> = updatable(&providers).iter().map(|p| p.instance_id.as_str()).collect();
         assert_eq!(ids, ["codex"], "pi is installed in two ways");
+    }
+
+    #[test]
+    fn skip_unsafe_updates_and_busy_accounts_that_share_an_install() {
+        let mut busy = provider("work", "codex", "npm");
+        busy.rest.insert("updateState".into(), json!({ "status": "queued" }));
+        let mut broken = provider("pi", "pi", "npm");
+        broken
+            .rest
+            .insert("compatibilityAdvisory".into(), json!({ "latestVersionStatus": "broken" }));
+        let mut manual = provider("kiro", "kiro", "brew");
+        manual.rest["versionAdvisory"]["canUpdate"] = false.into();
+        let mut missing = provider("opencode", "opencode", "npm");
+        missing.installed = false;
+        let mut disabled = provider("githubCopilot", "githubCopilot", "npm");
+        disabled.enabled = false;
+        let mut failed = provider("cursor", "cursor", "npm");
+        failed.rest["versionAdvisory"]["checkFailed"] = true.into();
+        let mut managed = provider("claudeAgent", "claudeAgent", "npm");
+        managed.rest["versionAdvisory"]["updateCommand"] = Value::Null;
+        let providers = [
+            provider("codex", "codex", "npm"),
+            busy,
+            broken,
+            manual,
+            missing,
+            disabled,
+            failed,
+            managed,
+        ];
+        let ready = updatable(&providers);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].driver, "claudeAgent");
+    }
+
+    #[test]
+    fn report_a_failed_or_unchanged_instance_even_if_another_one_succeeded() {
+        let target = Target::new(&"remote".into(), "work");
+        for status in ["failed", "unchanged"] {
+            let reply = json!({ "providers": [
+                { "instanceId": "codex", "updateState": { "status": "succeeded" } },
+                { "instanceId": "work", "updateState": { "status": status, "message": "Still behind" } },
+            ] });
+            let result = outcome(&App::default(), &target, Ok(reply));
+            assert_eq!(result, Err("Still behind".into()));
+        }
     }
 }

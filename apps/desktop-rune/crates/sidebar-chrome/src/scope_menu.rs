@@ -130,11 +130,11 @@ pub fn button(app: &App) -> Option<El> {
         }
     };
     let dot = filtered.then(|| {
-        el().absolute(18.0, 4.0)
-            .size(6.0, 6.0)
-            .radius(3.0)
-            .fill(c.attention)
-            .outline(2.0, 0.0, c.canvas)
+        el().absolute(18.0, 4.0).size(6.0, 6.0).radius(3.0).fill(c.attention).outline(
+            2.0,
+            0.0,
+            crate::ground(app),
+        )
     });
     let on = is_open(app, MENU);
     let button = row()

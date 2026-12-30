@@ -365,11 +365,11 @@ pub(crate) fn apply_default_base(app: &mut App, environment: &EnvironmentId, cwd
 }
 
 /// Keeps a new worktree's base branch across machines if the other one has it too.
-pub(crate) fn carry_base(app: &mut App, tx: &mut Tx, thread: &ThreadRef, branch: String) {
+pub(crate) fn carry_base(app: &mut App, tx: &mut Tx, thread: &ThreadRef, branch: Ref) {
     let Some(place) = Place::of(app, thread) else { return };
     let payload = json!({
         "cwd": place.root(),
-        "query": &branch,
+        "query": logic::local_name(&branch),
         "includeMatchingRemoteRefs": true,
         "refresh": true,
         "limit": PAGE,
@@ -383,10 +383,11 @@ pub(crate) fn carry_base(app: &mut App, tx: &mut Tx, thread: &ThreadRef, branch:
         {
             return;
         }
-        if refs.is_some_and(|refs| refs.iter().any(|item| item.name == branch)) {
+        if let Some(found) = refs.and_then(|refs| Some(logic::counterpart(&refs, &branch)?.clone()))
+        {
             edit(app, &target, |draft| {
                 if draft.mode == Mode::Worktree && draft.worktree_path.is_none() {
-                    draft.branch = Some(branch);
+                    draft.branch = Some(found.name);
                 }
             });
             tx.animated();

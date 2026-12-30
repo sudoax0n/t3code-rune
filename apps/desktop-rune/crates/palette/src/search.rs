@@ -139,25 +139,28 @@ fn recent(app: &App) -> Vec<Item> {
         Route::Thread(thread) => Some(thread),
         _ => None,
     };
-    let threads = app.get::<Store>().threads().filter(|(environment, thread)| {
-        open.is_none_or(|open| open.environment != **environment || open.thread != thread.id)
-    });
+    newest(app, RECENT, |id| Some(id) != open)
+        .into_iter()
+        .filter_map(|id| thread(app, &id, "recent", None, None))
+        .collect()
+}
+
+pub fn newest(app: &App, limit: usize, include: impl Fn(&ThreadRef) -> bool) -> Vec<ThreadRef> {
     // Keep just the rows we can show. Equal dates retain their original order.
-    let mut newest = Vec::with_capacity(RECENT);
-    for (environment, thread) in threads {
+    let mut newest = Vec::with_capacity(limit);
+    for (environment, thread) in app.get::<Store>().threads() {
         let opened = thread.opens.as_ref().map_or(0, |opens| opens.opened_at as i64);
         let at = thread.active_at().0.max(opened);
-        let index = newest.partition_point(|(other, _, _)| *other >= at);
-        if index < RECENT {
-            newest.truncate(RECENT - 1);
-            newest.insert(index, (at, environment, thread));
+        let index = newest.partition_point(|(other, _)| *other >= at);
+        if index < limit {
+            let id = ThreadRef { environment: environment.clone(), thread: thread.id.clone() };
+            if include(&id) {
+                newest.truncate(limit - 1);
+                newest.insert(index, (at, id));
+            }
         }
     }
-    let refs = newest.into_iter().map(|(_, environment, thread)| ThreadRef {
-        environment: environment.clone(),
-        thread: thread.id.clone(),
-    });
-    refs.filter_map(|id| thread(app, &id, "recent", None, None)).collect()
+    newest.into_iter().map(|(_, id)| id).collect()
 }
 
 /// A project's folder without the part everyone's home has in common.

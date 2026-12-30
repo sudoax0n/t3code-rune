@@ -77,7 +77,9 @@ pub(crate) fn prune_holds(app: &mut App) {
 }
 
 pub(crate) fn is_switching(app: &App, thread: &ThreadRef) -> bool {
-    app.get::<Branches>().holds.get(thread).is_some_and(|hold| hold.pending)
+    let branches = app.get::<Branches>();
+    branches.notices.restoring.contains(thread)
+        || branches.holds.get(thread).is_some_and(|hold| hold.pending)
 }
 
 /// Where picking `item` leads. None for the base of a new worktree, which moves nothing.

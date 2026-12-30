@@ -1,7 +1,11 @@
 //! API keys pasted into a message. They wait beside the text, in memory only, until the server has
 //! put them in a private file; then the message names the file instead.
 
+mod add;
 mod detect;
+
+pub(crate) use add::Adding;
+pub use add::{available, dialog, dismiss, open};
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -78,6 +82,10 @@ impl Keys {
             prompt = prompt.replace(value, "");
         }
         prompt
+    }
+
+    fn taken(&self, edit: &TextEdit, name: &str) -> bool {
+        self.pending.iter().any(|key| key.name == name) || saved(edit).any(|key| key.name == name)
     }
 
     pub fn duplicates(&self, edit: &TextEdit) -> HashSet<&Id> {
@@ -218,8 +226,7 @@ fn replace_existing(app: &mut App, tx: &mut Tx, target: &impl Target, id: &Id) {
 fn new_name(app: &App, target: &impl Target, details: &Details) -> Option<String> {
     let (keys, edit) = target.draft(app)?;
     let name = details.name.text.trim();
-    let taken = keys.pending.iter().any(|key| key.name == name)
-        || saved(edit).any(|saved| saved.name == name);
+    let taken = keys.taken(edit, name);
     let good = is_secret_name(name) && detect::key(name).is_none() && !taken;
     good.then(|| name.to_owned())
 }

@@ -6,7 +6,7 @@ use rune::Tx;
 use t3_core::App;
 
 use crate::connection::ConnectionStatus;
-use crate::connectors::{Credential, OwnServer, attached_server};
+use crate::connectors::{Credential, OwnServer};
 use crate::paths::{Bundle, Home};
 use crate::server::launch::Local;
 use crate::server::{Server, ServerPhase, ServerStatus, Spec};
@@ -50,7 +50,7 @@ pub fn start_server(app: &mut App, id: &str) {
     let shared = Arc::clone(&backend.server_settings);
     let read = move || shared.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let spec = if id == WSL {
-        let mut server = Wsl { home: home.clone(), bundle, distro: None, secret, port: 0 };
+        let mut server = Wsl { home: home.clone(), bundle, distro: None, secret };
         let distro = read().wsl_distro;
         Spec {
             instance: format!("wsl-{}", distro.as_deref().unwrap_or("default")),
@@ -63,8 +63,15 @@ pub fn start_server(app: &mut App, id: &str) {
         }
     } else {
         let settings = read();
-        let mut server =
-            Local { home: home.clone(), bundle, settings, secret, port: None, node: None };
+        let mut server = Local {
+            home: home.clone(),
+            bundle,
+            settings,
+            secret,
+            port: None,
+            node: None,
+            before_start: backend.copier.before_start(handle.clone()),
+        };
         Spec {
             instance: "primary".into(),
             home,
@@ -102,6 +109,9 @@ fn on_server(app: &mut App, tx: &mut Tx, id: &str, serial: u64, status: ServerSt
     }
     entry.settle();
     crate::view::on_server(app, tx, &before);
+    if id == LOCAL && (is_ready || status.failure.is_some()) {
+        crate::copy_threads::on_settled(app, tx, status.phase == ServerPhase::Stopped);
+    }
     app.emit(tx, Changed);
 }
 
@@ -121,10 +131,11 @@ pub fn stop_server(app: &mut App, tx: &mut Tx, id: &str) {
 }
 
 pub fn restart_server(app: &mut App, tx: &mut Tx, id: &str) {
-    let Some(entry) = app.get::<Backend>().entry(id) else { return };
+    let backend = app.get::<Backend>();
+    let Some(entry) = backend.entry(id) else { return };
     if let Some(server) = &entry.server {
         server.process.restart();
-    } else if matches!(&*entry.info.id, LOCAL | WSL) && attached_server().is_none() {
+    } else if matches!(&*entry.info.id, LOCAL | WSL) && !backend.attached {
         let id = Arc::clone(&entry.info.id);
         set_enabled(app, tx, &id, true);
     }

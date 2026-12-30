@@ -96,6 +96,9 @@ fn remember(app: &mut App, tx: &mut Tx, pane: ChatPane, thread: &ThreadRef) {
 /// Takes in what changed in the open thread.
 pub fn refresh(app: &mut App, tx: &mut Tx, pane: ChatPane) {
     let Some(thread) = pane.get::<Timeline>(app).open.as_ref().cloned() else { return };
+    if pane == ChatPane::Main {
+        crate::reader::refresh(app, tx, &thread);
+    }
     let before = pane.get::<Timeline>(app).last();
     let Some(after) = laid(app, &thread) else { return };
     // A pending first send can be on screen before the thread itself exists.
@@ -199,9 +202,18 @@ pub fn jump_to_end(app: &mut App, tx: &mut Tx, pane: ChatPane) {
     }
 }
 
-pub fn reveal(app: &mut App, tx: &mut Tx, thread: &ThreadRef, item: &Arc<str>) {
+pub fn reveal(
+    app: &mut App,
+    tx: &mut Tx,
+    thread: &ThreadRef,
+    item: &Arc<str>,
+    citation: Option<t3_core::citation::Citation>,
+) {
     let Some(pane) = crate::showing(app, thread) else { return };
-    pane.get_mut::<Timeline>(app).goal = Some(Goal::Item(Arc::clone(item)));
+    let timeline = pane.get_mut::<Timeline>(app);
+    timeline.goal = Some(Goal::Item(Arc::clone(item)));
+    timeline.citation = citation;
+    timeline.passage = None;
     if let Some(laid) = laid(app, thread) {
         seek(app, tx, thread, &laid);
     }
@@ -288,12 +300,69 @@ fn seek_item(app: &mut App, tx: &mut Tx, thread: &ThreadRef, item: Arc<str>) {
     }
 }
 
-fn land_on(app: &mut App, tx: &mut Tx, thread: &ThreadRef, row: Key, item: &str) {
-    let pane = ChatPane::of(app, thread);
+/// Offsets drift when a reply changes. Like the web client, require unique context
+/// for repeated words and fall back to the message when the match is ambiguous.
+fn occurrence<'a>(plain: &'a str, quote: &t3_core::citation::Citation) -> Option<(&'a str, usize)> {
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = flat(&quote.text);
+    let mut hits = t3_thread_find::ranges(plain, &text)
+        .into_iter()
+        .filter(|hit| flat(&plain[hit.clone()]) == text);
+    let first = hits.next()?;
+    let hit = if let Some(second) = hits.next() {
+        let normalized = flat(plain);
+        let mut matches = normalized.match_indices(&text).enumerate().filter(|(_, (at, _))| {
+            normalized[..*at].ends_with(&quote.prefix)
+                && normalized[*at + text.len()..].starts_with(&quote.suffix)
+        });
+        let (index, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        [first, second].into_iter().chain(hits).nth(index)?
+    } else {
+        first
+    };
+    // Markdown highlights are exact and block-local. Use the actual spacing from
+    // the source and anchor a multi-paragraph quote on its first line.
+    let words = plain[hit.clone()].lines().next()?.trim_end();
+    let index = plain[..hit.start].matches(words).count();
+    Some((words, index))
+}
+
+pub fn follow(tx: &mut Tx, thread: &ThreadRef, pane: ChatPane, item: &str) {
     let viewport = viewport_key(thread);
     tx.release_stick_bottom(&viewport);
+    tx.scroll_center_highlight_unless_visible_in(
+        viewport,
+        row_key(pane, item),
+        t3_markdown::CURRENT_WORD,
+    );
+}
+
+fn land_on(app: &mut App, tx: &mut Tx, thread: &ThreadRef, row: Key, item: &str) {
+    let pane = ChatPane::of(app, thread);
+    if !t3_thread_find::is_open(app, thread)
+        && t3_settings_system::read_aloud::position(app, thread, item).is_some()
+    {
+        follow(tx, thread, pane, &row);
+        return;
+    }
+    let viewport = viewport_key(thread);
+    tx.release_stick_bottom(&viewport);
+    let citation = pane.get_mut::<Timeline>(app).citation.take();
+    let passage = citation.and_then(|quote| {
+        let source = app.get::<Store>().detail(thread)?.item(item)?.text()?;
+        let plain = t3_markdown::plain_text(source);
+        let (query, index) = occurrence(&plain, &quote)?;
+        Some((Arc::from(item), t3_thread_find::Marks::passage(app, query.into(), index)))
+    });
+    let quoted = passage.is_some();
+    pane.get_mut::<Timeline>(app).passage = passage;
     // Find stands on one match, which its own mark points out.
-    if t3_thread_find::marks(app, thread, item).is_some_and(|marks| marks.active.is_some()) {
+    if !quoted
+        && t3_thread_find::marks(app, thread, item).is_some_and(|marks| marks.active.is_some())
+    {
         let active = t3_thread_find::ACTIVE;
         tx.scroll_center_highlight_unless_visible_in(viewport, row_key(pane, &row), active);
         return;
@@ -301,13 +370,19 @@ fn land_on(app: &mut App, tx: &mut Tx, thread: &ThreadRef, row: Key, item: &str)
     let tall = laid(app, thread)
         .and_then(|laid| laid.find(&row).map(|row| crate::rows::estimate(app, thread, row, None)))
         .is_some_and(|height| height > 400.0);
-    if tall {
+    if quoted {
+        tx.scroll_center_highlight_unless_visible_in(
+            viewport,
+            row_key(pane, &row),
+            t3_thread_find::ACTIVE,
+        );
+    } else if tall {
         tx.scroll_key_to(row_key(pane, &row), JUMP_GAP);
     } else {
         tx.scroll_center_unless_visible_in(viewport, row_key(pane, &row));
     }
     let timeline = pane.get_mut::<Timeline>(app);
-    timeline.marked = Some(row);
+    timeline.marked = (!quoted).then_some(row);
     timeline.marks += 1;
     let marks = timeline.marks;
     let thread = thread.clone();
@@ -315,6 +390,7 @@ fn land_on(app: &mut App, tx: &mut Tx, thread: &ThreadRef, row: Key, item: &str)
         let timeline = pane.get_mut::<Timeline>(app);
         if timeline.open.as_ref() == Some(&thread) && timeline.marks == marks {
             timeline.marked = None;
+            timeline.passage = None;
             tx.animated();
         }
     });
@@ -381,6 +457,23 @@ pub fn jump_to_turn(app: &mut App, tx: &mut Tx, pane: ChatPane, turn: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jump_uses_unique_context_even_when_the_old_offset_points_elsewhere() {
+        let link =
+            "[Assistant quote](t3-citation://v1/a/t/msg?text=run&start=8&end=11&prefix=&suffix=)";
+        let mut quote = t3_core::citation::Citation::parse(link).unwrap();
+        assert_eq!(occurrence("🌿🌿🌿 run run run", &quote), None);
+        assert_eq!(occurrence("RUN 🌿 run", &quote), Some(("run", 0)));
+        quote.prefix = "then ".into();
+        assert_eq!(occurrence("run first, then   run again", &quote), Some(("run", 1)));
+        assert_eq!(occurrence("then run and then run", &quote), None);
+        assert_eq!(occurrence("go run or run", &quote), None);
+        assert_eq!(occurrence("a different answer", &quote), None);
+        quote.text = "🌿  東京".into();
+        assert_eq!(occurrence("🌿 🌿   東京", &quote), Some(("🌿   東京", 0)));
+        assert_eq!(occurrence("🌿 🌿\n\n東京", &quote), Some(("🌿", 1)));
+    }
 
     fn rows(keys: impl IntoIterator<Item = usize>) -> Vec<Row> {
         keys.into_iter()

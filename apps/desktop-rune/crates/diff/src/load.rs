@@ -531,20 +531,26 @@ pub fn reveal(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
 pub fn repositories(app: &mut App, thread: &ThreadRef) {
     let store = app.get::<Store>();
     let changed = store.detail(thread).map(scope::changed_repositories).unwrap_or_default();
-    let row = store.thread(thread);
-    let project = row.and_then(|row| store.project(&thread.environment, &row.project_id));
-    let tracks = project.is_some_and(|project| !project.tracked_folders.is_empty());
-    let request = row.filter(|_| tracks).map(|row| match &row.worktree_path {
-        Some(path) => ("workspace.taskFolder", json!({ "worktreePath": path })),
-        None => ("workspace.listFolders", json!({ "projectId": row.project_id })),
-    });
-    let folder = scope::thread_folder(app, thread);
+    let workspace = t3_branch::project_folder(app, thread);
+    let request = workspace.filter(|(project, _)| !project.tracked_folders.is_empty()).map(
+        |(project, cwd)| {
+            if cwd == project.workspace_root {
+                ("workspace.listFolders", json!({ "projectId": project.id }))
+            } else {
+                ("workspace.taskFolder", json!({ "worktreePath": cwd }))
+            }
+        },
+    );
+    let folder = workspace.map(|(_, cwd)| cwd.to_owned());
     app.get_mut::<Diffs>().panel_mut(thread).repositories = changed.clone();
     let Some((method, payload)) = request else { return };
     let thread = thread.clone();
     let environment = thread.environment.clone();
     app.call(&environment, method, payload, move |app, _, reply| {
         let Ok(value) = reply else { return };
+        if scope::thread_folder(app, &thread) != folder {
+            return;
+        }
         let mut all = reached(&value, folder.as_deref());
         for repository in changed.into_iter().rev() {
             // A checkpoint keeps the folder it was taken in, which a moved thread has left.

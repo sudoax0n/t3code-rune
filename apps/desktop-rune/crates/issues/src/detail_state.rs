@@ -23,21 +23,7 @@ pub type DetailKey = (EnvironmentId, String);
 /// Opening an issue again within this shows what is held without asking.
 const FRESH_FOR: i64 = 15_000;
 
-/// Text being changed in place.
-#[derive(Default)]
-pub struct Editing {
-    pub text: TextEdit,
-    pub saving: bool,
-}
-
-impl Editing {
-    /// Takes the keyboard at once: the pencil that was pressed to get here is gone.
-    fn new(text: String) -> Self {
-        let mut text = TextEdit::new(text);
-        text.focused = true;
-        Self { text, saving: false }
-    }
-}
+pub use t3_pr_code::suggest::Editing;
 
 /// The labels or people ticked in an open picker. They are written once, when it closes.
 #[derive(Clone, Debug, PartialEq)]
@@ -119,7 +105,7 @@ pub fn shown(app: &mut App, tx: &mut Tx, key: &DetailKey) {
 
 /// Finds how to ask for the issue, from the list, from a thread it is linked to, or from its
 /// address.
-fn reference(app: &App, key: &DetailKey) -> Option<IssueRef> {
+pub(crate) fn reference(app: &App, key: &DetailKey) -> Option<IssueRef> {
     let (environment, url) = key;
     if let Some(row) = listed(app, key) {
         return Some(row.entry.reference());

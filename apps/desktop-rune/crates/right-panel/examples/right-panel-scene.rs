@@ -214,6 +214,28 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_side_chat_keeps_the_parent_draft() {
+        let (mut rt, main, previous) = two_chats();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !t3_prefs::server::is_loaded(&rt.state, &main.environment) {
+            assert!(std::time::Instant::now() < until, "the server config did not arrive");
+            rt.frame(0.016);
+        }
+        rt.update(|app, tx| {
+            t3_composer::set_text(app, tx, &main, "Unfinished");
+            t3_composer::start_side_chat(app, tx, &main, None);
+        });
+        while ChatPane::Side.thread(&rt.state).is_none_or(|child| child == &previous) {
+            assert!(std::time::Instant::now() < until, "the side chat did not open");
+            rt.frame(0.016);
+        }
+        let child = ChatPane::Side.thread(&rt.state).unwrap();
+        assert_eq!(child.environment, main.environment);
+        assert!(t3_composer::is_empty(&rt.state, child));
+        assert_eq!(t3_composer::text(&rt.state, &main), "Unfinished");
+    }
+
+    #[test]
     fn edit_queued_message_uses_only_the_focused_queue() {
         for pane in [ChatPane::Main, ChatPane::Side] {
             let (mut rt, main, side) = chats_with_queue(pane);

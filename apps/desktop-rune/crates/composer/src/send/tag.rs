@@ -72,7 +72,18 @@ fn request(bot: &Value, thread: &ThreadRef, text: &str) -> (EnvironmentId, Value
 /// Tells the bots a message names. True when it is for them alone and the agent must not get it:
 /// then it comes back to the composer if no bot could be reached.
 pub(super) fn tag(app: &mut App, tx: &mut Tx, thread: &ThreadRef, sent: &Sent) -> bool {
-    let Some(plan) = plan(&sent.prompt, sent.context.as_ref()) else { return false };
+    let Some(plan) = plan(&sent.prompt, sent.context.as_deref()) else { return false };
+    // A saved draft may name a bot that this session can no longer reach.
+    let can_tag = |bot: &&Value| {
+        let home = bot["environmentId"].as_str().unwrap_or(&thread.environment);
+        t3_composer_menus::can_tag_bot(app, home, bot["viaLink"] == true)
+    };
+    if !t3_composer_menus::can_tag_bot(app, &thread.environment, false)
+        || !plan.bots.iter().all(can_tag)
+    {
+        sent.clone().give_back(app, tx, thread, t(app, "Could not reach your bot", &[]));
+        return true;
+    }
     let records = sent.context.iter().filter_map(|it| it["records"].as_array()).flatten();
     // Files and other context are for the agent, who has to see them.
     let only_text = sent.attachments.is_empty()

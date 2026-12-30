@@ -5,8 +5,7 @@
 //! on this machine, so the app reads what is under the server's page addresses and hands it over.
 //! Our scripts run in a world of their own, as they do on the Mac.
 
-#[path = "relay.rs"]
-mod relay;
+use crate::relay;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -44,12 +43,15 @@ const LIMIT: Duration = Duration::from_secs(60);
 /// not even this machine's, and it makes no calls to other browsers (WebRTC), which go around a
 /// proxy. `None` when there is no relay.
 pub fn browser_arguments() -> Option<String> {
-    let port = relay::port()?;
-    Some(format!(
+    Some(relay_arguments(relay::port()?))
+}
+
+pub fn relay_arguments(port: u16) -> String {
+    format!(
         "--proxy-server=socks5://t3-relay:{port} --proxy-bypass-list=\"<-loopback>\" \
          --host-resolver-rules=\"MAP t3-relay 127.0.0.1,MAP * ~NOTFOUND\" \
          --force-webrtc-ip-handling-policy=disable_non_proxied_udp"
-    ))
+    )
 }
 
 /// Runs `then` in our own document once the browser has no way to call from here, and says so when

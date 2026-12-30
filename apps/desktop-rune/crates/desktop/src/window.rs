@@ -8,7 +8,7 @@ use std::time::Duration;
 use rune::{Cx, El, Taskbar, Titlebar, Tx, WindowHandle, WindowPlacement, el};
 use serde::{Deserialize, Serialize};
 use t3_core::intent::Navigate;
-use t3_core::{App, Route, Slot};
+use t3_core::{App, Route, Slot, ThreadRef};
 use t3_prefs::{client, ui_state};
 use t3_store::{ShellChanged, Store};
 
@@ -195,6 +195,13 @@ pub(crate) fn register(app: &mut App) {
     app.fill(Slot::Overlay("window-zoom"), apply_zoom);
     app.on::<Navigate>(|app, tx, _| follow_title(app, tx));
     app.on::<ShellChanged>(|app, tx, _| follow_title(app, tx));
+    app.on::<client::ClientSettingsChanged>(|app, tx, change| {
+        if change.before.screen_reader_window_title
+            != client::settings(app).screen_reader_window_title
+        {
+            follow_title(app, tx);
+        }
+    });
 }
 
 fn factor(level: f32) -> f32 {
@@ -206,11 +213,16 @@ fn interface_scale(app: &App) -> f32 {
     client::settings(app).font_size_interface as f32 / PLAIN_SIZE
 }
 
+/// How much larger than plain everything in the window is drawn.
+pub fn scale(app: &App) -> f32 {
+    factor(app.get::<Window>().zoom) * interface_scale(app)
+}
+
 /// Draws nothing. Zoom is set again on every frame, so it lives in the view. The last one set wins,
 /// so the interface size from the settings is part of this one.
 fn apply_zoom(app: &App, cx: &mut Cx<App>) -> El {
     let window = app.get::<Window>();
-    let k = factor(window.zoom) * interface_scale(app);
+    let k = scale(app);
     if k != 1.0 {
         cx.zoom(k);
         cx.set_titlebar(titlebar(k));
@@ -241,12 +253,31 @@ pub fn reset_zoom(app: &mut App, _: &mut Tx) {
 }
 
 /// The window list and task switcher name the thread on screen.
+pub fn thread_title(app: &App, key: &ThreadRef) -> String {
+    let store = app.get::<Store>();
+    let Some(thread) = store.thread(key) else { return NAME.into() };
+    let name = thread.title.trim();
+    let mut title = if name.is_empty() { NAME } else { name }.to_owned();
+    if client::settings(app).screen_reader_window_title {
+        if !name.is_empty()
+            && let Some(project) = store.project(&key.environment, &thread.project_id)
+            && !project.title.trim().is_empty()
+        {
+            title.push_str(" - ");
+            title.push_str(project.title.trim());
+        }
+        if let Some(label) = store.status(key).turn_label(thread) {
+            title = format!("{}: {title}", t3_prefs::t(app, label, &[]));
+        }
+    }
+    title
+}
+
 fn follow_title(app: &mut App, tx: &mut Tx) {
     let title = match &app.route {
-        Route::Thread(thread) => app.get::<Store>().thread(thread).map(|t| t.title.trim()),
-        _ => None,
+        Route::Thread(thread) => thread_title(app, thread),
+        _ => NAME.into(),
     };
-    let title = title.filter(|title| !title.is_empty()).unwrap_or(NAME).to_owned();
     let window = app.get_mut::<Window>();
     if window.title != title {
         window.title.clone_from(&title);

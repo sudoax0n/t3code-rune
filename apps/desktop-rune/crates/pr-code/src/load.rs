@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use rune::Tx;
+use rune_kit::diff::LineRange;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use t3_core::{App, StreamEvent};
@@ -29,15 +30,23 @@ pub enum Part {
     Button,
 }
 
-/// A part of the pull request came on screen.
-pub fn open(app: &mut App, tx: &mut Tx, key: &Key, part: Part) {
+pub fn review_for<'a>(app: &'a mut App, key: &Key) -> &'a mut Review {
     let all = &mut app.get_mut::<PrCode>().reviews;
     if !all.contains_key(key) && all.len() >= KEEP {
         all.retain(|_, review| {
-            review.mounts > 0 || review.guide.is_running() || !review.notes.replies.is_empty()
+            review.mounts > 0
+                || review.sending
+                || review.guide.is_running()
+                || review.notes.draft.is_some()
+                || !review.notes.replies.is_empty()
         });
     }
-    let review = all.entry(key.clone()).or_default();
+    all.entry(key.clone()).or_default()
+}
+
+/// A part of the pull request came on screen.
+pub fn open(app: &mut App, tx: &mut Tx, key: &Key, part: Part) {
+    let review = review_for(app, key);
     review.mounts += 1;
     match part {
         Part::Code => review.code_open = true,
@@ -58,6 +67,7 @@ pub fn close(app: &mut App, tx: &mut Tx, key: &Key, part: Part) {
     match part {
         Part::Code => {
             review.code_open = false;
+            review.code.wanted = None;
             review.code.find.close();
         }
         Part::Guide => review.guide_open = false,
@@ -267,11 +277,11 @@ pub fn refresh_activity(app: &App, key: &Key) {
 }
 
 pub fn select_commit(app: &mut App, tx: &mut Tx, key: &Key, commit: Option<String>) {
-    let Some(review) = find_mut(app, key) else { return };
+    let review = review_for(app, key);
     if review.commit != commit {
         review.commit = commit;
         review.code.find.close();
-        review.notes.draft = None;
+        review.code.wanted = None;
         review.code.last_viewed = None;
         review.code.extras.clear();
         review.code.state.set_selection(None);
@@ -412,14 +422,46 @@ pub fn load_visible(app: &mut App, key: &Key) -> bool {
 
 /// Scrolls to the file asked for, or loads on until it turns up.
 pub fn reveal_wanted(app: &mut App, tx: &mut Tx, key: &Key) {
+    use crate::state::Wanted;
     let Some(review) = find_mut(app, key) else { return };
-    let Some(path) = review.code.wanted.clone() else { return };
-    if let Some(index) = review.code.state.file_index(&path) {
-        review.code.wanted = None;
-        review.fold(&path, false);
-        review.code.state.scroll_to_file(index, tx);
-        return;
+    let Some(target) = review.code.wanted.clone() else { return };
+    let path = match &target {
+        Wanted::Path(path) => Some(path.clone()),
+        Wanted::Link { scrolled, .. } if scrolled.get() => {
+            review.code.wanted = None;
+            return;
+        }
+        Wanted::Link { file: link, .. } => review.shown_pages().and_then(|pages| {
+            pages
+                .files()
+                .find(|file| {
+                    link.matches(file.path())
+                        || (file.path() != file.old_path() && link.matches(file.old_path()))
+                })
+                .map(|file| file.path().to_owned())
+        }),
+    };
+    if let Some(path) = path {
+        let shape = shape(app, key);
+        if shape.hide_tests && crate::order::is_test(&path) {
+            crate::state::hide_tests(app, key, false);
+        }
+        let Some(review) = find_mut(app, key) else { return };
+        if let Some(index) = review.code.state.file_index(&path) {
+            review.code.wanted = None;
+            review.fold(&path, false);
+            let diff = &mut review.code.state;
+            diff.scroll_to_file(index, tx);
+            if let Wanted::Link { file: link, .. } = target
+                && let Some((start, end)) = link.lines(&diff.files()[index], !shape.split)
+            {
+                diff.set_selection(Some(LineRange { file: index, start, end }));
+                diff.scroll_to_line(index, start, tx);
+            }
+            return;
+        }
     }
+    let Some(review) = find(app, key) else { return };
     let commit = review.commit.clone();
     let waiting = review.shown_pages().is_none_or(|pages| pages.loading);
     if !next_page(app, key, commit)

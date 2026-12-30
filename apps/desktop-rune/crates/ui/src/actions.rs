@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use rune::{El, FileDialogOptions, LiveRegion, Pixels, SubtreeCaptureOptions, Tx};
+use rune::{
+    ClipboardContent, El, FileDialogOptions, LiveRegion, Pixels, SubtreeCaptureOptions, Tx,
+};
 use t3_core::App;
 
 use crate::button::{Button, ButtonSize};
@@ -52,7 +54,11 @@ fn keep_awake(app: &App, waiting: Weak<()>) {
 
 /// Copies text and says so to screen readers. Failures show a toast.
 pub fn copy(tx: &mut Tx, value: impl Into<String>) {
-    tx.copy_then(value, |app: &mut App, result, tx: &mut Tx| match result {
+    copy_rich(tx, ClipboardContent::new(value));
+}
+
+fn copy_rich(tx: &mut Tx, value: ClipboardContent) {
+    tx.copy_rich_then(value, |app: &mut App, result, tx: &mut Tx| match result {
         Ok(()) => tx.announce("Copied", LiveRegion::Polite),
         // A newer copy replaced this one, which is what the person asked for.
         Err(rune::CopyError::Superseded) => {}
@@ -62,7 +68,11 @@ pub fn copy(tx: &mut Tx, value: impl Into<String>) {
 
 /// [`copy`], and [`is_copied`] answers true for `key` for a moment.
 pub fn copy_marked(app: &mut App, tx: &mut Tx, key: &str, value: impl Into<String>) {
-    copy(tx, value);
+    copy_rich_marked(app, tx, key, ClipboardContent::new(value));
+}
+
+fn copy_rich_marked(app: &mut App, tx: &mut Tx, key: &str, value: ClipboardContent) {
+    copy_rich(tx, value);
     let ui = app.get_mut::<Ui>();
     ui.copies += 1;
     let (turn, key) = (ui.copies, key.to_owned());
@@ -90,6 +100,16 @@ pub fn copy_button(
     size: ButtonSize,
     value: impl Fn(&App) -> String + 'static,
 ) -> El {
+    copy_rich_button(app, key, label, size, move |app| value(app).into())
+}
+
+pub fn copy_rich_button(
+    app: &App,
+    key: &str,
+    label: &str,
+    size: ButtonSize,
+    value: impl Fn(&App) -> ClipboardContent + 'static,
+) -> El {
     let owned = key.to_owned();
     let copied = is_copied(app, key);
     let (icon, label) = if copied { (Icon::Check, "Copied") } else { (Icon::Copy, label) };
@@ -98,7 +118,7 @@ pub fn copy_button(
         .size(size)
         .on_press(move |app, tx| {
             let value = value(app);
-            copy_marked(app, tx, &owned, value);
+            copy_rich_marked(app, tx, &owned, value);
         })
         .build(app)
 }

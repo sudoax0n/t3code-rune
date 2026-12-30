@@ -36,6 +36,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev mesa-vulkan-drivers
       - run: rustup toolchain install
+      # The test programs need more than the 20 GB disk of the workspace. The system disk has room.
+      # A mount rather than a link, so the cache below still saves what is in the folder.
+      - name: Build on the larger disk
+        run: |
+          sudo install -d -o "$USER" /var/tmp/target
+          mkdir -p target
+          sudo mount --bind /var/tmp/target target
       # Cache compiled dependencies, excluding workspace binaries and test programs.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -68,6 +75,10 @@ jobs:
             target: linux-x64
           - runner: instabox-macos
             target: macos-arm64
+          # Cross-compiled on Apple silicon.
+          - runner: instabox-macos
+            target: macos-x64
+            cpu: x64
           # InstaBox has no Windows machines, so this one is cross-compiled.
           - runner: instabox-xlarge
             target: windows-x64
@@ -76,6 +87,7 @@ jobs:
     timeout-minutes: 150
     env:
       TARGET_PLATFORM: ${{ matrix.platform }}
+      TARGET_CPU: ${{ matrix.cpu }}
     defaults:
       run:
         shell: bash
@@ -111,6 +123,8 @@ jobs:
           rustup toolchain install
           if [[ $TARGET_PLATFORM == win32 ]]; then
             rustup target add x86_64-pc-windows-msvc
+          elif [[ $TARGET_CPU == x64 ]]; then
+            rustup target add x86_64-apple-darwin
           fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -138,7 +152,7 @@ jobs:
       - name: Select version and verify architecture
         run: |
           target="${{ matrix.target }}"
-          [[ "$(node -p process.arch)" == "${target##*-}" ]]
+          [[ "${TARGET_CPU:-$(node -p process.arch)}" == "${target##*-}" ]]
           version=0.1.0
           if [[ $GITHUB_REF == refs/tags/v* ]]; then version=${GITHUB_REF_NAME#v}; fi
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-zA-Z.]+)?$ ]]
@@ -162,6 +176,9 @@ jobs:
             # Extend the workspace's static CRT flags without changing native Windows builds.
             cargo build --release --locked --target x86_64-pc-windows-msvc \
               --config 'target.x86_64-pc-windows-msvc.rustflags = ["-Clinker-flavor=lld-link", "-Clink-arg=-nodefaultlib:ucrt", "-Clink-arg=-defaultlib:libucrt"]'
+          elif [[ $TARGET_CPU == x64 ]]; then
+            # The oldest macOS in Info.plist. Rust's own default for Intel is 10.12.
+            MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --locked --target x86_64-apple-darwin
           else
             cargo build --release --locked
           fi

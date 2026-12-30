@@ -2,6 +2,20 @@ use rune::Tx;
 
 use crate::{App, Route, ThreadRef};
 
+/// The composer owns the unsent thread on Home. Resolve it on demand since changing
+/// drafts need not change the route.
+pub struct HomeThread(pub fn(&App) -> Option<ThreadRef>);
+
+impl App {
+    pub fn workspace_thread(&self) -> Option<ThreadRef> {
+        match &self.route {
+            Route::Thread(thread) => Some(thread.clone()),
+            Route::Home => (self.try_get::<HomeThread>()?.0)(self),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SideThread(pub Option<ThreadRef>);
 
@@ -12,11 +26,29 @@ pub struct PageThread(pub Option<ThreadRef>);
 /// The thread in the other half of the window, while two are open side by side. The page's own
 /// thread is the one the header, the right panel and the terminal belong to.
 #[derive(Default)]
-pub struct Split(pub Option<ThreadRef>);
+pub struct Split {
+    pub other: Option<ThreadRef>,
+    pub other_is_right: bool,
+    /// The tabs are still paired when the page is too narrow to draw both chats.
+    pub collapsed: std::cell::Cell<bool>,
+}
 
 impl Split {
     pub fn thread(app: &App) -> Option<&ThreadRef> {
-        app.try_get::<Self>()?.0.as_ref()
+        app.try_get::<Self>()?.other.as_ref()
+    }
+
+    /// Which side a visible sidebar row represents, including an unsent draft on Home.
+    pub fn is_right(app: &App, thread: &ThreadRef, selected: bool) -> Option<bool> {
+        let split = app.try_get::<Self>()?;
+        let other = split.other.as_ref()?;
+        if split.collapsed.get() {
+            return None;
+        }
+        if other == thread {
+            return Some(split.other_is_right);
+        }
+        selected.then_some(!split.other_is_right)
     }
 
     /// Whether the thread is in either half.

@@ -64,7 +64,14 @@ pub fn strip_mut<'a>(app: &'a mut App, thread: &ThreadRef) -> &'a mut Strip {
 
 pub fn flow(app: &App, thread: &ThreadRef) -> Workflow {
     let order = strip(app, thread).and_then(|strip| strip.order.as_ref());
-    workflow(app, thread, order.map(|order| &*order.runs))
+    let mut flow = workflow(app, thread, order.map(|order| &*order.runs));
+    if !flow.items.is_empty()
+        && crate::composer(app).is_some_and(|composer| (composer.workspace_missing)(app, thread))
+    {
+        flow.can_start = false;
+        flow.can_steer = false;
+    }
+    flow
 }
 
 /// How many cards show, and whether the rest are folded away.

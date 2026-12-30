@@ -37,7 +37,12 @@ pub fn panel(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
     );
     let (owner, left) = (thread.clone(), thread.clone());
     let presence = el()
-        .key(format!("diff-shown-{}", thread.thread))
+        .key(format!(
+            "diff-shown-{}:{}:{}",
+            thread.environment,
+            thread.thread,
+            scope::thread_folder(app, thread).unwrap_or_default()
+        ))
         .on_mount(move |app: &mut App, tx: &mut Tx| {
             load::open(app, &owner);
             app.get_mut::<Diffs>().panel_mut(&owner).on_screen = true;

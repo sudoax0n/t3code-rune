@@ -23,6 +23,7 @@ mod setup;
 mod state;
 mod subagent;
 mod text;
+mod thread_status;
 mod tool_sign_in;
 mod workflow;
 
@@ -32,11 +33,12 @@ use t3_store::{Item, ItemBody, Store};
 
 pub use lifecycle::{created_thread_card, fresh_session_row, merge_back_row, model_switch_note};
 pub use now::now;
-pub use panel::{agent_header, provider_info, subagents_panel};
+pub use panel::{agent_header, provider_info, subagent_activity, subagents_panel};
 pub use problem::limit_recovery;
 pub use setup::{
     SetupChanged, SetupPhase, SetupSnapshot, follow_setup, setup, setup_card, setup_chip,
 };
+pub use thread_status::thread_status;
 
 pub fn register(app: &mut App) {
     app.insert(state::Cards::default());

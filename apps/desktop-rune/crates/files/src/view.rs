@@ -63,6 +63,19 @@ fn header(app: &App, browser: &Browser) -> El {
         .build(&app.kit)
         .key(FIELD);
 
+    let files = browser.selection.files(&browser.rows);
+    let download = (!files.is_empty()).then(|| {
+        let root = browser.root.clone();
+        let label = match files.len() {
+            1 => t!(app, "Save {count} file", count = 1),
+            count => t!(app, "Save {count} files", count = count),
+        };
+        Button::icon(Icon::Download, label)
+            .key("files-download")
+            .size(ButtonSize::Compact)
+            .on_press(move |app, tx| crate::actions::download(app, tx, &root, files.clone()))
+            .build(app)
+    });
     let add = Button::icon(Icon::Plus, t!(app, "New")).size(ButtonSize::Compact).build(app);
     let folder = browser.cursor_row().map(|row| row.folder().into()).unwrap_or_default();
     let add = menu(app, "files-new", add, |menu| menus::new_items(app, browser, menu, folder));
@@ -97,6 +110,7 @@ fn header(app: &App, browser: &Browser) -> El {
         .pb(4.0)
         .px(8.0)
         .child(row().grow(1.0).min_w(0.0).pr(4.0).child(search))
+        .children(download)
         .child(add)
         .children(toggle)
         .child(again)

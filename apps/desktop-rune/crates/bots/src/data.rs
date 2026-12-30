@@ -11,6 +11,7 @@ use t3_core::{
     App, EnvironmentId, PageThread, Route, RpcError, StreamEvent, Subscription, ThreadRef, intent,
 };
 use t3_prefs::{server, ui_state};
+use t3_settings_connections::bots as access;
 use t3_store::{Id, Store, Timestamp};
 
 use crate::details::Details;
@@ -69,6 +70,9 @@ pub struct Chat {
     pub hidden: Option<HiddenRuns>,
     pub reactions: HashMap<Id, Vec<Reaction>>,
     pub cards: Vec<OkCard>,
+    /// Cards whose answer buttons are visible in the chat, independent of the details panel.
+    pub visible_answers: HashSet<Id>,
+    pub far_from_end: bool,
     pub opened_at: i64,
     /// When it was last read before this, which is where "New" goes.
     pub read_until: Option<i64>,
@@ -173,20 +177,8 @@ pub fn register(app: &mut App) {
         ..Bots::default()
     });
     crate::details::restore(app);
-    app.on::<intent::Connected>(|app, tx, connected| connect(app, tx, &connected.0));
-    app.on::<intent::Disconnected>(|app, _, gone| {
-        if let Some(machine) = state(app).machines.get_mut(&gone.0) {
-            machine.connection += 1;
-            machine.streams.clear();
-        }
-        let chat = state(app).chat.as_mut();
-        if let Some(chat) = chat.filter(|chat| chat.at.environment == gone.0) {
-            chat.streams.clear();
-        }
-    });
-    app.on::<server::ServerSettingsChanged>(|app, tx, changed| {
-        connect(app, tx, &changed.environment);
-    });
+    access::on_change(app, connect);
+    app.on::<intent::ModalChanged>(|app, tx, _| leave_if_unavailable(app, tx));
     app.on::<t3_store::DetailChanged>(|app, tx, changed| {
         crate::notices::chat_changed(app, tx, &changed.0);
         read_what_ended(app, tx, &changed.0);
@@ -199,22 +191,29 @@ fn selected(app: &App) -> Option<BotRef> {
     Some(BotRef { environment: environment.into(), bot: bot.into() })
 }
 
+/// Turning bots off in Labs should leave settings open until the user closes them.
+fn leave_if_unavailable(app: &mut App, tx: &mut Tx) {
+    if app.modal.is_none() && app.route == Route::Page("bots") && bots(app).machines.is_empty() {
+        app.emit(tx, intent::Navigate(Route::Home));
+    }
+}
+
 /// Follows a machine's bots once it is connected and has them turned on.
 fn connect(app: &mut App, tx: &mut Tx, environment: &EnvironmentId) {
-    if !app.environments.contains_key(environment) {
+    if !access::enabled(app, environment) {
+        if state(app).machines.remove(environment).is_some() {
+            sync_chat(app, tx);
+            crate::dialogs::disconnected(app, tx, environment);
+            crate::notices::disconnected(app, tx, environment);
+            leave_if_unavailable(app, tx);
+        }
         return;
     }
-    if !server::settings(app, environment).bots_enabled {
-        state(app).machines.remove(environment);
-        sync_chat(app, tx);
-        crate::notices::review(app, tx);
+    if bots(app).machines.contains_key(environment) {
         return;
     }
-    let machine = state(app).machines.entry(environment.clone()).or_default();
-    if !machine.streams.is_empty() {
-        return;
-    }
-    machine.connection += 1;
+    let Some(connection) = server::connection(app, environment) else { return };
+    state(app).machines.insert(environment.clone(), Machine { connection, ..Machine::default() });
     for method in [
         "bots.subscribe",
         "bots.subscribeLive",
@@ -225,10 +224,6 @@ fn connect(app: &mut App, tx: &mut Tx, environment: &EnvironmentId) {
         follow(app, environment, method);
     }
     load_pets(app, environment);
-    let open = bots(app).chat.as_ref().is_some_and(|chat| chat.at.environment == *environment);
-    if open {
-        follow_chat(app);
-    }
 }
 
 fn follow(app: &mut App, environment: &EnvironmentId, method: &'static str) {
@@ -400,6 +395,8 @@ pub fn sync_chat(app: &mut App, tx: &mut Tx) {
         hidden: None,
         reactions: HashMap::new(),
         cards: Vec::new(),
+        visible_answers: HashSet::new(),
+        far_from_end: false,
         opened_at: Timestamp::now().0,
         read_until: read_until.map(|at| at.0),
         selected_message: None,
@@ -570,7 +567,7 @@ pub fn forget(app: &mut App, tx: &mut Tx, at: &BotRef) {
 }
 
 pub fn put(app: &mut App, tx: &mut Tx, environment: &EnvironmentId, changed: Bot) {
-    let machine = state(app).machines.entry(environment.clone()).or_default();
+    let Some(machine) = state(app).machines.get_mut(environment) else { return };
     let list = machine.bots.get_or_insert_default();
     match list.iter_mut().find(|bot| bot.id == changed.id) {
         Some(bot) => *bot = changed,

@@ -1,6 +1,7 @@
 //! What can be done with selected text.
 
 use rune::{El, PopupItem, PopupMenu, TextSelection, Tx};
+use t3_core::citation::{Citation, Cite};
 use t3_core::intent::{AddContext, OpenPanel, Panel};
 use t3_core::{App, ChatPane, ThreadRef};
 use t3_prefs::{t, t_in};
@@ -24,6 +25,7 @@ pub(crate) struct Selected {
 struct Start {
     item: Id,
     passage: Passage,
+    single_reply: bool,
 }
 
 fn reply<'a>(app: &'a App, thread: &ThreadRef, item: &str) -> Option<&'a str> {
@@ -32,18 +34,24 @@ fn reply<'a>(app: &'a App, thread: &ThreadRef, item: &str) -> Option<&'a str> {
     (!item.is_streaming() && !message.text.trim().is_empty()).then_some(&message.text)
 }
 
-/// Where reading aloud can start for this selection.
+fn row_id(key: &str) -> Option<Id> {
+    let key = rune::runtime::element_path::decode_key_segment(key)?;
+    key.strip_prefix("row:").or_else(|| key.strip_prefix("side-row:")).map(Id::from)
+}
+
+/// The first selected words identify where to read or jump back to.
 fn start(app: &App, thread: &ThreadRef, selection: &TextSelection) -> Option<Start> {
-    if !read_aloud::enabled(app) {
-        return None;
-    }
     let part = selection.texts().iter().find(|part| part.is_selected())?;
-    let row = |key: &str| key.strip_prefix("row:").or(key.strip_prefix("side-row:")).map(Id::from);
-    let item = part.path().split('/').find_map(row)?;
+    let item = part.path().split('/').find_map(row_id)?;
+    let single_reply = selection
+        .texts()
+        .iter()
+        .filter(|part| part.is_selected())
+        .all(|part| part.path().split('/').find_map(row_id).as_ref() == Some(&item));
     reply(app, thread, &item)?;
     let passage =
         Passage { words: part.text().to_owned(), at: part.range().start, len: part.len() };
-    Some(Start { item, passage })
+    Some(Start { item, passage, single_reply })
 }
 
 fn read(app: &mut App, tx: &mut Tx, thread: &ThreadRef, start: &Start) {
@@ -56,7 +64,8 @@ fn actions(app: &App, thread: &ThreadRef, text: &str) -> Vec<(&'static str, Stri
     if pane.thread(app) != Some(thread)
         || text.trim().is_empty()
         || text.encode_utf16().nth(8000).is_some()
-        || app.get::<t3_store::Store>().thread(thread).is_some_and(|it| it.is_provider_subagent())
+        || app.get::<Store>().is_peer_thread(thread)
+        || app.get::<Store>().thread(thread).is_some_and(|it| it.is_provider_subagent())
     {
         return Vec::new();
     }
@@ -80,7 +89,7 @@ fn native(
     menu: PopupMenu,
 ) -> PopupMenu {
     let mut actions = actions(app, thread, text);
-    actions.extend(start.map(|_| read_action(app)));
+    actions.extend(start.filter(|_| read_aloud::enabled(app)).map(|_| read_action(app)));
     if actions.is_empty() {
         return menu;
     }
@@ -94,6 +103,7 @@ fn picked(
     id: &str,
     text: &str,
     dialog: Option<&str>,
+    start: Option<Start>,
 ) {
     if id == COPY {
         return t3_ui::copy(tx, text.to_owned());
@@ -104,10 +114,11 @@ fn picked(
     if let Some(dialog) = dialog {
         t3_ui::close(app, tx, dialog);
     }
+    let quote = start.and_then(|start| citation(app, thread, &start, text));
     if id == CITE {
-        cite(app, tx, thread.clone(), text);
+        cite(app, tx, thread.clone(), text, quote);
     } else {
-        ask_in_side_chat(app, tx, thread.clone(), text);
+        ask_in_side_chat(app, tx, thread.clone(), text, quote);
     }
 }
 
@@ -134,7 +145,8 @@ pub fn area(
                     }
                     return;
                 }
-                picked(app, tx, &thread, id, ctx.text(), dialog);
+                let source = ctx.selection().and_then(|it| start(app, &thread, it));
+                picked(app, tx, &thread, id, ctx.text(), dialog, source);
             },
         );
     }
@@ -146,15 +158,16 @@ pub fn area(
             let thread = thread.clone();
             MenuItem::new(title).key(id).on_select(move |app, tx| {
                 let Selected { text, start } = std::mem::take(app.get_mut::<Selected>());
-                match start.filter(|_| id == READ) {
-                    Some(start) => read(app, tx, &thread, &start),
-                    None => picked(app, tx, &thread, id, &text, dialog),
+                match start {
+                    Some(start) if id == READ => read(app, tx, &thread, &start),
+                    source => picked(app, tx, &thread, id, &text, dialog, source),
                 }
             })
         };
         let menu = menu.item(item((COPY, t(app, "Copy", &[]))));
         let mut actions = actions(app, &thread, text);
-        actions.extend(start.as_ref().map(|_| read_action(app)));
+        actions
+            .extend(start.as_ref().filter(|_| read_aloud::enabled(app)).map(|_| read_action(app)));
         if actions.is_empty() {
             menu
         } else {
@@ -188,7 +201,7 @@ pub fn web_menu(
     let menu = native(app, &thread, &text, None, PopupMenu::new().item(copy));
     tx.popup_menu(menu, point, move |app, id, tx| {
         if let Some(id) = id {
-            picked(app, tx, &thread, id, &text, dialog);
+            picked(app, tx, &thread, id, &text, dialog, None);
         }
     });
 }
@@ -218,19 +231,84 @@ pub fn cite_selection(app: &mut App, tx: &mut Tx) {
         && !actions(app, &thread, &selection.text).is_empty()
     {
         let passage = selection.text.to_string();
-        cite(app, tx, thread, &passage);
+        let quote = start(app, &thread, selection)
+            .and_then(|start| citation(app, &thread, &start, &passage));
+        cite(app, tx, thread, &passage, quote);
     }
 }
 
-fn cite(app: &mut App, tx: &mut Tx, thread: ThreadRef, passage: &str) {
+fn citation(app: &App, thread: &ThreadRef, start: &Start, selected: &str) -> Option<Citation> {
+    if !start.single_reply {
+        return None;
+    }
+    let item = app.get::<Store>().detail(thread)?.item(&start.item)?;
+    let ItemBody::AssistantMessage(message) = &item.body else { return None };
+    let plain = t3_markdown::plain_text(&message.text);
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = flat(selected);
+    if text.is_empty() {
+        return None;
+    }
+    // Selection offsets count the original bytes, including repeated spaces.
+    // Locate the selection there before folding whitespace for the link.
+    let whole = flat(&plain);
+    let paragraph = start
+        .passage
+        .find(&message.text)
+        .and_then(|at| message.text.get(..at))
+        .map(|before| t3_markdown::plain_text(before).len())
+        .unwrap_or_default();
+    let hint = paragraph.saturating_add(start.passage.at);
+    let hint = plain
+        .match_indices(selected.trim())
+        .map(|(at, _)| at)
+        .min_by_key(|at| at.abs_diff(hint))
+        .map(|at| {
+            flat(&plain[..at]).len() + usize::from(plain[..at].ends_with(char::is_whitespace))
+        })
+        .unwrap_or(hint);
+    let at = whole.match_indices(&text).map(|(at, _)| at).min_by_key(|at| at.abs_diff(hint))?;
+    let before = &whole[..at];
+    let after = whole[at..].strip_prefix(&text).unwrap_or_default();
+    let mut prefix: String = before.chars().rev().take(32).collect();
+    while prefix.encode_utf16().count() > 32 {
+        prefix.pop();
+    }
+    let prefix = prefix.chars().rev().collect();
+    let mut suffix = after.chars().take(32).collect::<String>();
+    while suffix.encode_utf16().count() > 32 {
+        suffix.pop();
+    }
+    Some(Citation {
+        thread: thread.clone(),
+        message: message.message_id.clone(),
+        start: before.encode_utf16().count(),
+        text,
+        prefix,
+        suffix,
+        comment: String::new(),
+    })
+}
+
+fn cite(app: &mut App, tx: &mut Tx, thread: ThreadRef, passage: &str, quote: Option<Citation>) {
     if app.get::<t3_store::Store>().thread(&thread).is_some_and(|it| it.is_provider_subagent()) {
         return;
     }
-    app.emit(tx, AddContext { thread, label: excerpt(passage), body: passage.to_owned() });
+    if let Some(quote) = quote {
+        app.emit(tx, Cite { target: thread, quote });
+    } else {
+        app.emit(tx, AddContext { thread, label: excerpt(passage), body: passage.to_owned() });
+    }
     tx.clear_text_selection();
 }
 
-fn ask_in_side_chat(app: &mut App, tx: &mut Tx, source: ThreadRef, passage: &str) {
+fn ask_in_side_chat(
+    app: &mut App,
+    tx: &mut Tx,
+    source: ThreadRef,
+    passage: &str,
+    quote: Option<Citation>,
+) {
     let target = std::rc::Rc::new(std::cell::OnceCell::<ThreadRef>::new());
     let made = target.clone();
     let parent = source.clone();
@@ -242,8 +320,32 @@ fn ask_in_side_chat(app: &mut App, tx: &mut Tx, source: ThreadRef, passage: &str
         }
         if let Some(chat) = made.get().cloned() {
             app.emit(tx, OpenPanel { thread: parent, panel: Panel::Subagent(chat.clone()) });
-            cite(app, tx, chat, &passage);
+            cite(app, tx, chat, &passage, quote);
         }
     });
     _ = target.set(chat);
+}
+
+#[test]
+fn a_peer_selection_cannot_write_to_a_hidden_draft() {
+    let mut app = App::default();
+    t3_store::register(&mut app);
+    let thread = ThreadRef { environment: "rack".into(), thread: "agent".into() };
+    app.insert(t3_core::SideThread(Some(thread.clone())));
+    t3_store::open_thread(&mut app, &thread);
+    t3_store::read_via(&mut app, &thread, &"studio".into());
+    assert!(actions(&app, &thread, "selected text").is_empty());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_preserves_escaped_message_ids() {
+        for row in ["row:", "side-row:"] {
+            let key = rune::path_segment(&format!("{row}a/🦀%2F"));
+            assert_eq!(row_id(&key).as_deref(), Some("a/🦀%2F"));
+        }
+    }
 }

@@ -4,13 +4,15 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod resume;
+mod web_links;
 
 use rune::{AppSpec, Cx, El, KeyEvent, Spring, SpringPair, Transition, Tx, col, el, row};
-use t3_core::{App, Route, Slot};
+use t3_core::{App, Route, Slot, Split};
 use t3_prefs::t;
 use t3_ui::motion;
 
 fn main() {
+    t3_native::cli::run();
     let (width, height) = t3_desktop::initial_size();
     let spec = AppSpec {
         min_size: Some((width.min(840.0), height.min(620.0))),
@@ -108,6 +110,9 @@ fn register(app: &mut App) {
 
 /// Wiring between features that do not know each other.
 fn connect(app: &mut App) {
+    if t3_native::MAC {
+        web_links::register(app);
+    }
     app.on::<t3_desktop::Quitting>(|app, _, _| t3_store::flush(app));
     app.on::<t3_backend::Removed>(|app, tx, removed| {
         t3_store::forget_environment(app, tx, &removed.0);
@@ -136,6 +141,7 @@ fn connect(app: &mut App) {
 fn view(app: &App, cx: &mut Cx<App>) -> El {
     t3_settings_appearance::library::themed(app, cx, |cx| window(app, cx))
         .on_paste_content(t3_composer::paste_anywhere)
+        .on_button(t3_sidebar_chrome::history_button)
 }
 
 fn window(app: &App, cx: &mut Cx<App>) -> El {
@@ -146,7 +152,10 @@ fn window(app: &App, cx: &mut Cx<App>) -> El {
     // Retire the whole previous page together. Otherwise its text and composer linger over
     // the next one. Start the incoming page already readable, even on rapid switches.
     let mut change = Transition::opacity().springs(SpringPair::new(motion::CONTROL, Spring::NONE));
-    change.insertion.opacity = 0.7;
+    // The halves of a split view trade places in the app, not on screen.
+    if Split::thread(app).is_none() {
+        change.insertion.opacity = 0.7;
+    }
     let main = match &app.route {
         Route::Home => thread(app, cx).key("home"),
         Route::Thread(id) => {
@@ -157,13 +166,19 @@ fn window(app: &App, cx: &mut Cx<App>) -> El {
         Route::Settings(_) => el(),
     }
     .transition(change);
-    let mut window = row().w_full().h_full().fill(app.colors.canvas);
+    let mut window = row().w_full().h_full().fill(t3_sidebar_chrome::ground(app));
     if app.window().is_none() && !matches!(app.route, Route::Page("welcome" | "pair")) {
         window = window.child(slot(Slot::Sidebar, cx));
     }
     let page = t3_thread_tabs::page(app, cx, main);
     let main = col().key("main").grow(1.0).min_w(0.0).h_full();
-    let window = window.child(main.children(t3_thread_tabs::strip(app, cx)).child(page));
+    let strip = t3_thread_tabs::strip(app, cx);
+    // Windows fills the title bar's whole height with its buttons, so they would hang into the page
+    // below the tabs, which are shorter than the headers of screens without them.
+    if cfg!(windows) && strip.is_some() {
+        cx.titlebar_height(t3_thread_tabs::HEIGHT * t3_desktop::scale(app));
+    }
+    let window = window.child(main.children(strip).child(page));
     app.compose(el().w_full().h_full().child(window), cx)
 }
 
@@ -219,5 +234,5 @@ fn thread(app: &App, cx: &mut Cx<App>) -> El {
         Some(thread) => t3_composer::drop_target(app, thread, column),
         None => column,
     };
-    row().w_full().h_full().child(column).child(slot(Slot::RightPanel, cx))
+    t3_right_panel::with_chat(app, cx, column)
 }

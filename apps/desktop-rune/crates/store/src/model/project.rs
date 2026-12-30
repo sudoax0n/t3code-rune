@@ -1,4 +1,5 @@
 use serde_json::Value;
+use ureq::http::Uri;
 
 use crate::wire::{Id, Timestamp, names, records};
 
@@ -94,9 +95,132 @@ records! {
     }
 }
 
+impl Project {
+    /// The address its repository is cloned from, the original's when this one is a fork's copy.
+    pub fn remote_url(&self) -> Option<&str> {
+        let identity = self.repository_identity.as_ref()?;
+        let origin = identity.origin.as_ref().and_then(|it| it["remoteUrl"].as_str());
+        origin.or_else(|| identity.locator["remoteUrl"].as_str()).filter(|url| !url.is_empty())
+    }
+}
+
 names! {
     pub enum ScriptIcon {
         Play = "play", Test = "test", Lint = "lint", Configure = "configure", Build = "build",
         Debug = "debug",
+    }
+}
+
+impl RepositoryIdentity {
+    fn commit_route(&self) -> Option<&str> {
+        match self.provider.as_deref()? {
+            "github" | "forgejo" | "azure-devops" | "gitcafe" | "tanstack-source" => Some("commit"),
+            "gitlab" => Some("-/commit"),
+            "bitbucket" | "bitbucket-data-center" => Some("commits"),
+            _ => None,
+        }
+    }
+
+    fn web_root(&self) -> Option<String> {
+        let url = match self.web_url.as_deref().filter(|url| !url.is_empty()) {
+            Some(url) => url.parse::<Uri>().ok()?,
+            None => {
+                let (host, repository) = self.canonical_key.split_once('/')?;
+                let path = match self.provider.as_deref()? {
+                    "tanstack-source" => format!("@{}", repository.trim_start_matches('@')),
+                    "bitbucket-data-center" => return None,
+                    _ => repository.to_owned(),
+                };
+                format!("https://{host}/{path}").parse().ok()?
+            }
+        };
+        let scheme = url.scheme_str()?;
+        let host = url.authority()?.as_str().rsplit('@').next()?;
+        let path = url.path().trim_end_matches('/');
+        if !matches!(scheme, "http" | "https") || host.is_empty() || path.is_empty() {
+            return None;
+        }
+        Some(format!("{scheme}://{host}{path}"))
+    }
+
+    pub fn commit_url(&self, sha: &str) -> Option<String> {
+        if !full_sha(sha) {
+            return None;
+        }
+        Some(format!("{}/{}/{}", self.web_root()?, self.commit_route()?, sha.to_ascii_lowercase()))
+    }
+
+    /// Only plain commit links for this checkout. Leave PR file and line anchors to the PR.
+    pub fn commit_sha(&self, url: &str) -> Option<String> {
+        let (scheme, rest) = url.split_once("://")?;
+        if !matches!(scheme, "http" | "https") {
+            return None;
+        }
+        let path = rest.split(['?', '#']).next()?.trim_end_matches('/');
+        let (prefix, sha) = path.rsplit_once('/')?;
+        if !full_sha(sha) {
+            return None;
+        }
+        let root = self.web_root()?;
+        let repo = root.split_once("://")?.1;
+        if !prefix.get(..repo.len())?.eq_ignore_ascii_case(repo) {
+            return None;
+        }
+        let route = prefix[repo.len()..].strip_prefix('/')?;
+        if route != self.commit_route()? {
+            let mut parts = route.split('/');
+            let page = parts.next()?;
+            let number = parts.next()?.parse::<u64>().ok()?;
+            let tab = parts.next()?;
+            if number == 0
+                || parts.next().is_some()
+                || url.contains('#')
+                || !matches!(
+                    (self.provider.as_deref()?, page, tab),
+                    ("github", "pull", "commits" | "changes")
+                        | ("forgejo", "pulls", "commits")
+                        | ("bitbucket", "pull-requests", "commits")
+                )
+            {
+                return None;
+            }
+        }
+        Some(sha.to_ascii_lowercase())
+    }
+}
+
+fn full_sha(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_links_stay_in_the_repository_and_keep_pr_anchors() {
+        let sha = "a".repeat(40);
+        let mut repo = RepositoryIdentity {
+            provider: Some("github".into()),
+            canonical_key: "github.com/acme/shop".into(),
+            ..Default::default()
+        };
+        let url = repo.commit_url(&sha).unwrap();
+        assert_eq!(url, format!("https://github.com/acme/shop/commit/{sha}"));
+        assert_eq!(repo.commit_sha(&url.replace("acme", "ACME")), Some(sha.clone()));
+        assert_eq!(repo.commit_sha(&url.replace("shop", "shopper")), None);
+        assert_eq!(repo.commit_sha(&url.replace("github.com", "other.dev")), None);
+        assert_eq!(repo.commit_sha(&url[..url.len() - 1]), None);
+        assert_eq!(repo.commit_sha(&url.replace("shop", "shoé")), None);
+        assert_eq!(repo.commit_sha(&url.replace(&sha, &"z".repeat(40))), None);
+        assert_eq!(repo.commit_sha(&url.replace(&sha, &"é".repeat(20))), None);
+        let pr = url.replace("/commit/", "/pull/42/commits/");
+        assert_eq!(repo.commit_sha(&pr), Some(sha.clone()));
+        assert_eq!(repo.commit_sha(&format!("{pr}#diff-file")), None);
+        repo.provider = Some("gitlab".into());
+        repo.web_url = Some("http://user@git.test:99/group/sub/project/".into());
+        let url = format!("http://git.test:99/group/sub/project/-/commit/{sha}");
+        assert_eq!(repo.commit_url(&sha), Some(url.clone()));
+        assert_eq!(repo.commit_sha(&url), Some(sha));
     }
 }

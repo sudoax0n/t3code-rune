@@ -46,6 +46,11 @@ pub fn body(app: &App, thread: &ThreadRef) -> El {
         return start(app, thread);
     };
     if tab.is_own() {
+        if web_tabs::shown(app).is_none() {
+            let reason =
+                if own { "Unable to open browser" } else { "This environment is not connected." };
+            return centred(prose(app, t(app, reason, &[])));
+        }
         return match &tab.nav_status {
             Nav::LoadFailed { url, code, description, .. } => {
                 unreachable(app, url, *code, description)
@@ -272,7 +277,7 @@ fn not_shown(app: &App, url: &str, download: &Download) -> El {
         .key("browser-file-open")
         .kind(ButtonKind::Outline)
         .size(ButtonSize::Compact)
-        .on_press(move |app, tx| t3_ui::open_link(app, tx, &outside))
+        .on_press(state::outside(app, outside))
         .build(app);
     let save = download.id.clone().map(|id| {
         let name = download.file_name.clone();
@@ -337,7 +342,7 @@ fn ended(app: &App, why: &Ended) -> El {
             .key("browser-ended-open")
             .kind(ButtonKind::Outline)
             .size(ButtonSize::Compact)
-            .on_press(move |app, tx| t3_ui::open_link(app, tx, &url))
+            .on_press(state::outside(app, url))
             .build(app)
     });
     let actions = row().gap(8.0).child(again(label)).children(outside);

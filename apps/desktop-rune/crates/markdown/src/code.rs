@@ -1,6 +1,9 @@
 //! The frames around code, diffs and diagrams: what they are, and what can be done with them.
 
 use std::rc::Rc;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::markdown::{CodeFrame, DiagramFrame, DiffFrame};
@@ -17,7 +20,41 @@ use crate::view::Look;
 
 pub const HEADER: f32 = 32.0;
 
-pub fn code(look: &Look, piece: usize, title: Option<&str>, card: El, frame: &CodeFrame) -> El {
+pub fn shell(language: &str) -> bool {
+    ["sh", "bash", "zsh", "fish", "shell", "powershell", "pwsh"]
+        .iter()
+        .any(|name| language.eq_ignore_ascii_case(name))
+}
+
+/// Rune removes a closed fence's final newline. Any remaining control character
+/// (including another newline) or invisible formatting could disguise the command.
+fn shell_command<'a>(language: &str, source: &'a str, open: bool) -> Option<&'a str> {
+    static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\x{2800}]").unwrap()
+    });
+    let command = source.trim();
+    if open
+        || !shell(language)
+        || command.is_empty()
+        || command.ends_with('\\')
+        || (command.ends_with('`')
+            && (language.eq_ignore_ascii_case("pwsh")
+                || language.eq_ignore_ascii_case("powershell")))
+        || HIDDEN.is_match(source)
+    {
+        return None;
+    }
+    Some(command)
+}
+
+pub fn code(
+    look: &Look,
+    piece: usize,
+    title: Option<&str>,
+    card: El,
+    frame: &CodeFrame,
+    fenced_shell: bool,
+) -> El {
     let block = (piece, frame.index);
     let language = frame.language.filter(|language| !language.is_empty());
     let lead = lead(&look.colors, title, language);
@@ -36,7 +73,21 @@ pub fn code(look: &Look, piece: usize, title: Option<&str>, card: El, frame: &Co
         title: title.map(str::to_owned),
     };
     let picture = take_picture(look, (Mark::CodePicture, block), shot);
-    let tools = [wrap, picture, copy(look, (Mark::Code, block), source)];
+    let run = look.thread.as_ref().filter(|_| look.can_run && fenced_shell).and_then(|thread| {
+        let command = shell_command(language?, frame.source, frame.open)?.to_owned();
+        let thread = thread.clone();
+        Some(tool(look, "run", Icon::Play, &words.run, false, move |app, _, tx| {
+            app.emit(
+                tx,
+                t3_core::intent::RunShellCommand {
+                    thread: thread.clone(),
+                    command: command.clone(),
+                },
+            );
+        }))
+    });
+    let tools =
+        [wrap].into_iter().chain(run).chain([picture, copy(look, (Mark::Code, block), source)]);
     boxed(look, (Mark::Code, block), lead, tools, card)
 }
 
@@ -99,11 +150,11 @@ pub fn lead(c: &Colors, title: Option<&str>, language: Option<&str>) -> El {
     lead.child(label.shrink())
 }
 
-fn boxed<const N: usize>(
+fn boxed(
     look: &Look,
     id: (Mark, Block),
     lead: El,
-    tools: [El; N],
+    tools: impl IntoIterator<Item = El>,
     content: El,
 ) -> El {
     let c = &look.colors;
@@ -220,4 +271,36 @@ fn extension(language: &str) -> Option<String> {
         _ => return Some(language),
     };
     Some(ending.to_owned())
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::shell_command;
+
+    #[test]
+    fn only_complete_visible_single_shell_commands_can_run() {
+        assert_eq!(shell_command("Bash", "  git status  ", false), Some("git status"));
+        assert_eq!(shell_command("pwsh", "Get-Location", false), Some("Get-Location"));
+        assert_eq!(shell_command("pwsh", "Get-Location `", false), None);
+        assert_eq!(shell_command("sh", "pwd", true), None);
+        assert_eq!(shell_command("rust", "pwd", false), None);
+        assert_eq!(shell_command("sh", "echo 你好", false), Some("echo 你好"));
+        for source in [
+            " ",
+            "pwd\n",
+            "pwd\nls",
+            "pwd\r",
+            "pwd \\ ",
+            "pwd\t",
+            "pwd\u{202e}",
+            "pwd\u{200b}",
+            "pwd\u{2028}ls",
+            "pwd\u{2029}ls",
+            "echo ok\u{3164}",
+            "echo ok\u{2800}",
+            "echo ok\u{fe0f}",
+        ] {
+            assert_eq!(shell_command("sh", source, false), None);
+        }
+    }
 }

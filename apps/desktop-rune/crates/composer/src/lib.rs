@@ -6,16 +6,23 @@
 
 mod anywhere;
 mod balance;
+mod chips;
+mod citation;
 mod clones;
 mod commands;
+mod compact;
 mod dictation;
 mod draft;
+mod drops;
+pub use drops::{drop_thread, hold_thread};
 mod folders;
+mod goal;
 mod history;
 mod home;
 mod input;
 mod limits;
 mod markdown;
+pub mod notes;
 mod offline;
 mod queued;
 mod reply;
@@ -29,6 +36,7 @@ mod typing;
 mod unsent;
 mod view;
 mod welcome;
+mod workspace;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -43,28 +51,34 @@ use draft::Draft;
 pub use offline::Away;
 pub use reply::{lead, reply_to};
 pub use saved::save_all as save_drafts;
-pub use send::send_apart;
+pub use send::{send_apart, side_chat_blocked, start_side_chat};
 pub use stop::{is_stopping, stop_background};
 pub use unsent::{Unsent, discard_if_blank, discard_unsent, first_line, is_blank, unsent};
 pub use view::{drop_target, embedded};
+pub use workspace::MissingWorkspace;
 
 #[derive(Default)]
 pub(crate) struct Composer {
     pub drafts: HashMap<ThreadRef, Draft>,
+    /// The sender owns these records until the message succeeds or goes back into a draft.
+    pub sending: Vec<std::sync::Weak<serde_json::Value>>,
     /// The drafts of threads whose queued message is being edited.
     pub aside: HashMap<ThreadRef, queued::Aside>,
     /// New threads being written, one per project and group. The home page shows the first.
     pub homes: Vec<home::Home>,
     pub preparing: HashSet<input::Worktree>,
+    pub forcing: HashSet<ThreadRef>,
     pub stops: HashMap<ThreadRef, stop::Stop>,
     /// Sends that wait for their attachments.
     pub held: HashMap<ThreadRef, send::How>,
     /// New threads whose least busy machine is being looked for.
     pub checks: HashMap<ThreadRef, balance::Check>,
-    /// Sends that wait for that machine.
+    /// Sends waiting for a machine choice or its worktree commands. Edits cancel the wait.
     pub finding: HashMap<ThreadRef, t3_store::Id>,
     /// Threads being resumed.
     pub resuming: HashSet<ThreadRef>,
+    /// Waiting for the server to accept /compact before queuing the prompt.
+    pub compacting: HashSet<ThreadRef>,
     pub dictation: dictation::Dictation,
     pub suggestion: suggestion::Suggestion,
     /// The thread that shows its usage limits.
@@ -83,11 +97,9 @@ pub(crate) struct Composer {
 /// The home page, which was on screen already, shows another new thread.
 pub struct NewThreadShown;
 
-/// Something changed what is written in a thread's composer.
-pub struct Edited(pub ThreadRef);
-
 #[derive(Default)]
 struct EditorMotion {
+    over: Option<ThreadRef>,
     /// How tall each thread's text is, moving while it gets or loses a line.
     pub rooms: RefCell<HashMap<ThreadRef, Live<f32>>>,
     pub places: RefCell<HashMap<ThreadRef, EditorPlace>>,
@@ -95,6 +107,7 @@ struct EditorMotion {
 
 /// Where the editor stands in the box, which a question takes over until it is answered.
 pub(crate) struct EditorPlace {
+    pub bounds: Live<[f32; 4]>,
     /// Moves only while the editor comes back.
     pub height: Live<f32>,
     /// How tall the editor was when the question took over.
@@ -111,7 +124,9 @@ impl Composer {
 }
 
 fn keeps_machine(app: &App, thread: &ThreadRef) -> bool {
-    t3_attachments::count(app, thread) > 0 || secrets::has_any(app, thread)
+    t3_attachments::count(app, thread) > 0
+        || secrets::has_any(app, thread)
+        || t3_terminal::has_sessions(app, thread)
 }
 
 /// Tells when the side panel covers a thread's composer, which then takes no keys meant for nobody.
@@ -127,25 +142,55 @@ pub fn register(app: &mut App) {
         ..Composer::default()
     };
     app.insert(composer);
+    app.insert_per_window::<send::approval::Review>();
+    app.insert(t3_core::HomeThread(|app| {
+        current(app).filter(|thread| t3_branch::project_folder(app, thread).is_some())
+    }));
     app.insert_per_window::<EditorMotion>();
     app.fill(Slot::Composer, view::composer);
     t3_branch::keep_machine_while(app, keeps_machine);
+    citation::register(app);
+    t3_branch::keep_project_while(app, t3_terminal::has_sessions);
     clones::register(app);
     commands::register(app);
     dictation::register(app);
     app.on(folders::added);
     home::register(app);
     input::register(app);
+    workspace::register(app);
     offline::register(app);
     stop::register(app);
     suggestion::register(app);
+    app.on::<intent::ComposeTask>(|app, tx, draft| {
+        let thread = match &draft.target {
+            intent::DraftTarget::Project { environment, project } => {
+                let thread = home::start_in_tab(app, tx, environment, project);
+                t3_branch::start_in_project(app, &thread);
+                thread
+            }
+            intent::DraftTarget::Thread(thread) => {
+                let edit = &mut app.get_mut::<Composer>().draft_mut(thread).edit;
+                edit.set_caret(edit.text.len());
+                thread.clone()
+            }
+        };
+        for (label, body) in &draft.context {
+            input::add_context(app, tx, &thread, label, body);
+        }
+        if !draft.prompt.is_empty() {
+            insert(app, tx, &thread, &draft.prompt);
+        }
+        match draft.target {
+            intent::DraftTarget::Project { .. } => show_draft(app, tx, &thread),
+            intent::DraftTarget::Thread(_) => focus(app, tx, &thread),
+        }
+    });
     app.on::<intent::InsertText>(|app, tx, it| {
         insert(app, tx, &it.thread, &it.text);
         focus(app, tx, &it.thread);
     });
     app.on::<intent::AddContext>(|app, tx, it| {
-        input::add_context(app, tx, &it.thread, &it.label, &it.body);
-        focus(app, tx, &it.thread);
+        notes::add(app, tx, &it.thread, &it.label, &it.body);
     });
     app.on::<intent::Navigate>(|app, tx, it| {
         saved::save_all(app);
@@ -292,7 +337,7 @@ fn provider_agent<'a>(app: &'a App, thread: &ThreadRef) -> Option<&'a t3_store::
 }
 
 fn read_only(app: &App, thread: &ThreadRef) -> bool {
-    provider_agent(app, thread).is_some()
+    app.get::<t3_store::Store>().is_peer_thread(thread) || provider_agent(app, thread).is_some()
 }
 
 /// Whether a request takes the place of the message box, or will once the conversation is here.
@@ -317,15 +362,6 @@ pub fn add_thread(app: &mut App, tx: &mut Tx, parent: &ThreadRef, child: &Thread
     if it.latest_user_message_at.is_none() || read_only(app, parent) {
         return;
     }
-    let (link, t3_composer_menus::Pill::Context { record }) =
-        t3_composer_menus::thread_link(&child.environment, it)
-    else {
-        return;
-    };
-    let draft = app.get_mut::<Composer>().draft_mut(parent);
-    let at = draft.edit.text.len();
-    let gap = if at == 0 || draft.edit.text.ends_with(char::is_whitespace) { "" } else { " " };
-    draft.add_context(record);
-    input::replace(app, tx, parent, at..at, &format!("{gap}{link}"));
-    focus(app, tx, parent);
+    let link = t3_composer_menus::thread_link(&child.environment, it);
+    drops::context(app, tx, parent, link);
 }

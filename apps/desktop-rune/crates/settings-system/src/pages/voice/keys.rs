@@ -108,9 +108,9 @@ pub fn open(
     provider: &'static str,
 ) {
     let active = match purpose {
-        Purpose::Dictation => consent::choice(app)
-            .flatten()
-            .is_some_and(|to| to.provider() == Some(provider) && *to.environment() == *environment),
+        Purpose::Dictation => consent::choice(app).flatten().is_some_and(|to| {
+            to.provider() == Some(provider) && to.environment() == Some(&*environment)
+        }),
         Purpose::ReadAloud => {
             let now = &client::settings(app).read_aloud;
             now.provider.as_str() == provider
@@ -181,7 +181,7 @@ fn enable(app: &mut App, tx: &mut Tx) {
             let model = dialog.routed().then(|| DEFAULT_ROUTER_MODEL.to_owned());
             let provider = provider.to_owned();
             let to = Destination::Cloud { environment_id: environment, provider, model };
-            consent::choose(app, Some(to));
+            consent::choose(app, tx, Some(to));
         }
         Purpose::ReadAloud => {
             let provider = match provider {

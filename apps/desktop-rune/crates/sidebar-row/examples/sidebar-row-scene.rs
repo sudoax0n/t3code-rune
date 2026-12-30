@@ -1,5 +1,5 @@
 //! Every kind of row over the fixtures. `SCENE=folders` or `SCENE=folder-lines` shows the project
-//! folder looks, `SCENE=layout` a custom row layout.
+//! folder looks, `SCENE=layout` a custom row layout and `SCENE=tint` a colored group.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -24,7 +24,22 @@ fn setup(app: &mut App) {
     t3_sidebar_row::register(app);
     t3_store::fixtures::fill(app);
     let scene = scene();
+    if scene == "tint" {
+        let group = serde_json::json!({
+            "id":"release", "name":"Release 4.2",
+            "icon":{"kind":"lucide", "name":"rocket", "color":"blue"}
+        });
+        for thread in ["merged", "grouped"] {
+            t3_store::fixtures::patch(
+                app,
+                &mut Tx::default(),
+                thread,
+                serde_json::json!({"group":group}),
+            );
+        }
+    }
     client::update(app, &mut Tx::default(), |settings| {
+        settings.sidebar_thread_group_tint = scene == "tint";
         settings.boring_sidebar_enabled = scene.starts_with("folder");
         settings.boring_sidebar_multiline_rows = scene == "folder-lines";
         if scene == "layout" {

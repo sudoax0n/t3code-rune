@@ -1,7 +1,7 @@
 //! What can be done with a picture or video: copy it, save it, or find its file.
 
 use rune::{El, Tx};
-use t3_core::intent::{OpenPanel, Panel};
+use t3_core::intent::OpenFileLink;
 use t3_core::{App, ThreadRef};
 use t3_prefs::t;
 use t3_ui::{Icon, MenuItem, Toast, context_menu, dismiss_toast, toast};
@@ -34,8 +34,10 @@ pub(crate) fn with_menu(
         if let Some((path, thread)) = item.path.clone().zip(thread.cloned()) {
             let open = MenuItem::new(t!(app, "Open in file viewer")).icon(Icon::PanelRight);
             menu = menu.item(open.on_select(move |app, tx| {
-                let panel = Panel::File { path: path.clone(), line: None };
-                app.emit(tx, OpenPanel { thread: thread.clone(), panel });
+                app.emit(
+                    tx,
+                    OpenFileLink { thread: thread.clone(), path: path.clone(), line: None },
+                );
             }));
         }
         let (saved, copied) = (item.clone(), item.clone());
@@ -46,6 +48,12 @@ pub(crate) fn with_menu(
             let copy = MenuItem::new(t!(app, "Copy image")).icon(Icon::Copy);
             menu = menu.item(copy.on_select(move |app, tx| copy_image(app, tx, &copied)));
         }
+        let file = item.clone();
+        let copy = MenuItem::new(t!(app, "Copy file")).icon(Icon::Files);
+        menu = menu.item(copy.on_select(move |app, tx| {
+            let copy = t3_files::clipboard::FileCopy::begin(app, tx);
+            local_file(app, &file, move |app, tx, result| copy.finish(app, tx, result));
+        }));
         menu
     })
 }
@@ -97,6 +105,29 @@ pub(crate) fn save(
                 Err(why) => finish(app, tx, Err(why)),
             }
         });
+    });
+}
+
+/// Keep the original bytes and name, including for formats the viewer decodes to pixels.
+pub(crate) fn local_file(
+    app: &mut App,
+    item: &Media,
+    done: impl FnOnce(&mut App, &mut Tx, Result<std::path::PathBuf, String>) + Send + 'static,
+) {
+    let name = item.name.clone();
+    media::fetch(app, &item.source, move |app, tx, result| {
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(why) => return done(app, tx, Err(why)),
+        };
+        let write = move || {
+            t3_files::clipboard::stage(&name, |path| {
+                use std::io::Write;
+                std::fs::File::create_new(path)?.write_all(&bytes)
+            })
+            .map_err(|e| e.to_string())
+        };
+        media::away(app, write, done);
     });
 }
 

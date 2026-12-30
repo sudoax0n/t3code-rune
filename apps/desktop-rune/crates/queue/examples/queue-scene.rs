@@ -54,6 +54,7 @@ fn setup(app: &mut App) {
         close_edit,
         leave_edit,
         at_start: |_, _| true,
+        workspace_missing: |_, _| false,
     };
     t3_queue::connect_composer(app, composer);
 }

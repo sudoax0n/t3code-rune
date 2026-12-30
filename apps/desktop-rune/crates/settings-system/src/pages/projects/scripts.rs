@@ -213,7 +213,7 @@ impl FileScript {
 
 /// The scripts in a `t3.json`, or `None` when the app cannot read it.
 pub fn read_file(contents: &str) -> Option<Vec<FileScript>> {
-    let file: Value = serde_json::from_str(&plain_json(contents)).ok()?;
+    let file: Value = server::project_file(contents)?;
     let scripts = match file.as_object()?.get("scripts") {
         Some(scripts) => Vec::<FileScript>::deserialize(scripts).ok()?,
         None => Vec::new(),
@@ -235,45 +235,6 @@ pub fn importable(file: &[FileScript], scripts: &[ProjectScript]) -> Vec<FileScr
         })
     };
     file.iter().filter(|script| !has(script)).cloned().collect()
-}
-
-/// People write the file by hand, so comments and trailing commas are fine.
-fn plain_json(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text.chars().peekable();
-    let mut quoted = false;
-    while let Some(c) = rest.next() {
-        match (c, rest.peek()) {
-            ('\\', _) if quoted => {
-                out.push(c);
-                out.extend(rest.next());
-            }
-            ('"', _) => {
-                quoted = !quoted;
-                out.push(c);
-            }
-            ('/', Some('/')) if !quoted => while rest.next_if(|c| *c != '\n').is_some() {},
-            ('/', Some('*')) if !quoted => {
-                rest.next();
-                let mut last = ' ';
-                for c in rest.by_ref() {
-                    if (last, c) == ('*', '/') {
-                        break;
-                    }
-                    last = c;
-                }
-            }
-            (']' | '}', _) if !quoted => {
-                let kept = out.trim_end().len();
-                if out[..kept].ends_with(',') {
-                    out.truncate(kept - 1);
-                }
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 #[cfg(test)]

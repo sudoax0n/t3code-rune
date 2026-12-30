@@ -39,6 +39,7 @@ pub fn can_change_project(app: &App, environment: &str, thread: &Thread) -> bool
         && lineage.relationship_to_parent != Some(Relationship::Subagent)
         && app.environments.contains_key(environment)
         && server::capability(app, environment, "threadWorkspaceMoves")
+        && crate::live::grants(app, environment).operate
 }
 
 /// Asks which project the thread goes to.

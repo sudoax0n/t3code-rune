@@ -21,22 +21,38 @@ mod xauth;
 use rune::{Key, KeyEvent, Mods, SharedWindowSpec, Tx};
 use t3_core::{App, activity};
 
-pub use links::{AppLink, app_id, link_prompt, show_thread, shows_as_written, take_pairing_link};
+pub use links::{
+    AppLink, WebLink, app_id, link_prompt, show_thread, shows_as_written, take_pairing_link,
+};
 pub use menu::keep_from_menu;
 pub use shortcut::{GlobalShortcut, listen as listen_everywhere};
-pub use snapshot::{capture_window, set_snapshot_target, snapshot_available, snapshot_problem};
+pub use snapshot::{
+    capture_window, set_snapshot_target, snapshot_available, snapshot_keys, snapshot_problem,
+};
 pub use sound::{Sound, play as play_sound};
 #[doc(hidden)]
 pub use updates::pretend as pretend_update;
 pub use updates::{
-    UpdateChanged, UpdateStatus, Updates, check as check_for_updates, download as download_update,
-    install as install_update, prepare as prepare_update, set_automatic as set_automatic_updates,
-    updates,
+    UpdateChanged, UpdateStatus, Updates, check as check_for_updates, install as install_update,
+    prepare as prepare_update, release_notes, review as review_update, updates,
 };
-pub use window::{NAME, initial_size, is_focused, reset_zoom, set_taskbar, zoom_in, zoom_out};
+pub use window::{
+    NAME, initial_size, is_focused, reset_zoom, scale, set_taskbar, thread_title, zoom_in, zoom_out,
+};
+
+/// The executable that will still exist when this AppImage is unmounted.
+pub fn launcher_path() -> std::io::Result<std::path::PathBuf> {
+    updates::app_image().map_or_else(std::env::current_exe, Ok)
+}
 
 /// One of the app's windows came to the front.
 pub struct WindowFocused;
+
+/// A window lost keyboard focus, including when another app window took it.
+pub struct WindowBlurred;
+
+/// The modifier keys held in this window changed.
+pub struct ModifiersChanged(pub Mods);
 
 /// The main window closed, possibly leaving the app running.
 pub struct WindowClosed;
@@ -132,6 +148,8 @@ fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_modifiers(app: &mut App, mods: Mods, tx: &mut Tx) {
+    app.emit(tx, ModifiersChanged(mods));
+    app.emit(tx, mods);
     quit::on_modifiers(app, mods, tx);
     menu::on_modifiers(app, mods, tx);
 }
@@ -150,6 +168,9 @@ pub fn configure_window(app: &App, spec: SharedWindowSpec<App>) -> SharedWindowS
 }
 
 fn on_focus(app: &mut App, focused: bool, tx: &mut Tx) {
+    if !focused {
+        app.emit(tx, WindowBlurred);
+    }
     // Going from one window to another can report the new focus before the lost one.
     if !focused && !app.is_front() {
         return;
@@ -163,6 +184,7 @@ fn on_focus(app: &mut App, focused: bool, tx: &mut Tx) {
         #[cfg(target_os = "macos")]
         secure_input::window_blurred();
         presence::changed(app);
+        app.emit(tx, Mods::default());
         menu::disarm(app);
         quit::cancel(app, tx);
     }

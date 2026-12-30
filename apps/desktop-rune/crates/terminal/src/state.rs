@@ -1,13 +1,13 @@
 //! What the window remembers: open sessions, how each thread arranges them, and what the servers
 //! say is running.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rune::{Live, TextEdit, Tx};
 use serde_json::{Value, json};
-use t3_core::{App, EnvironmentId, Route, StreamEvent, Subscription, ThreadRef};
+use t3_core::{App, EnvironmentId, StreamEvent, Subscription, ThreadRef};
 use t3_prefs::{t, ui_state};
 
 use crate::find::Find;
@@ -68,7 +68,7 @@ pub struct Terminals {
     pub rooms: RefCell<HashMap<ThreadRef, Live<f32>>>,
     layouts: RefCell<HashMap<Place, Layout>>,
     feeds: HashMap<EnvironmentId, Feed>,
-    /// Closed here, until the server says so too.
+    /// Reserve the id until the close reply, even if metadata arrives first.
     closing: HashSet<Key>,
 }
 
@@ -81,6 +81,8 @@ struct Feed {
     fresh: bool,
     manager: Option<String>,
     terminals: HashMap<Key, Summary>,
+    // Shared by all visible rows until terminal metadata changes.
+    running: OnceCell<HashMap<Arc<str>, usize>>,
 }
 
 struct Summary {
@@ -89,11 +91,12 @@ struct Summary {
     cwd: String,
 }
 
-pub fn current_thread(app: &App) -> Option<ThreadRef> {
-    match &app.route {
-        Route::Thread(thread) => Some(thread.clone()),
-        _ => None,
-    }
+/// A draft with a shell must start on the same machine, even if the drawer is hidden.
+pub fn has_sessions(app: &App, thread: &ThreadRef) -> bool {
+    app.try_get::<Terminals>().is_some()
+        && [Place::drawer(thread), Place::panel(thread)]
+            .iter()
+            .any(|place| !layout(app, place).groups.is_empty())
 }
 
 pub fn layout(app: &App, place: &Place) -> Layout {
@@ -133,7 +136,12 @@ fn follow(app: &App, place: &Place, layout: &mut Layout, before: &HashSet<Key>) 
     let terminals = app.get::<Terminals>();
     let Some(feed) = terminals.feeds.get(&place.thread.environment) else { return };
     let here = |key: &&Key| key.thread == place.thread;
-    let seen = before.iter().filter(here).map(|key| key.id.to_string()).collect();
+    let seen = before
+        .iter()
+        .filter(here)
+        .filter(|key| !terminals.closing.contains(key))
+        .map(|key| key.id.to_string())
+        .collect();
     let mut listed: Vec<String> = feed
         .terminals
         .keys()
@@ -217,6 +225,7 @@ fn summary(environment: &EnvironmentId, value: &Value) -> Option<(Key, Summary)>
 fn heard(app: &mut App, environment: &EnvironmentId, event: &Value) {
     let terminals = app.get_mut::<Terminals>();
     let Some(feed) = terminals.feeds.get_mut(environment) else { return };
+    feed.running.take();
     let before;
     let mut threads: HashSet<ThreadRef> = HashSet::new();
     match event.get("type").and_then(Value::as_str) {
@@ -253,12 +262,15 @@ fn heard(app: &mut App, environment: &EnvironmentId, event: &Value) {
             let Some((key, _)) = summary(environment, event) else { return };
             before = feed.terminals.keys().cloned().collect();
             feed.terminals.remove(&key);
-            terminals.closing.remove(&key);
             threads.insert(key.thread);
         }
         _ => return,
     }
     threads.iter().for_each(|thread| reconcile(app, thread, &before));
+}
+
+pub fn is_closing(app: &App, key: &Key) -> bool {
+    app.get::<Terminals>().closing.contains(key)
 }
 
 pub fn closing(app: &mut App, key: &Key) {
@@ -271,6 +283,7 @@ pub fn closed(app: &mut App, key: &Key, done: bool) {
     terminals.closing.remove(key);
     if done && let Some(feed) = terminals.feeds.get_mut(&key.thread.environment) {
         feed.terminals.remove(key);
+        feed.running.take();
     }
 }
 
@@ -280,17 +293,16 @@ pub fn free_id(app: &App, thread: &ThreadRef) -> String {
     let panel = layout(app, &Place::panel(thread));
     let terminals = app.get::<Terminals>();
     let feed = terminals.feeds.get(&thread.environment);
-    next_id(|id| {
-        let key = Key::new(thread, id);
-        drawer.contains(id)
-            || panel.contains(id)
-            || terminals.closing.contains(&key)
-            || feed.is_some_and(|feed| feed.terminals.contains_key(&key))
-    })
+    let remote = feed.into_iter().flat_map(|feed| feed.terminals.keys());
+    let known = remote.chain(&terminals.closing).filter(|key| &key.thread == thread);
+    let mut taken: HashSet<_> = known.filter_map(|key| number(&key.id)).collect();
+    taken.extend(drawer.ids().chain(panel.ids()).filter_map(|id| number(id)));
+    next_id(|id| number(id).is_some_and(|n| taken.contains(&n)))
 }
 
 fn number(id: &str) -> Option<u32> {
-    id.strip_prefix("term-").or_else(|| id.strip_prefix("terminal-"))?.parse().ok()
+    let rest = id.strip_prefix("term-").or_else(|| id.strip_prefix("terminal-"))?;
+    rest.split('-').next()?.parse().ok()
 }
 
 fn current_feed<'a>(app: &'a App, thread: &ThreadRef) -> Option<&'a Feed> {
@@ -298,11 +310,32 @@ fn current_feed<'a>(app: &'a App, thread: &ThreadRef) -> Option<&'a Feed> {
     feed.fresh.then_some(feed)
 }
 
+/// Only shells with a running subprocess count, across the drawer and panel.
+pub fn running_count(app: &App, thread: &ThreadRef) -> usize {
+    let Some(feed) = current_feed(app, thread) else { return 0 };
+    let counts = feed.running.get_or_init(|| {
+        let mut counts = HashMap::new();
+        for (key, summary) in &feed.terminals {
+            if summary.busy {
+                *counts.entry(key.thread.thread.clone()).or_default() += 1;
+            }
+        }
+        counts
+    });
+    counts.get(&thread.thread).copied().unwrap_or_default()
+}
+
 /// Whether a terminal is running a subprocess according to the latest metadata.
 pub fn is_busy(app: &App, thread: &ThreadRef, id: &Arc<str>) -> bool {
     let Some(feed) = current_feed(app, thread) else { return false };
     let key = Key { thread: thread.clone(), id: id.clone() };
     feed.terminals.get(&key).is_some_and(|summary| summary.busy)
+}
+
+/// An idle shell may have changed directory or have input waiting at the prompt.
+/// Two clicks before the next terminal snapshot must also get different shells.
+pub fn command_terminal(app: &App, thread: &ThreadRef) -> Arc<str> {
+    format!("{}-{}", free_id(app, thread), t3_store::new_id()).into()
 }
 
 /// Reuse an idle shell unless the script needs a dedicated one. Until a fresh snapshot
@@ -320,10 +353,7 @@ pub fn script_terminal(app: &App, thread: &ThreadRef, dedicated: bool) -> Arc<st
         }
         // Both term-3 and terminal-3-<uuid> occupy number 3.
         let id = &key.id;
-        let Some(rest) = id.strip_prefix("term-").or_else(|| id.strip_prefix("terminal-")) else {
-            continue;
-        };
-        let Some(n) = rest.split('-').next().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let Some(n) = number(id) else { continue };
         taken.insert(n);
         if !terminal.busy
             && !dedicated
@@ -377,7 +407,7 @@ pub fn folder(app: &App, key: &Key) -> Option<String> {
 }
 
 pub fn key(place: &Place, id: &str) -> Key {
-    Key { thread: place.thread.clone(), id: Arc::from(id) }
+    Key::new(&place.thread, id)
 }
 
 #[cfg(test)]
@@ -398,7 +428,7 @@ mod tests {
             env,
             &json!({ "type": "snapshot", "terminals": [
                 { "threadId": "a", "terminalId": "term-1", "hasRunningSubprocess": true },
-                { "threadId": "b", "terminalId": "term-2" },
+                { "threadId": "b", "terminalId": "term-2", "hasRunningSubprocess": true },
             ] }),
         );
         assert!(is_busy(&app, &thread, &"term-1".into()));
@@ -410,9 +440,14 @@ mod tests {
                 "threadId": "a", "terminalId": "terminal-2-0af3", "hasRunningSubprocess": false
             }}),
         );
+        assert_eq!(running_count(&app, &thread), 1);
         assert_eq!(&*script_terminal(&app, &thread, false), "terminal-2-0af3");
         assert_eq!(&*script_terminal(&app, &thread, true), "term-3");
+        let first = command_terminal(&app, &thread);
+        assert_eq!(number(&first), Some(3));
+        assert_ne!(first, command_terminal(&app, &thread));
         heard(&mut app, env, &json!({ "type": "remove", "threadId": "a", "terminalId": "term-1" }));
+        assert_eq!(running_count(&app, &thread), 0);
         assert_eq!(&*script_terminal(&app, &thread, true), "term-1");
 
         heard(
@@ -425,7 +460,20 @@ mod tests {
         assert!(is_busy(&app, &thread, &"terminal-2-0af3".into()));
         assert_eq!(&*script_terminal(&app, &thread, false), "term-1");
 
+        assert_eq!(running_count(&app, &thread), 1);
+        heard(
+            &mut app,
+            env,
+            &json!({ "type": "upsert", "terminal": {
+                "threadId": "a", "terminalId": "terminal-2-0af3", "hasRunningSubprocess": false
+            }}),
+        );
+        assert_eq!(running_count(&app, &thread), 0);
+        let other = ThreadRef { environment: env.clone(), thread: "b".into() };
+        assert_eq!(running_count(&app, &other), 1);
         disconnect(&mut app, env);
+        assert_eq!(running_count(&app, &other), 0);
+        assert_eq!(running_count(&app, &thread), 0);
         assert!(script_terminal(&app, &thread, false).starts_with("term-1-"));
         connect(&mut app, env);
         assert!(script_terminal(&app, &thread, false).starts_with("term-1-"));

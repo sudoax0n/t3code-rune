@@ -36,6 +36,10 @@ pub fn to(method: &str, payload: &Value) -> Option<Value> {
             { "path": "/home/dev/atlas-infra", "name": "atlas-infra", "state": "ready" },
             { "path": "/home/dev/atlas-ios", "name": "atlas-ios", "state": "ready" },
         ] }),
+        "pullRequests.changeBreakdown" => json!({
+            "code":{"additions":300,"deletions":90},"tests":{"additions":112,"deletions":6},
+            "mocks":{"additions":0,"deletions":0},"generated":{"additions":0,"deletions":0}
+        }),
         "pullRequests.detail" => pull(payload["number"].as_u64()?),
         "pullRequests.checks" => {
             json!({ "state": "open", "checks": checks(payload["number"].as_u64()?) })

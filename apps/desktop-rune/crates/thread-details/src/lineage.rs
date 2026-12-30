@@ -295,11 +295,11 @@ pub(crate) fn sections(app: &App, thread: &ThreadRef) -> Vec<El> {
             if agents.any(is_open) { LIST_WITH_WORKFLOW } else { LIST }
         };
         let mut body: Vec<El> = Vec::new();
-        body.extend(delegated.and_then(|from| delegated_row(app, from)));
+        body.extend(delegated.and_then(|from| delegated_row(app, thread, from)));
         let rows = related.iter().filter_map(|it| row_of(app, thread, it)).collect();
         body.extend(list(app, thread, "related", LIST, rows));
         let rows = active.iter().filter_map(|it| row_of(app, thread, it));
-        let rows = rows.chain(remote_active.iter().map(|it| remote_row(app, it))).collect();
+        let rows = rows.chain(remote_active.iter().map(|it| remote_row(app, thread, it))).collect();
         body.extend(list(app, thread, "active", height(&active), rows));
         if previous_count > 0 {
             let name_of_fold = fold(thread, "previousAgents");
@@ -321,7 +321,8 @@ pub(crate) fn sections(app: &App, thread: &ThreadRef) -> Vec<El> {
                 set_unfolded(app, tx, &name_of_fold, !open, false);
             }));
             let rows = previous.iter().filter_map(|it| row_of(app, thread, it));
-            let rows = rows.chain(remote_previous.iter().map(|it| remote_row(app, it))).collect();
+            let rows =
+                rows.chain(remote_previous.iter().map(|it| remote_row(app, thread, it))).collect();
             let rows =
                 col().w_full().children(list(app, thread, "previous", height(&previous), rows));
             body.push(motion::expand("previous-agents-list", open, rows));

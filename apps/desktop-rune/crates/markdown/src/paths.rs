@@ -106,7 +106,7 @@ const COUNTRY_ENDINGS: [&str; 32] = [
 ];
 
 fn digits_before(text: &str, end: usize) -> usize {
-    end - text[..end].bytes().rev().take_while(u8::is_ascii_digit).count()
+    end - text.as_bytes()[..end].iter().rev().take_while(|b| b.is_ascii_digit()).count()
 }
 
 /// Splits `:12`, `:12:5` or `:12-20` off the end.
@@ -115,13 +115,16 @@ fn split_suffix(path: &str) -> Option<(&str, FileLink)> {
     if last == path.len() || last == 0 {
         return None;
     }
-    let number = |text: &str| text.parse::<u32>().ok();
     let joint = path.as_bytes()[last - 1];
+    if !matches!(joint, b':' | b'-') {
+        return None;
+    }
+    let number = |text: &str| text.parse::<u32>().ok();
     let first = digits_before(path, last - 1);
     let has_first = first < last - 1 && first > 0 && path.as_bytes()[first - 1] == b':';
     let tail = number(&path[last..]);
     match joint {
-        b':' | b'-' if has_first => {
+        _ if has_first => {
             let line = number(&path[first..last - 1]);
             let (column, end_line) = if joint == b':' { (tail, None) } else { (None, tail) };
             Some((&path[..first - 1], place(line, column, end_line)))
@@ -173,13 +176,17 @@ fn split_place(path: &str, hash: &str) -> FileLink {
     FileLink { path: path.to_owned(), ..read_hash(hash).unwrap_or_default() }
 }
 
+/// What follows a drive root or the two backslashes of a network path.
+fn windows_body(path: &str) -> Option<&str> {
+    match path.as_bytes() {
+        [b'\\', b'\\', ..] => Some(&path[2..]),
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => Some(&path[3..]),
+        _ => None,
+    }
+}
+
 pub fn is_windows_absolute(path: &str) -> bool {
-    let b = path.as_bytes();
-    path.starts_with("\\\\")
-        || (b.len() > 2
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'/' | b'\\'))
+    windows_body(path).is_some()
 }
 
 pub fn is_absolute(path: &str) -> bool {
@@ -317,12 +324,10 @@ pub fn from_code(code: &str) -> Option<FileLink> {
 /// Inline code with spaces is a file only when it is absolute and every word is a plain name, so
 /// `/Users/me/Mobile Documents/a - b.md` is one and `/usr/bin/python3 -m venv .venv` is not.
 fn is_spaced_path(text: &str) -> bool {
-    let body = match text {
-        _ if is_windows_absolute(text) => &text[3..],
-        _ => match text.strip_prefix("~/").or_else(|| text.strip_prefix('/')) {
-            Some(body) => body,
-            None => return false,
-        },
+    let Some(body) =
+        windows_body(text).or_else(|| text.strip_prefix("~/")).or_else(|| text.strip_prefix('/'))
+    else {
+        return false;
     };
     let body = split_suffix(body).map_or(body, |(body, _)| body);
     let plain = |c: char| c.is_alphanumeric() || "._$+@()[]- /\\".contains(c);
@@ -333,7 +338,11 @@ fn is_spaced_path(text: &str) -> bool {
         return false;
     }
     let (before, after) = body.split_once(' ').unwrap_or((body, ""));
-    let folders = before.rsplit_once(['/', '\\']).map_or("", |(folders, _)| folders);
+    let mut folders = before.rsplit_once(['/', '\\']).map_or("", |(folders, _)| folders);
+    if text.starts_with("\\\\") {
+        // The first part of a network path is the server, which may be called anything.
+        folders = folders.split_once(['/', '\\']).map_or("", |(_, folders)| folders);
+    }
     if folders.split(['/', '\\']).any(|folder| matches!(folder, "bin" | "sbin")) {
         return false;
     }
@@ -427,13 +436,31 @@ pub fn names_file(label: &str, file: &FileLink) -> bool {
         || real.strip_suffix(&*named).is_some_and(|r| r.ends_with('/'))
 }
 
+/// How the panel names a file: the same for a link written either way on Windows, so a file has
+/// one tab.
+pub fn in_panel(path: &str, root: Option<&str>) -> String {
+    let relative = relative_to(path, root);
+    if root.is_some_and(is_windows_absolute) && !is_absolute(relative) {
+        return relative.replace('\\', "/");
+    }
+    relative.to_owned()
+}
+
 /// `path` under `root`, or the path as it is when it is elsewhere.
 pub fn relative_to<'a>(path: &'a str, root: Option<&str>) -> &'a str {
     let path = path.strip_prefix("./").unwrap_or(path);
-    root.and_then(|root| path.strip_prefix(root.trim_end_matches('/')))
-        .and_then(|rest| rest.strip_prefix('/'))
+    root.and_then(|root| path.strip_prefix(root.trim_end_matches(['/', '\\'])))
+        .and_then(|rest| rest.strip_prefix(['/', '\\']))
         .filter(|rest| !rest.is_empty())
         .unwrap_or(path)
+}
+
+/// Both separators matter because a link can be for a different operating system.
+pub fn in_workspace(relative: &str) -> bool {
+    !relative.is_empty()
+        && !relative.starts_with(['/', '\\', '~'])
+        && !relative.contains([':', '\0'])
+        && !relative.split(['/', '\\']).any(|step| step == "..")
 }
 
 pub fn join(root: &str, path: &str) -> String {
@@ -466,10 +493,38 @@ pub fn tidy(path: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn message_links_stay_inside_the_sending_workspace() {
+        for path in [
+            "/other/a.txt",
+            "/work/app2/a.txt",
+            "../a.txt",
+            r"src\..\..\a.txt",
+            r"C:\other\a.txt",
+            r"\\host\share\a.txt",
+            "~/a.txt",
+        ] {
+            assert!(!in_workspace(relative_to(path, Some("/work/app"))), "{path}");
+        }
+        assert_eq!(relative_to(r"C:\code\src\a.rs", Some(r"C:\code")), r"src\a.rs");
+        assert!(in_workspace(relative_to("/work/app/文件.rs", Some("/work/app"))));
+    }
+
     fn code(text: &str) -> Option<String> {
         from_code(text).map(|file| {
             file.position().map_or(file.path.clone(), |place| format!("{} {place}", file.path))
         })
+    }
+
+    #[test]
+    fn a_windows_file_has_one_name_in_the_panel() {
+        let root = Some("C:\\work\\demo");
+        for path in ["src/app.ts", "src\\app.ts", "C:\\work\\demo\\src\\app.ts"] {
+            assert_eq!(in_panel(path, root), "src/app.ts", "{path}");
+        }
+        assert_eq!(in_panel("D:\\else\\app.ts", root), "D:\\else\\app.ts");
+        // Elsewhere a backslash can be part of the name.
+        assert_eq!(in_panel("odd\\name", Some("/work")), "odd\\name");
     }
 
     #[test]
@@ -483,7 +538,9 @@ mod tests {
             ("/home/me/a.rs", "/home/me/a.rs"),
             ("docker/Dockerfile", "docker/Dockerfile"),
             ("/Users/me/Mobile Documents/a - b.md", "/Users/me/Mobile Documents/a - b.md"),
+            (r"\\東京\Shared Docs\file.md", r"\\東京\Shared Docs\file.md"),
             ("allocator.cc:217", "allocator.cc L217"),
+            ("\\\\bin\\share\\report final.md", "\\\\bin\\share\\report final.md"),
         ] {
             assert_eq!(code(text).as_deref(), Some(expected), "{text}");
         }
@@ -502,6 +559,11 @@ mod tests {
             "!dist/a.js",
             "https://a.dev/x.js",
             "I/W217:220",
+            "abc→1",
+            "0→1",
+            "8.83→3.16",
+            "\\\\→ a",
+            "\\\\nas\\bin\\tool final.md",
         ] {
             assert_eq!(code(text), None, "{text}");
         }

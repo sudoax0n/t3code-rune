@@ -7,13 +7,13 @@ use crate::layout::Area;
 use crate::mind::{Menu, Mind, Submenu};
 use crate::overlay::Pet;
 use crate::presence::Care;
-use crate::snapshot::Action;
+use crate::snapshot::{Action, ScreenRequest};
 use crate::view::open_this;
 
 const ROW: f32 = 28.0;
 const RULE: f32 = 9.0;
 const PADDING: f32 = 5.0;
-const WIDTH: f32 = 176.0;
+const WIDTH: f32 = if crate::screen::SUPPORTED { 192.0 } else { 176.0 };
 const SIZES: [(&str, f32); 3] = [("Small", 0.75), ("Medium", 1.0), ("Large", 1.4)];
 
 enum Item {
@@ -40,9 +40,27 @@ fn items(pet: &Pet, menu: Menu) -> Vec<Item> {
         let stop = call.map(|call| Does::Acts(Action::DismissCall(call.id.clone())));
         return stop.map(|stop| item("Stop Waiting", stop)).into_iter().collect();
     }
-    vec![
-        item("Switch Pet", Does::Opens(Submenu::Switch)),
-        item("Open Chat", Does::OpensChat),
+    let mut rows =
+        vec![item("Switch Pet", Does::Opens(Submenu::Switch)), item("Open Chat", Does::OpensChat)];
+    if crate::screen::allowed() {
+        if let Some(display) = pet.display_bounds() {
+            let request = ScreenRequest {
+                key: pet.mind.shown.key.clone(),
+                thread: pet.mind.shown.thread.clone(),
+                display,
+            };
+            rows.push(item("Look at My Screen", Does::Acts(Action::Look(request.clone()))));
+            if !pet.mind.shown.watching {
+                rows.push(item("Watch My Screen", Does::Acts(Action::Watch(request))));
+            }
+        }
+    } else if crate::screen::SUPPORTED {
+        rows.push(item("Let It See My Screen…", Does::Acts(Action::ScreenSettings)));
+    }
+    if pet.mind.shown.watching {
+        rows.push(item("Stop Watching My Screen", Does::Acts(Action::StopWatching)));
+    }
+    rows.extend([
         Item::Rule,
         item("Feed", Does::Cares(Care::Feed)),
         item("Pet", Does::Cares(Care::Stroke)),
@@ -50,7 +68,8 @@ fn items(pet: &Pet, menu: Menu) -> Vec<Item> {
         Item::Rule,
         item("Hide Pet", Does::Acts(Action::Hide)),
         item("Quit T3 Code Rune", Does::Acts(Action::Quit)),
-    ]
+    ]);
+    rows
 }
 
 fn submenu(pet: &Pet, open: Submenu) -> Vec<Item> {
@@ -88,10 +107,12 @@ fn fit(area: &Area, [x, y]: [f32; 2], height: f32) -> [f32; 2] {
     [left.max(area.left), top.max(area.top)]
 }
 
-pub fn view(pet: &Pet, menu: Menu) -> El {
-    let area = &pet.mind.area;
+pub fn view(pet: &Pet, menu: Menu, (width, window_height): (f32, f32)) -> El {
+    let mut area = pet.mind.area;
+    area.right = area.right.min(width);
+    area.bottom = area.bottom.min(window_height);
     let own = items(pet, menu);
-    let at = fit(area, menu.at, height(&own));
+    let at = fit(&area, menu.at, height(&own));
     let close = |pet: &mut Pet, tx: &mut Tx| pet.turn(tx, |mind, _| mind.menu = None);
     let sheet = el()
         .absolute(0.0, 0.0)
@@ -107,7 +128,8 @@ pub fn view(pet: &Pet, menu: Menu) -> El {
         );
         let top = at[1] + height(&own[..index.unwrap_or(0)]) - 2.0 * PADDING;
         let right = at[0] + WIDTH + 2.0;
-        let left = if right + WIDTH > area.right { at[0] - WIDTH - 2.0 } else { right };
+        let left =
+            if right + WIDTH > area.right { (at[0] - WIDTH - 2.0).max(area.left) } else { right };
         let tall = height(&items).min(area.bottom - area.top);
         let top = top.min(area.bottom - tall).max(area.top);
         let row = at[1] + height(&own[..index.unwrap_or(0)]) + ROW / 2.0 - PADDING;
@@ -122,7 +144,12 @@ pub fn view(pet: &Pet, menu: Menu) -> El {
         .w_full()
         .h_full()
         .child(sheet)
-        .child(list(pet, own, menu.open, at, menu.at).key("own"))
+        .child(
+            list(pet, own, menu.open, at, menu.at)
+                .key("own")
+                .max_h(area.bottom - area.top)
+                .scroll(ScrollSpec::default()),
+        )
         .children(second)
 }
 

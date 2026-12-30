@@ -128,6 +128,9 @@ records! {
         /// A refusal can arrive before the shell lists the work that blocked the command.
         #[serde(skip)]
         pub background_work_refused: bool,
+        /// A change saved on this device until the machine can take it.
+        #[serde(skip)]
+        pub pending_triage: bool,
         pub running_subagent_count: Option<u32>,
         pub provider_instance_history: Vec<Id>,
         pub goal: Option<Box<Goal>>,
@@ -152,17 +155,17 @@ records! {
         pub active_order_at: Option<Timestamp>,
         pub tags: Vec<String>,
         pub group: Option<ThreadGroup>,
-        pub tool_overrides: Value,
+        pub tool_overrides: Option<Box<Value>>,
         pub last_visited_at: Option<Timestamp>,
         /// How often it was opened, for ranking search results.
         pub opens: Option<Opens>,
         pub title_regeneration: Option<Box<TitleRegeneration>>,
-        pub last_title_regeneration: Value,
+        pub last_title_regeneration: Option<Box<Value>>,
         pub deleted_at: Option<Timestamp>,
         /// Only in thread detail.
-        pub guest_share: Option<GuestShare>,
+        pub guest_share: Option<Box<GuestShare>>,
         /// Only in thread detail: `requestId` and `message` of a rollback that failed.
-        pub rollback_failure: Option<Value>,
+        pub rollback_failure: Option<Box<Value>>,
         /// Only in thread detail.
         pub rollback_request_id: Option<Id>,
         /// Changes whenever anything above does. Unique across the store.

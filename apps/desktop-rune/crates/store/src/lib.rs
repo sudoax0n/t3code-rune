@@ -44,7 +44,8 @@ pub use detail::{
     Visibility,
 };
 pub use live::{
-    close_thread, forget_environment, load_archived, load_item, load_older, open_thread,
+    LinkedThread, close_linked, close_thread, forget_environment, linked_thread, load_archived,
+    load_item, load_older, older_linked, open_linked, open_thread, read_via, transcript,
 };
 pub use model::*;
 pub use saved::{flush, keep_on_disk};
@@ -56,8 +57,8 @@ pub use wire::{Id, Timestamp, new_id};
 /// An environment's projects or threads changed.
 pub struct ShellChanged(pub EnvironmentId);
 
-/// A command about a thread is on its way: a message, an answer, a new name. Looking at it is none.
-pub struct ThreadCommand(pub ThreadRef);
+/// The user removed an environment, so what was kept of it on disk has to go.
+pub struct EnvironmentForgotten(pub EnvironmentId);
 
 /// An open thread changed.
 pub struct DetailChanged(pub ThreadRef);
@@ -75,10 +76,12 @@ pub fn quiet(_: &mut App, _: &mut Tx, _: Result<(), RpcError>) {}
 pub struct Store {
     environments: BTreeMap<EnvironmentId, Shell>,
     details: HashMap<ThreadRef, live::Open>,
+    linked: Option<LinkedThread>,
     /// Messages on their way, shown until the thread has them.
     sending: HashMap<ThreadRef, Vec<SendingMessage>>,
     streams: HashMap<EnvironmentId, live::Stream>,
     lanes: lanes::Lanes,
+    triage: commands::triage::Outbox,
     saved: saved::Saved,
 }
 
@@ -156,14 +159,8 @@ impl Store {
 
     /// The subagents, forks and side chats directly under a thread, oldest first.
     pub fn children(&self, parent: &ThreadRef) -> Vec<&Arc<Thread>> {
-        let mine = |thread: &&Arc<Thread>| {
-            thread.lineage.parent_thread_id.as_ref() == Some(&parent.thread)
-                && !thread.is_archived()
-        };
-        let shell = self.shell(&parent.environment);
-        let mut threads: Vec<_> = shell.into_iter().flat_map(Shell::threads).filter(mine).collect();
-        threads.sort_by_key(|thread| (thread.created_at, thread.id.clone()));
-        threads
+        let Some(shell) = self.shell(&parent.environment) else { return Vec::new() };
+        shell.children(&parent.thread)
     }
 
     /// What a thread's row shows. Ready when the thread is unknown.
@@ -185,6 +182,11 @@ impl Store {
         Some(open.preview.as_deref().unwrap_or(&open.detail))
     }
 
+    /// The peer protocol only permits reading a transcript, even in a focused chat pane.
+    pub fn is_peer_thread(&self, thread: &ThreadRef) -> bool {
+        self.details.get(thread).is_some_and(|open| open.via.is_some())
+    }
+
     pub fn has_preview(&self, thread: &ThreadRef) -> bool {
         self.details.get(thread).is_some_and(|open| open.preview.is_some())
     }
@@ -194,6 +196,7 @@ impl Store {
         let Some(last) = detail.items().next_back() else { return false };
         if let Some(open) = self.details.get_mut(thread)
             && open.is_viewed()
+            && open.via.is_none()
             && matches!(open.detail.state, DetailState::Loading | DetailState::Stale)
             && open.detail.items().next_back().is_none_or(|held| {
                 last.ordinal > held.ordinal

@@ -52,14 +52,21 @@ pub fn load(app: &mut App, tx: &mut Tx, key: &FileKey, thread: &ThreadRef) {
         .open
         .entry(key.clone())
         .or_insert_with(|| OpenFile::new(thread.clone(), Kind::of(&key.path)));
+    if file.writing_comment() {
+        file.stale = true;
+        if files.may_read(key).is_none() {
+            check_access(app, tx, key);
+        }
+        return;
+    }
     file.thread = thread.clone();
     file.stale = false;
     file.seen = seen;
     file.loading = true;
     file.request += 1;
     let (request, kind) = (file.request, file.kind);
-    files.make_room();
-    let Some(may_read) = files.may_read(key) else {
+    Files::make_room(app);
+    let Some(may_read) = app.get::<Files>().may_read(key) else {
         return check_access(app, tx, key);
     };
     if !may_read {
@@ -107,7 +114,7 @@ fn show(app: &mut App, key: &FileKey, request: u64, content: Content) {
     if let Some(file) = current(app, key, request) {
         file.loading = false;
         file.content = content;
-        app.get_mut::<Files>().make_room();
+        Files::make_room(app);
     }
 }
 
@@ -138,6 +145,9 @@ fn read(app: &mut App, key: &FileKey, request: u64) {
                         address(app, &key, request, Kind::Binary);
                     }
                 }
+                Err(RpcError::Failed(error)) if error["failure"] == "path_not_file" => {
+                    folder(app, &key, request, error["resolvedPath"].as_str());
+                }
                 Err(error) => {
                     let failed = read_failure(app, &key, &error);
                     fail(app, &key, request, failed);
@@ -148,14 +158,50 @@ fn read(app: &mut App, key: &FileKey, request: u64) {
     app.call(&key.environment, "projects.readFile", payload, reply);
 }
 
+// A project-relative link can point through a symlink to a different folder.
+fn folder(app: &mut App, key: &FileKey, request: u64, resolved: Option<&str>) {
+    let Some(file) = current(app, key, request) else { return };
+    if file.has_draft() {
+        file.loading = false;
+        return;
+    }
+    let path = resolved.filter(|p| crate::kind::is_host_path(p)).unwrap_or(&key.path);
+    let root = path.trim_end_matches(['/', '\\']);
+    if root == key.cwd.trim_end_matches(['/', '\\']) {
+        return show(app, key, request, Content::ProjectFolder("".into()));
+    }
+    let relative = crate::kind::workspace_path(&key.cwd, path);
+    if !crate::kind::is_host_path(&relative) {
+        return show(app, key, request, Content::ProjectFolder(relative.into()));
+    }
+    let root: Arc<str> = path.into();
+    let payload = json!({ "cwd": root, "directoryPath": "" });
+    let of = key.clone();
+    app.call(&key.environment, "projects.listEntries", payload, move |app, _, result| match result
+        .ok()
+        .and_then(crate::header::HostFolder::read)
+    {
+        Some(list) => {
+            if let Some(file) = current(app, &of, request)
+                && file.has_draft()
+            {
+                file.loading = false;
+                return;
+            }
+            show(app, &of, request, Content::HostFolder { root, list });
+        }
+        None => {
+            let message = t!(app, "Unable to load files.");
+            fail(app, &of, request, Failed { message, ..Failed::default() });
+        }
+    });
+}
+
 fn read_failure(app: &App, key: &FileKey, error: &RpcError) -> Failed {
     let RpcError::Failed(error) = error else {
         return Failed { message: error.to_string(), ..Failed::default() };
     };
     let message = match (error["failure"].as_str(), error["operation"].as_str()) {
-        (Some("path_not_file"), _) => {
-            "The path is a directory or special file, not a regular file."
-        }
         (Some("binary_file"), _) => "The file is binary and cannot be displayed as text.",
         (Some("workspace_path_outside_root"), _) => "The requested path is outside the workspace.",
         (Some("resolved_path_outside_root"), _) => {
@@ -189,6 +235,7 @@ fn show_text(app: &mut App, tx: &mut Tx, key: &FileKey, request: u64, read: File
     let Some(file) = current(app, key, request) else { return };
     file.loading = read.truncated;
     let is_table = file.kind == Kind::Table;
+    let is_html = file.kind == Kind::Html;
     match &mut file.content {
         // Reading a long file again keeps the whole text in view until the new one is here.
         Content::Large(_) if read.truncated => {}
@@ -198,6 +245,9 @@ fn show_text(app: &mut App, tx: &mut Tx, key: &FileKey, request: u64, read: File
             // A draft stays; saving it finds out whether the file changed underneath.
             if !text.saves.is_pending() && text.loaded != read.contents {
                 text.replace(read.contents);
+                if is_html {
+                    text.page = Html::read(text.edit.text.as_bytes());
+                }
                 text.bytes = read.byte_length;
                 text.table = is_table.then(|| text.edit.text.as_bytes().into());
             }
@@ -205,6 +255,9 @@ fn show_text(app: &mut App, tx: &mut Tx, key: &FileKey, request: u64, read: File
         content => {
             let mut text = TextFile::new(read.contents, read.byte_length);
             text.truncated = read.truncated;
+            if is_html && !read.truncated {
+                text.page = Html::read(text.edit.text.as_bytes());
+            }
             text.read_only = read.read_only || read.truncated;
             text.table = is_table.then(|| text.edit.text.as_bytes().into());
             *content = Content::Text(Box::new(text));
@@ -228,6 +281,7 @@ impl TextFile {
             timer: false,
             layout: Default::default(),
             commenting: None,
+            comments: Default::default(),
             moves: 0,
             table: None,
             page: None,
@@ -237,7 +291,7 @@ impl TextFile {
     /// Takes a new text from disk. Undo would only lead back to a text that is gone.
     fn replace(&mut self, loaded: String) {
         let caret = self.edit.range().1;
-        self.edit.replace_text(text::uniform(&loaded));
+        self.comments.reload(&mut self.edit, text::uniform(&loaded));
         let mut caret = caret.min(self.edit.text.len());
         while !self.edit.text.is_char_boundary(caret) {
             caret -= 1;
@@ -263,7 +317,7 @@ fn address(app: &mut App, key: &FileKey, request: u64, kind: Kind) {
             Ok(asset) => asset,
             Err(error) => {
                 let failed = Failed { message: unavailable(app, kind, error), ..Failed::default() };
-                return fail(app, &key, request, failed);
+                return asset_failed(app, &key, request, failed);
             }
         };
         let Some(file) = current(app, &key, request) else { return };
@@ -278,6 +332,26 @@ fn address(app: &mut App, key: &FileKey, request: u64, kind: Kind) {
         file.revision = asset.file_revision;
         let any_size = file.any_size;
         fetch(app, &key, request, kind, asset.url, any_size);
+    });
+}
+
+// A folder named like an image or archive bypasses projects.readFile. Only ask for
+// metadata on failure so opening ordinary media doesn't cost another round trip.
+fn asset_failed(app: &mut App, key: &FileKey, request: u64, failed: Failed) {
+    if key.attachment.is_some() {
+        return fail(app, key, request, failed);
+    }
+    let payload = json!({ "paths": [key.absolute()] });
+    let of = key.clone();
+    app.call(&key.environment, "filesystem.getMetadata", payload, move |app, _, result| {
+        if result.is_ok_and(|reply| reply["entries"][0]["kind"] == "directory") {
+            // Read the resolved path too, since this may be a link out of the project.
+            if current(app, &of, request).is_some() {
+                read(app, &of, request);
+            }
+        } else {
+            fail(app, &of, request, failed);
+        }
     });
 }
 
@@ -297,7 +371,8 @@ fn unavailable(app: &App, kind: Kind, error: RpcError) -> String {
 
 /// What a download became on its own thread.
 enum Fetched {
-    Bytes(Vec<u8>),
+    Image(rune::Image),
+    Document(Vec<u8>),
     Font(Vec<u8>),
     Text(String, u64),
     Page(String, u64, Html),
@@ -335,7 +410,14 @@ fn fetch(app: &mut App, key: &FileKey, request: u64, kind: Kind, url: String, an
     let name = key.name().to_owned();
     let editor_limit = if key.attachment.is_some() { MB as usize } else { EDITOR_LIMIT };
     let key = key.clone();
-    let work = move |bytes: Vec<u8>| read_bytes(kind, &name, bytes, editor_limit);
+    let cache = (kind == Kind::Image).then(|| images(app));
+    let work = move |bytes: Vec<u8>| match cache {
+        Some(cache) => match crate::picture::load(&cache, bytes) {
+            Some(image) => Fetched::Image(image),
+            None => Fetched::Failed("Unable to load image."),
+        },
+        None => read_bytes(kind, &name, bytes, editor_limit),
+    };
     asset::download(app, url, limit, work, move |app, tx, result| match result {
         Ok(fetched) => show_fetched(app, tx, &key, request, kind, fetched),
         Err(Failure::TooLarge(size)) => {
@@ -355,7 +437,7 @@ fn fetch(app: &mut App, key: &FileKey, request: u64, kind: Kind, url: String, an
                 _ => "The file could not be loaded. Close it and try again.",
             };
             let message = t(app, message, &[]);
-            fail(app, &key, request, Failed { message, ..Failed::default() });
+            asset_failed(app, &key, request, Failed { message, ..Failed::default() });
         }
     });
 }
@@ -363,7 +445,7 @@ fn fetch(app: &mut App, key: &FileKey, request: u64, kind: Kind, url: String, an
 fn read_bytes(kind: Kind, name: &str, bytes: Vec<u8>, editor_limit: usize) -> Fetched {
     let size = bytes.len() as u64;
     match kind {
-        Kind::Image | Kind::Document => return Fetched::Bytes(bytes),
+        Kind::Document => return Fetched::Document(bytes),
         Kind::Font => return Fetched::Font(bytes),
         _ => {}
     }
@@ -423,11 +505,8 @@ fn show_fetched(
             let fixed = kind == Kind::Binary;
             return fail(app, key, request, Failed { message, fixed, ..Failed::default() });
         }
-        Fetched::Bytes(bytes) if kind == Kind::Image => {
-            let image = images(app).load(std::sync::Arc::<[u8]>::from(bytes));
-            Content::Image { image, zoom: ImageZoom::new() }
-        }
-        Fetched::Bytes(bytes) => Content::Document(bytes.into()),
+        Fetched::Image(image) => Content::Image { image, zoom: ImageZoom::new() },
+        Fetched::Document(bytes) => Content::Document(bytes.into()),
         Fetched::Font(bytes) => Content::Font(tx.add_font(bytes)),
         Fetched::Text(full, bytes) => {
             let Some(file) = current(app, key, request) else { return };
@@ -483,7 +562,7 @@ fn show_fetched(
     crate::find::refresh(app, tx, key);
 }
 
-pub fn images(app: &mut App) -> &mut ImageCache {
+pub fn images(app: &mut App) -> Arc<ImageCache> {
     let waker = waker(app);
     app.get_mut::<Files>().images(move || waker)
 }
@@ -499,4 +578,31 @@ pub fn size_label(app: &App, lines: usize, bytes: u64) -> String {
         formatted = count
     );
     format!("{lines} · {}", format.bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::comments::Comment;
+
+    #[test]
+    fn reload_preserves_only_notes_whose_lines_still_match() {
+        let mut file = TextFile::new("a\nkeep\nchange\n".into(), 14);
+        for (id, bytes) in [("keep", 2..6), ("change", 7..13), ("empty", 14..14)] {
+            file.comments.add(
+                &file.edit,
+                Comment {
+                    id: id.into(),
+                    thread: ThreadRef { environment: "local".into(), thread: "one".into() },
+                    bytes,
+                    body: "note".into(),
+                },
+            );
+        }
+        file.replace("longer\nkeep\nother".into());
+        assert_eq!(file.comments.entries.len(), 1);
+        let comment = &file.comments.entries[0];
+        assert_eq!(comment.id, "keep");
+        assert_eq!(&file.edit.text[comment.bytes.clone()], "keep");
+    }
 }

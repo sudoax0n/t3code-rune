@@ -221,6 +221,7 @@ pub struct Ends {
 }
 
 pub struct Draft {
+    pub recording: t3_store::Id,
     pub path: String,
     pub start: LineRef,
     pub end: LineRef,
@@ -520,6 +521,7 @@ impl Panel {
     /// The text field asks for this while it is on screen, which it only is with a draft.
     pub fn draft_mut(&mut self) -> &mut Draft {
         self.draft.get_or_insert_with(|| Draft {
+            recording: t3_store::new_id(),
             path: String::new(),
             start: LineRef::new(Side::New, 1),
             end: LineRef::new(Side::New, 1),

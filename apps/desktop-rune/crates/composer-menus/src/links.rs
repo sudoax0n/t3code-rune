@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use t3_core::{App, EnvironmentId, StreamEvent, Subscription, ThreadRef};
 use t3_prefs::server;
+use t3_settings_connections::bots as access;
 
 use crate::fold::lower;
 use crate::state::{Menus, refresh};
@@ -70,19 +71,8 @@ pub fn offered(app: &App, environment: &str) -> bool {
 
 /// Follows the bots of every connected environment and asks which ones `environment` is linked to.
 pub fn load(app: &mut App, environment: &EnvironmentId) {
-    let mut unheard: Vec<EnvironmentId> = app.environments.keys().cloned().collect();
-    let feeds = &app.get::<Menus>().links.feeds;
-    unheard.retain(|id| !feeds.contains_key(id) && server::capability(app, id, "bots"));
-    for id in unheard {
-        let from = id.clone();
-        let feed = app.subscribe(&id, "bots.subscribe", json!({}), move |app, _, event| {
-            let StreamEvent::Values(values) = event else { return };
-            if let Some(bots) = values.into_iter().next_back().map(|value| list(value, "bots")) {
-                app.get_mut::<Menus>().links.bots.insert(from.clone(), bots);
-                refresh(app, Kind::Mention);
-            }
-        });
-        app.get_mut::<Menus>().links.feeds.insert(id, feed);
+    if access::enabled(app, environment) {
+        follow_bots(app);
     }
     if !offered(app, environment) {
         return;
@@ -94,14 +84,35 @@ pub fn load(app: &mut App, environment: &EnvironmentId) {
             refresh(app, Kind::Mention);
         }
     });
-    if server::capability(app, environment, "bots") {
+    if access::enabled(app, environment) {
         let from = environment.clone();
         app.call(environment, "bots.linkedList", json!({}), move |app, _, reply| {
-            if let Ok(reply) = reply {
+            if access::enabled(app, &from)
+                && let Ok(reply) = reply
+            {
                 app.get_mut::<Menus>().links.linked_bots.insert(from, list(reply, "machines"));
                 refresh(app, Kind::Mention);
             }
         });
+    }
+}
+
+fn follow_bots(app: &mut App) {
+    let mut unheard: Vec<EnvironmentId> = app.environments.keys().cloned().collect();
+    let feeds = &app.get::<Menus>().links.feeds;
+    unheard.retain(|id| !feeds.contains_key(id) && access::enabled(app, id));
+    for id in unheard {
+        let from = id.clone();
+        let feed = app.subscribe(&id, "bots.subscribe", json!({}), move |app, _, event| {
+            let StreamEvent::Values(values) = event else { return };
+            if access::enabled(app, &from)
+                && let Some(bots) = values.into_iter().next_back().map(|value| list(value, "bots"))
+            {
+                app.get_mut::<Menus>().links.bots.insert(from.clone(), bots);
+                refresh(app, Kind::Mention);
+            }
+        });
+        app.get_mut::<Menus>().links.feeds.insert(id, feed);
     }
 }
 
@@ -115,6 +126,7 @@ pub fn disconnected(app: &mut App, environment: &EnvironmentId) {
     let links = &mut app.get_mut::<Menus>().links;
     links.feeds.remove(environment);
     links.bots.remove(environment);
+    links.linked_bots.remove(environment);
 }
 
 impl Links {
@@ -161,10 +173,21 @@ pub fn machine_kind(app: &App, environment: &str) -> String {
     chosen.map(|icon| icon.as_str()).or(reported).unwrap_or("server").to_owned()
 }
 
+/// A linked bot can be reached through the thread's server without a second connection.
+pub fn can_tag_bot(app: &App, environment: &str, via_link: bool) -> bool {
+    if via_link && !app.environments.contains_key(environment) {
+        return true;
+    }
+    access::enabled(app, environment)
+}
+
 /// The bots of this machine and the ones it can reach, its own first.
 pub fn bots(app: &App, thread: &ThreadRef) -> Vec<Candidate> {
     let links = &app.get::<Menus>().links;
     let mut found: Vec<Candidate> = Vec::new();
+    if !access::enabled(app, &thread.environment) {
+        return found;
+    }
     for (environment, bots) in &links.bots {
         let own = *environment == thread.environment;
         let machine = app.environments.get(environment).filter(|_| !own);
@@ -180,6 +203,9 @@ pub fn bots(app: &App, thread: &ThreadRef) -> Vec<Candidate> {
         }));
     }
     for linked in links.linked_bots.get(&thread.environment).into_iter().flatten() {
+        if !can_tag_bot(app, &linked.environment_id, true) {
+            continue;
+        }
         for bot in linked.bots.iter().filter(|bot| !bot.paused) {
             found.retain(|other| other.environment != linked.environment_id || other.id != bot.id);
             found.push(Candidate {

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use rune::{Cx, El, Tx, col, el, row, text};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use t3_core::intent::Navigate;
+use t3_core::intent::{AddToMachine, Navigate};
 use t3_core::{App, EnvironmentId, Route, ThreadRef};
 use t3_prefs::{server, t};
 use t3_store::{Handoff, Id, Store, Thread};
@@ -79,6 +79,7 @@ pub fn register(app: &mut App) {
     app.insert(Moves::default());
     app.insert(clone::Clones::default());
     app.insert(workspace::Moving::default());
+    app.on::<AddToMachine>(|app, tx, AddToMachine(thread)| clone::choose(app, tx, thread));
 }
 
 fn moves_mut(app: &mut App) -> &mut Moves {
@@ -92,6 +93,7 @@ fn offered(app: &App, environment: &str) -> bool {
     });
     app.environments.contains_key(environment)
         && server::capability(app, environment, "peerLinks")
+        && crate::live::grants(app, environment).operate
         && allowed
 }
 

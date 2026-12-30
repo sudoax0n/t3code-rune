@@ -4,7 +4,7 @@ use rune::Tx;
 use serde_json::{Value, json};
 use t3_core::intent::Navigate;
 use t3_core::{App, EnvironmentId, Route, ThreadRef};
-use t3_prefs::{now_ms, server, t};
+use t3_prefs::{now_ms, server, t, ui_state};
 use t3_store::{
     InteractionMode, ModelSelection, NewThread, Project, RuntimeMode, Store, Workspace,
     create_thread, new_id,
@@ -95,7 +95,7 @@ pub fn start(app: &mut App, tx: &mut Tx, row: &Row, action: Action) {
     confirm(app, tx, question);
 }
 
-fn reference(row: &Row) -> Value {
+pub fn reference(row: &crate::model::Entry) -> Value {
     json!({ "projectId": row.project_id, "host": row.host, "repository": row.repository,
         "number": row.number })
 }
@@ -113,7 +113,10 @@ fn names<'a>(value: &'a Value, at: &str) -> Vec<&'a str> {
 }
 
 /// How this can be merged right now, or why it cannot.
-fn merge_method(detail: &Value, preferred: Option<&str>) -> Result<String, &'static str> {
+fn merge_method(
+    detail: &Value,
+    preferred: impl IntoIterator<Item = &'static str>,
+) -> Result<String, &'static str> {
     let refused = "This pull request cannot be merged.";
     let field = |name: &str| detail.get(name).and_then(Value::as_str);
     let can = |at| names(detail, at).contains(&"merge");
@@ -125,11 +128,10 @@ fn merge_method(detail: &Value, preferred: Option<&str>) -> Result<String, &'sta
     {
         return Err(refused);
     }
-    let allowed = |method: &&str| detail["mergeCapabilities"].get(*method) != Some(&json!(false));
+    let allowed = |method: &&str| detail["mergeCapabilities"][*method] == true;
     let methods = names(detail, "/capabilities/mergeMethods").into_iter().filter(allowed);
     let methods: Vec<&str> = methods.collect();
-    let wanted = [preferred, Some("merge")].into_iter().flatten();
-    let method = wanted.into_iter().find(|method| methods.contains(method));
+    let method = preferred.into_iter().find(|method| methods.contains(method));
     method.or(methods.first().copied()).map(str::to_owned).ok_or(refused)
 }
 
@@ -155,8 +157,8 @@ fn merge(app: &mut App, tx: &mut Tx, row: &Row) {
             }
         };
         let settings = server::project_settings(app, &row.environment, &row.project_id);
-        let preferred = settings.pull_request_merge_method.map(|method| json!(method));
-        let method = match merge_method(&detail, preferred.as_ref().and_then(Value::as_str)) {
+        let preferred = ui_state::merge_methods(app, settings.pull_request_merge_method);
+        let method = match merge_method(&detail, preferred) {
             Ok(method) => method,
             Err(reason) => {
                 let reason = t(app, reason, &[]);
@@ -264,7 +266,18 @@ pub fn can_check_out(app: &App, row: &Row) -> bool {
 /// Puts the pull request's branch in a worktree of its own, or in the project folder, and opens a
 /// new thread there.
 pub fn check_out(app: &mut App, tx: &mut Tx, row: &Row, how: Checkout) {
-    let Some(project) = project(app, &row.environment, &row.project_id) else { return };
+    let (from, project) = match &state(app).checkout {
+        Some(target) => {
+            let Some(copy) = target.project(app, &row.environment, &row.project_id) else {
+                return toast(app, tx, Toast::error(t(app, "Not connected", &[])));
+            };
+            (target.environment.clone(), copy.clone())
+        }
+        None => {
+            let Some(project) = project(app, &row.environment, &row.project_id) else { return };
+            (row.environment.clone(), project)
+        }
+    };
     let key = format!("pull-request-checkout-{}", row.key());
     let waiting = t(app, "Preparing the pull request checkout...", &[]);
     toast(app, tx, Toast::loading(waiting).key(&key));
@@ -273,7 +286,6 @@ pub fn check_out(app: &mut App, tx: &mut Tx, row: &Row, how: Checkout) {
     let mode = if how == Checkout::Worktree { "worktree" } else { "local" };
     let payload = json!({ "cwd": project.workspace_root, "reference": row.url, "mode": mode,
         "threadId": thread });
-    let from = row.environment.clone();
     app.call(&from.clone(), "git.preparePullRequestThread", payload, move |app, tx, answer| {
         let failed = |app: &mut App, tx: &mut Tx, reason: String| {
             let title = t(app, "Could not prepare the pull request checkout", &[]);
@@ -342,30 +354,147 @@ fn open_thread(app: &mut App, tx: &mut Tx, thread: ThreadRef) {
     app.emit(tx, Navigate(Route::Thread(thread)));
 }
 
+pub fn follow(app: &mut App, tx: &mut Tx, url: &str) -> bool {
+    if app.route != Route::Page(crate::PAGE) {
+        return false;
+    }
+    let Some(source) = state(app).tabs.active().cloned() else { return false };
+    let environment = &source.environment;
+    if !app.environments.contains_key(environment) {
+        return false;
+    }
+    if t3_pr_detail::project_for_url(app, environment, url).is_some() {
+        select(app, tx, environment, url);
+        return true;
+    }
+    // GitHub writes #12 as an issue link even when it names a pull request.
+    let Some((host, repository, number)) = t3_markdown::bare_issue(url) else { return false };
+    if !source.url.split_once("://").is_some_and(|(_, rest)| {
+        rest.split('/').next().is_some_and(|name| name.eq_ignore_ascii_case(host))
+    }) {
+        return false;
+    }
+    let pull = format!("https://{host}/{repository}/pull/{number}");
+    let Some(project) = t3_pr_detail::project_for_url(app, environment, &pull) else {
+        return false;
+    };
+    let which =
+        json!({"projectId": project, "host": host, "repository": repository, "number": number});
+    let original = url.to_owned();
+    let list = state_mut(app);
+    list.link_turn += 1;
+    let turn = list.link_turn;
+    app.call(&environment.clone(), "pullRequests.preview", which, move |app, tx, reply| {
+        if app.route != Route::Page(crate::PAGE) || state(app).link_turn != turn {
+            return;
+        }
+        let found = reply.ok();
+        let url = found.as_ref().and_then(|it| it["url"].as_str()).unwrap_or(&original);
+        if app.environments.contains_key(&source.environment)
+            && t3_pr_detail::project_for_url(app, &source.environment, url).is_some()
+        {
+            select(app, tx, &source.environment, url);
+        } else {
+            t3_ui::open_link(app, tx, url);
+        }
+    });
+    true
+}
+
 /// Shows the pull request beside the list.
 pub fn select(app: &mut App, tx: &mut Tx, environment: &EnvironmentId, url: &str) {
+    let url = t3_pr_detail::reveal(app, tx, environment, url);
     let selection =
         crate::state::Selection { environment: environment.clone(), url: url.to_owned() };
     let list = state_mut(app);
-    if list.selected.as_ref() != Some(&selection) {
-        list.selected = Some(selection);
-    }
-    tx.animated();
+    list.link_turn += 1;
+    list.tabs.show(selection);
+    crate::tabs::reveal(app, tx);
 }
 
 pub fn close_detail(app: &mut App, tx: &mut Tx) {
     let list = state_mut(app);
-    list.selected = None;
+    list.link_turn += 1;
+    list.tabs.open = false;
     list.maximized = false;
-    if let Some(key) = &list.at {
-        tx.focus(key.clone(), false);
-    }
+    tx.focus_when_shown(crate::page::LIST, false);
     tx.animated();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_description_link_uses_the_selected_server_and_preserves_the_list() {
+        let mut app = App::default();
+        t3_store::register(&mut app);
+        let server = t3_store::fixtures::fill(&mut app).long.environment;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            while socket.read().is_ok() {}
+        });
+        app.environments.insert(
+            server.clone(),
+            t3_core::Environment {
+                label: "Remote".into(),
+                http_base: String::new(),
+                access_token: String::new(),
+                client: t3_rpc::Client::connect(&url, |_| {}).unwrap(),
+            },
+        );
+        t3_ui::register(&mut app);
+        t3_markdown::register(&mut app);
+        crate::register(&mut app);
+        app.route = Route::Page(crate::PAGE);
+        const SOURCE: &str = "https://github.com/acme/atlas/pull/412";
+        const TARGET: &str = "https://github.com/acme/harbor/pull/409";
+        select(&mut app, &mut Tx::default(), &server, SOURCE);
+        state_mut(&mut app).sent = "avatars".into();
+        let mut rt = rune::Runtime::new(
+            app,
+            |app, cx| {
+                let page = t3_markdown::Page::new("github", SOURCE, "local");
+                t3_markdown::preview(
+                    app,
+                    cx,
+                    "description",
+                    &format!("[Earlier fix]({TARGET})"),
+                    None,
+                    &page,
+                    None,
+                )
+            },
+            (500.0, 200.0),
+            rune::Env::default(),
+        );
+        rt.frame(0.0);
+        rt.click(TARGET);
+        rt.frame(1.0);
+        assert!(rt.take_url_requests().is_empty());
+        let list = state(&rt.state);
+        let selected = list.tabs.active().unwrap();
+        assert_eq!(selected.environment, server);
+        assert_eq!(selected.url, TARGET);
+        assert_eq!(list.sent, "avatars");
+        assert_eq!(
+            t3_pr_detail::project_for_url(&rt.state, &server, TARGET).as_deref(),
+            Some("harbor")
+        );
+        assert!(!follow(
+            &mut rt.state,
+            &mut Tx::default(),
+            "https://gitlab.com/acme/harbor/-/merge_requests/409",
+        ));
+        select(&mut rt.state, &mut Tx::default(), &server, SOURCE);
+        rt.state.environments.remove(&server);
+        rt.click(TARGET);
+        rt.frame(1.0);
+        assert_eq!(rt.take_url_requests(), [TARGET]);
+        assert_eq!(state(&rt.state).tabs.active().unwrap().url, SOURCE);
+    }
 
     #[test]
     fn a_merge_uses_the_preferred_method_only_where_it_is_allowed() {
@@ -375,11 +504,16 @@ mod tests {
             "viewerPermissions": { "actions": ["merge"] },
             "mergeCapabilities": { "merge": false, "squash": true, "rebase": true },
         });
-        assert_eq!(merge_method(&detail, Some("rebase")).as_deref(), Ok("rebase"));
-        assert_eq!(merge_method(&detail, Some("merge")).as_deref(), Ok("squash"));
+        assert_eq!(merge_method(&detail, ["merge", "rebase"]).as_deref(), Ok("rebase"));
+        assert_eq!(merge_method(&detail, ["merge"]).as_deref(), Ok("squash"));
+        let mut missing = detail.clone();
+        missing["capabilities"]["mergeMethods"] = json!(["fast-forward", "squash"]);
+        assert_eq!(merge_method(&missing, ["fast-forward"]).as_deref(), Ok("squash"));
+        missing["mergeCapabilities"] = Value::Null;
+        assert!(merge_method(&missing, ["squash"]).is_err());
         let draft = with(detail.clone(), &json!({ "isDraft": true }));
-        assert!(merge_method(&draft, None).is_err());
+        assert!(merge_method(&draft, []).is_err());
         let refused = with(detail, &json!({ "viewerPermissions": { "actions": [] } }));
-        assert!(merge_method(&refused, None).is_err());
+        assert!(merge_method(&refused, []).is_err());
     }
 }

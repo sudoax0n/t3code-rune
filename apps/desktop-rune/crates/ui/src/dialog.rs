@@ -6,6 +6,7 @@ use t3_core::App;
 
 use crate::button::{Button, ButtonKind, ButtonSize, Handler};
 use crate::icons::Icon;
+use crate::layout::scroll_bar;
 use crate::menu::surface;
 use crate::state::{Ui, close, gather, is_open, show};
 use crate::{font, motion};
@@ -33,6 +34,7 @@ pub struct Dialog {
     footer_lead: Option<El>,
     width: f32,
     height: Option<f32>,
+    body_limit: Option<f32>,
     flush: bool,
     alert: bool,
     locked: bool,
@@ -50,6 +52,7 @@ impl Dialog {
             footer_lead: None,
             width: 512.0,
             height: None,
+            body_limit: None,
             flush: false,
             alert: false,
             locked: false,
@@ -77,6 +80,12 @@ impl Dialog {
     /// Keeps one height whatever it holds, for lists that filter.
     pub fn height(mut self, height: f32) -> Self {
         self.height = Some(height);
+        self
+    }
+
+    /// Caps long content and shows a draggable scrollbar without scrolling the actions away.
+    pub fn scroll_body(mut self, max_height: f32) -> Self {
+        self.body_limit = Some(max_height);
         self
     }
 
@@ -172,7 +181,10 @@ impl Dialog {
             if self.height.is_some() {
                 body = body.grow(1.0);
             }
-            panel = panel.child(body);
+            if let Some(limit) = self.body_limit {
+                body = body.max_h(limit);
+            }
+            panel = panel.child(scroll_bar(app, body));
         }
         if !self.footer.is_empty() || self.footer_lead.is_some() {
             let footer = row()
@@ -192,7 +204,7 @@ impl Dialog {
             panel = panel.child(close_button(app, dismiss.clone()));
         }
         let dialog = Window { key: &self.key, title: &self.title, alert: self.alert, panel };
-        let layer_box = col().padding(16.0).center().transition(motion::popup(0.5, 0.5));
+        let layer_box = col().padding(16.0).center().transition(motion::overlay());
         dialog.mount(app, layer_box, (!self.locked).then_some(dismiss), inner);
     }
 }
@@ -253,13 +265,22 @@ const PAGE_SIZE: [f32; 2] = [1280.0, 960.0];
 /// A whole page over the one the person is on, for `Slot::Overlay("modal")`. Dialogs and menus
 /// that `content` opens draw above it.
 pub fn page_modal(app: &App, cx: &Cx<App>, key: &str, label: &str, content: El) -> El {
+    page_dialog(app, cx, key, label, content, App::close_modal)
+}
+
+/// A full page dialog whose owner decides what to close.
+pub fn page_dialog(
+    app: &App,
+    cx: &Cx<App>,
+    key: &str,
+    label: &str,
+    content: El,
+    dismiss: fn(&mut App, &mut Tx),
+) -> El {
     let gap: f32 = if cx.window_width() >= 1024.0 { 40.0 } else { 24.0 };
     // The window's own buttons are drawn over everything, so the panel starts below them.
     let chrome = cx.chrome_insets();
     let top = gap.max(chrome.top).max(chrome.height);
-    // Scaling an entire settings page moves every line of text while it opens.
-    let mut enter = Transition::opacity().springs(motion::OVERLAY);
-    enter.insertion.opacity = 0.8;
     let panel = surface(app, col(), 16.0)
         .w_full()
         .h_full()
@@ -274,9 +295,9 @@ pub fn page_modal(app: &App, cx: &Cx<App>, key: &str, label: &str, content: El) 
         .scrim(
             el().fill(app.kit.c.scrim).transition(Transition::opacity().springs(motion::OVERLAY)),
         )
-        .layer_box(col().padding(gap).pt(top).center().transition(enter))
+        .layer_box(col().padding(gap).pt(top).center().transition(motion::overlay()))
         .content(panel)
-        .on_close_tx(App::close_modal)
+        .on_close_tx(dismiss)
         .build(&mut layer);
     el().absolute(0.0, 0.0).w_full().h_full().children(layer)
 }
@@ -343,9 +364,10 @@ impl Sheet {
             .fill(c.overlay)
             .border_sides(edge, c.overlay_border)
             .child(header(app, &self.title, self.description.as_deref()))
-            .child(
+            .child(scroll_bar(
+                app,
                 col().key("body").grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(content),
-            )
+            ))
             .children(self.footer.map(|footer| {
                 row()
                     .w_full()

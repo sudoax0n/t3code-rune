@@ -1,10 +1,13 @@
 //! The list of pages, and search over every setting in its place.
 
-use rune::{Cursor, El, Key, KeyEvent, ScrollSpec, Side, TextEdit, Tx, col, el, row, text};
+use rune::{
+    Current, Cursor, El, Key, KeyEvent, LiveRegion, ScrollSpec, Side, TextEdit, Tx, col, el, row,
+    text,
+};
 use t3_core::intent::Navigate;
 use t3_core::{App, Route};
 use t3_prefs::{t, t_in};
-use t3_ui::{Button, ButtonSize, FieldSize, Icon, font, icon, input, motion};
+use t3_ui::{Button, ButtonSize, FieldSize, Icon, font, icon, input, motion, scroll_bar};
 
 use crate::frame::HEADER;
 use crate::index::{self, Entry};
@@ -15,13 +18,14 @@ const WIDTH: f32 = 224.0;
 const SIDE: f32 = 10.0;
 pub const RAIL_WIDTH: f32 = 56.0;
 const FIELD: &str = "settings-search";
+pub const NAV: &str = "settings-nav";
 const LIST: &str = "settings-nav-list";
 const RESULTS: &str = "settings-results";
 
 pub fn view(app: &App, section: &'static str, narrow: bool) -> El {
     let width = if narrow { RAIL_WIDTH } else { WIDTH };
     let nav = col()
-        .key("settings-nav")
+        .key(NAV)
         .w(width)
         .h_full()
         .fill(app.colors.text.alpha(if app.colors.is_dark() { 0.025 } else { 0.03 }))
@@ -106,6 +110,10 @@ fn search_bar(app: &App) -> El {
 fn field(app: &App) -> El {
     let c = &app.colors;
     let query = &app.get::<Settings>().query;
+    // Focus stays in the field, so a screen reader is told which result the arrows are on.
+    let found = index::search(app, &query.text);
+    let last = found.len().saturating_sub(1);
+    let lit = found.get(app.get::<Settings>().active.min(last)).copied();
     let edit = input(query, t(app, "Search settings", &[]), FieldSize::Sm)
         .plain()
         .placeholder(t_in(app, "search field placeholder", "Search", &[]))
@@ -115,6 +123,7 @@ fn field(app: &App) -> El {
             settings.active = 0;
             &mut settings.query
         })
+        .active_descendant(lit.map(result_key))
         .on_key_preview(on_key)
         .build(&app.kit)
         .key(FIELD);
@@ -195,7 +204,7 @@ fn list(app: &App, section: &'static str, rail: bool) -> El {
             .children(heading)
             .children(shown.map(|section| item(app, section, section.id == current, rail)))
     });
-    col()
+    let list = col()
         .key(LIST)
         .w_full()
         .grow(1.0)
@@ -206,7 +215,8 @@ fn list(app: &App, section: &'static str, rail: bool) -> El {
         .scroll(ScrollSpec::default())
         .scroll_margin(16.0)
         .scroll_edge_fade(16.0)
-        .children(groups)
+        .children(groups);
+    scroll_bar(app, list)
 }
 
 pub fn label(app: &App, section: &Section) -> String {
@@ -230,7 +240,6 @@ fn item(app: &App, section: &'static Section, selected: bool, rail: bool) -> El 
         .radius(8.0)
         .role("link")
         .label(name.clone())
-        .a11y_selected(selected)
         .focusable(true)
         .press_on_return()
         .cursor(Cursor::Pointer)
@@ -239,6 +248,7 @@ fn item(app: &App, section: &'static Section, selected: bool, rail: bool) -> El 
             app.emit(tx, Navigate(Route::Settings(section.id)));
         });
     let item = if selected {
+        let item = item.current(Current::Page);
         // The selection slides under the other rows, not over their words.
         item.child(motion::selection(app, "settings-nav", 8.0)).paint_order(-1)
     } else {
@@ -264,6 +274,7 @@ fn results(app: &App) -> El {
     let found = index::search(app, &settings.query.text);
     if found.is_empty() {
         let none = text(t(app, "No settings found", &[])).font(font::SMALL).color(c.text_muted);
+        let none = none.live_region(LiveRegion::Polite);
         return row().w_full().pt(16.0).justify_center().child(none);
     }
     let active = settings.active.min(found.len() - 1);
@@ -300,7 +311,7 @@ fn results(app: &App) -> El {
             .child(words);
         if at == active { result.fill(c.accent_soft()) } else { result }
     });
-    col()
+    let results = col()
         .key(RESULTS)
         .w_full()
         .grow(1.0)
@@ -311,5 +322,6 @@ fn results(app: &App) -> El {
         .role("listbox")
         .label(t(app, "Search settings", &[]))
         .scroll(ScrollSpec::default())
-        .children(rows)
+        .children(rows);
+    scroll_bar(app, results)
 }

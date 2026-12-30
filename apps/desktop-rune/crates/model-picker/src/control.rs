@@ -266,13 +266,7 @@ pub fn toggle(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
 /// Opens the picker with the focus on the level in use.
 pub fn open_levels(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
     toggle(app, tx, thread);
-    let now = Situation::of(app, thread);
-    let level = with_subject(thread, &now, |subject| {
-        effort::first(&effort::levels(app, subject)).map(|level| level.key.clone())
-    });
-    if let Some(level) = level {
-        tx.focus_when_shown(level, true);
-    }
+    app.get_mut::<State>().picker.focus_effort = true;
 }
 
 pub fn open_permissions(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {

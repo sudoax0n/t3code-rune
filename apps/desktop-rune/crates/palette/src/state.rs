@@ -28,6 +28,7 @@ pub enum Purpose {
     Thread(ThreadRef),
     /// The folder a project is.
     Project(Id),
+    Recover(t3_composer::MissingWorkspace),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +41,7 @@ pub enum Page {
     Themes,
     Appearance,
     Snooze(ThreadRef),
+    AutoSettle(ThreadRef),
     Ports,
     Port(t3_port_forward::Forward),
     Environments,
@@ -267,7 +269,6 @@ fn follow_text(app: &mut App, tx: &mut Tx) -> bool {
         Page::Root if is_path => {
             let Some(home) = search::home_machine(app) else { return false };
             palette_mut(app).write("");
-            browse::forget(app);
             push(app, tx, Page::Folder(home, Purpose::AddProject), &typed);
         }
         Page::Folder(_, Purpose::AddProject) if !is_path && from_root => {

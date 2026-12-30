@@ -25,7 +25,7 @@ impl FrameDecoder {
         let (width, height) = frame.dimensions();
         if let Some(rgba) = rgba {
             rgba.resize(width * height * 4, 255);
-            to_rgba(&frame, width, height, rgba);
+            to_rgba(&frame, width, height, rgba).ok_or("Incomplete video frame.")?;
         }
         Ok(Some((width as u32, height as u32)))
     }
@@ -33,7 +33,7 @@ impl FrameDecoder {
 
 /// Limited range YUV 4:2:0 to RGBA. The decoder does not report the stream's colour matrix, so this
 /// guesses as browsers do for an untagged one: BT.709 from 720 lines up, BT.601 below.
-fn to_rgba(frame: &impl YUVSource, width: usize, height: usize, rgba: &mut [u8]) {
+fn to_rgba(frame: &impl YUVSource, width: usize, height: usize, rgba: &mut [u8]) -> Option<()> {
     // 16.16 fixed point: red from V, green from U and V, blue from U.
     let [rv, gu, gv, bu]: [i32; 4] = if height >= 720 {
         [117_489, -13_975, -34_925, 138_438]
@@ -43,6 +43,19 @@ fn to_rgba(frame: &impl YUVSource, width: usize, height: usize, rgba: &mut [u8])
     let (y_stride, u_stride, v_stride) = frame.strides();
     let (luma, u, v) = (frame.y(), frame.u(), frame.v());
     let half = width.div_ceil(2);
+    // A cropped frame can lack the last row of chroma. Check each plane once.
+    let rows = height.div_ceil(2);
+    if width == 0
+        || height == 0
+        || y_stride < width
+        || u_stride < half
+        || v_stride < half
+        || luma.len() < y_stride.checked_mul(height)?
+        || u.len() < u_stride.checked_mul(rows)?
+        || v.len() < v_stride.checked_mul(rows)?
+    {
+        return None;
+    }
     for (row, out) in rgba.chunks_exact_mut(width * 4).take(height).enumerate() {
         let luma = &luma[row * y_stride..][..width];
         let u = &u[row / 2 * u_stride..][..half];
@@ -59,4 +72,12 @@ fn to_rgba(frame: &impl YUVSource, width: usize, height: usize, rgba: &mut [u8])
             }
         }
     }
+    Some(())
+}
+
+#[test]
+fn incomplete_chroma_on_the_last_row_is_rejected() {
+    use openh264::formats::YUVSlices;
+    let frame = YUVSlices::new((&[16; 6], &[128], &[128]), (2, 3), (2, 1, 1));
+    assert!(to_rgba(&frame, 2, 3, &mut [0; 24]).is_none());
 }

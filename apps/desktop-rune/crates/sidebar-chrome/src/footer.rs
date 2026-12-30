@@ -72,7 +72,7 @@ fn links(app: &App) -> Vec<El> {
     if has_failed_tools(app) {
         let c = &app.colors;
         let dot = el().absolute(18.0, 3.0).size(8.0, 8.0).radius(4.0).fill(c.attention);
-        links = vec![links.remove(0).child(dot.outline(2.0, 0.0, c.canvas))];
+        links = vec![links.remove(0).child(dot.outline(2.0, 0.0, crate::ground(app)))];
     }
     if shows("pullRequests") && any(&|id| server::is_loaded(app, id)) {
         let label = t(app, "Pull requests", &[]);
@@ -104,7 +104,7 @@ fn links(app: &App) -> Vec<El> {
             })
         {
             let dot = el().absolute(18.0, 2.0).size(8.0, 8.0).radius(4.0).fill(app.colors.accent);
-            button = button.child(dot.outline(2.0, 0.0, app.colors.canvas));
+            button = button.child(dot.outline(2.0, 0.0, crate::ground(app)));
         }
         links.push(button);
     }

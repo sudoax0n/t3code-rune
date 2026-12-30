@@ -1,6 +1,7 @@
 use std::ops::RangeInclusive;
 
 use rune::{Cursor, Drag, El, Phase, Tx, col, el, row, text};
+use rune_kit::{ScrollBar, ScrollBarStyle};
 use t3_core::App;
 
 use crate::button::disclosure_chevron;
@@ -14,6 +15,14 @@ pub fn separator(app: &App) -> El {
 /// A hairline between items of a row.
 pub fn vertical_separator(app: &App, height: f32) -> El {
     el().w(1.0).h(height).fill(app.colors.border).role("separator")
+}
+
+/// Gives a scrolling element a bar that stays in view while there is more than fits, for people who
+/// cannot use a wheel or a trackpad. The kit's own thumb is too faint to find at rest.
+pub fn scroll_bar(app: &App, viewport: El) -> El {
+    let c = &app.colors;
+    let style = ScrollBarStyle::from_kit(&app.kit).inside().always_visible();
+    viewport.scroll_bar_styled(style.thumb(c.text_faint).thumb_hover(c.text_muted))
 }
 
 /// A raised box with a hairline edge. Add your own padding and children.
@@ -91,6 +100,7 @@ pub struct SplitHandle {
     range: RangeInclusive<f32>,
     after: bool,
     reset: Option<f32>,
+    gap: Option<f32>,
     resize: Option<Resize>,
 }
 
@@ -102,7 +112,16 @@ impl SplitHandle {
         size: f32,
         range: RangeInclusive<f32>,
     ) -> Self {
-        Self { key: key.into(), axis, size, range, after: false, reset: None, resize: None }
+        Self {
+            key: key.into(),
+            axis,
+            size,
+            range,
+            after: false,
+            reset: None,
+            gap: None,
+            resize: None,
+        }
     }
 
     /// The resized pane comes after the handle: a right panel or a bottom drawer.
@@ -114,6 +133,12 @@ impl SplitHandle {
     /// The size a double click returns to.
     pub fn reset(mut self, size: f32) -> Self {
         self.reset = Some(size);
+        self
+    }
+
+    /// Fills a gap this wide between two cards, with a small grip in place of the line.
+    pub fn gap(mut self, width: f32) -> Self {
+        self.gap = Some(width);
         self
     }
 
@@ -142,6 +167,23 @@ impl SplitHandle {
                 col().h(1.0).w_full(),
                 Cursor::ResizeRow,
             )
+        };
+        let handle = match self.gap {
+            Some(width) if across => handle.w(width).center(),
+            Some(width) => handle.h(width).center(),
+            None => handle,
+        };
+        let (line, grab) = match self.gap {
+            Some(width) => {
+                let (long, thick) = (32.0, 3.0);
+                let (w, h) = if across { (thick, long) } else { (long, thick) };
+                let grip = el().size(w, h).radius(thick / 2.0).fill(c.text.alpha(0.3));
+                let middle = (width - 9.0) / 2.0;
+                let grab =
+                    if across { grab.absolute(middle, 0.0) } else { grab.absolute(0.0, middle) };
+                (grip.group_fill(c.accent), grab)
+            }
+            None => (line, grab),
         };
         let (size, range, after, reset, resize) =
             (self.size, self.range, self.after, self.reset, self.resize);

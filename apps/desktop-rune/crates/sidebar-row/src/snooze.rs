@@ -50,6 +50,11 @@ pub fn choices(app: &App, menu: Menu, threads: Vec<ThreadRef>) -> Menu {
     menu.separator().item(custom.on_select(move |app, tx| ask(app, tx, threads.clone())))
 }
 
+pub fn dismiss_woke(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
+    let failed = actions::or_toast("Could not dismiss notification");
+    t3_store::visit(app, tx, thread, false, None, failed);
+}
+
 /// The menu under a row's snooze button.
 pub fn button_menu(app: &App, menu: Menu, threads: &[ThreadRef]) -> Menu {
     let [thread] = threads else { return menu };
@@ -57,8 +62,7 @@ pub fn button_menu(app: &App, menu: Menu, threads: &[ThreadRef]) -> Menu {
     let target = thread.clone();
     let dismiss = woke.then(|| {
         MenuItem::new(t(app, "Dismiss Woke notification", &[])).on_select(move |app, tx| {
-            let failed = actions::or_toast("Could not dismiss notification");
-            t3_store::visit(app, tx, &target, false, None, failed);
+            dismiss_woke(app, tx, &target);
         })
     });
     choices(app, menu.maybe(dismiss).separator(), threads.to_vec())

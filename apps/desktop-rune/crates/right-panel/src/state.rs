@@ -21,7 +21,12 @@ pub enum Surface {
         size: u64,
     },
     Browser,
+    /// The picker, also the device tab saved by older versions.
     Device,
+    DeviceTab {
+        target: t3_device::Target,
+        title: Option<String>,
+    },
     Terminal,
     LinkedItems,
     WorkflowRun {
@@ -64,6 +69,8 @@ impl Surface {
             | Self::Files
             | Self::Diff
             | Self::Browser
+            | Self::Device
+            | Self::DeviceTab { .. }
             | Self::Terminal => Self::FromChat {
                 environment: source.environment.to_string(),
                 thread: source.thread.to_string(),
@@ -84,6 +91,22 @@ impl Surface {
             Self::Browser => true,
             Self::FromChat { surface, .. } => surface.is_browser(),
             _ => false,
+        }
+    }
+
+    pub fn device(&self) -> Option<&t3_device::Target> {
+        match self {
+            Self::DeviceTab { target, .. } => Some(target),
+            Self::FromChat { surface, .. } => surface.device(),
+            _ => None,
+        }
+    }
+
+    fn rename(&mut self, name: Option<String>) {
+        match self {
+            Self::DeviceTab { title, .. } => *title = name,
+            Self::FromChat { surface, .. } => surface.rename(name),
+            _ => {}
         }
     }
 
@@ -115,6 +138,11 @@ impl Surface {
             Surface::Attachment { id, .. } => format!("attachment:{id}"),
             Surface::Browser => "browser".into(),
             Surface::Device => "device".into(),
+            Surface::DeviceTab { target, .. } => {
+                let (host, device) = &target.key;
+                // Both identifiers may themselves contain colons.
+                format!("device:{}:{host}:{device}", host.len())
+            }
             Surface::Terminal => "terminal".into(),
             Surface::WorkflowRun { environment, run } => {
                 format!("workflow-run:{environment}:{run}")
@@ -142,7 +170,7 @@ impl Surface {
 impl From<&Panel> for Surface {
     fn from(panel: &Panel) -> Self {
         match panel {
-            Panel::Diff { .. } => Surface::Diff,
+            Panel::Diff { .. } | Panel::Commit(_) => Surface::Diff,
             Panel::Files => Surface::Files,
             Panel::File { path, .. } => Surface::File { path: path.clone() },
             Panel::Attachment(file) => Surface::Attachment {
@@ -158,9 +186,10 @@ impl From<&Panel> for Surface {
                 Surface::WorkflowRun { environment: environment.to_string(), run: run.to_string() }
             }
             Panel::Subagent(thread) => Surface::thread(thread),
-            Panel::PullRequest { environment, url } => {
-                Surface::PullRequest { environment: environment.to_string(), url: url.clone() }
-            }
+            Panel::PullRequest { environment, url } => Surface::PullRequest {
+                environment: environment.to_string(),
+                url: t3_pr_detail::base_url(url).to_owned(),
+            },
             Panel::Issue { environment, url } => {
                 Surface::Issue { environment: environment.to_string(), url: url.clone() }
             }
@@ -178,12 +207,14 @@ pub struct Tabs {
     pub surfaces: Vec<Surface>,
     pub preview: Option<String>,
     pub device_title: Option<String>,
+    #[serde(skip_serializing_if = "crate::proactive::Offers::is_empty")]
+    pub offers: crate::proactive::Offers,
 }
 
 impl Tabs {
     /// Nothing worth remembering.
     pub fn is_blank(&self) -> bool {
-        !self.open && self.surfaces.is_empty()
+        !self.open && self.surfaces.is_empty() && self.offers.is_empty()
     }
 
     pub fn active(&self) -> Option<&Surface> {
@@ -210,6 +241,34 @@ impl Tabs {
         }
         self.active = Some(id);
         self.open = true;
+    }
+
+    /// A choice takes the picker's place. Choosing a device twice returns to its
+    /// existing tab, keeping its position and the name the person gave it.
+    pub fn picked(&mut self, picker: &str, mut device: Surface) {
+        let Some(index) = self.index(picker) else { return };
+        let id = device.id();
+        if picker == id {
+            return;
+        }
+        let title = if picker == "device" { self.device_title.take() } else { None };
+        if self.index(&id).is_some() {
+            self.surfaces.remove(index);
+        } else {
+            device.rename(title);
+            self.surfaces[index] = device;
+        }
+        if self.active.as_deref() == Some(picker) {
+            self.active = Some(id);
+        }
+    }
+
+    pub fn rename_device(&mut self, id: &str, title: Option<String>) {
+        if id == "device" {
+            self.device_title = title;
+        } else if let Some(index) = self.index(id) {
+            self.surfaces[index].rename(title);
+        }
     }
 
     pub fn preview(&mut self, file: Surface) {
@@ -325,6 +384,20 @@ impl Tabs {
 mod tests {
     use super::*;
 
+    #[test]
+    fn saved_review_tabs_restore_without_newer_panel_fields() {
+        let saved = r#"{
+            "open":true,
+            "active":"pull:remote:https://github.com/acme/repo/pull/1",
+            "surfaces":[{"kind":"pull-request","environment":"remote","url":"https://github.com/acme/repo/pull/1"}]
+        }"#;
+        let tabs: Tabs = serde_json::from_str(saved).unwrap();
+        assert!(tabs.is_showing(&Surface::PullRequest {
+            environment: "remote".into(),
+            url: "https://github.com/acme/repo/pull/1".into(),
+        }));
+    }
+
     fn tabs(active: &str) -> Tabs {
         let file = |path: &str| Surface::File { path: path.into() };
         Tabs {
@@ -332,6 +405,7 @@ mod tests {
             maximized: false,
             preview: None,
             device_title: None,
+            offers: Default::default(),
             active: Some(active.into()),
             surfaces: vec![Surface::Diff, Surface::Files, file("a"), Surface::Terminal],
         }
@@ -396,5 +470,38 @@ mod tests {
         let mut many = tabs("diff");
         many.move_to(&["file:a".into(), "terminal".into()], "diff");
         assert_eq!(order(&many), ["file:a", "terminal", "diff", "files"]);
+    }
+
+    #[test]
+    fn old_picker_becomes_a_tab_and_the_same_device_on_two_hosts_is_distinct() {
+        let mut tabs: Tabs = serde_json::from_str(
+            r#"{"open":true,"active":"device","surfaces":[{"kind":"device"}],"device_title":"QA"}"#,
+        )
+        .unwrap();
+        let phone = |host: &str| Surface::DeviceTab {
+            target: t3_device::Target {
+                key: (host.into(), "phone".into()),
+                name: "Pixel".into(),
+                platform: t3_device::Platform::Android,
+            },
+            title: None,
+        };
+        let local = phone("local");
+        let remote = phone("other");
+        tabs.picked("device", local.clone());
+        tabs.show(Surface::Device);
+        tabs.picked("device", remote.clone());
+        assert!(tabs.is_showing(&remote));
+        tabs.show(Surface::Device);
+        tabs.picked("device", local.clone());
+        assert_eq!(tabs.surfaces.len(), 2);
+        assert!(tabs.is_showing(&local));
+        assert!(
+            matches!(tabs.active(), Some(Surface::DeviceTab { title: Some(name), .. }) if name == "QA")
+        );
+        let json = serde_json::to_string(&tabs).unwrap();
+        let mut restored: Tabs = serde_json::from_str(&json).unwrap();
+        restored.close(|id| id == local.id());
+        assert!(restored.is_showing(&remote));
     }
 }

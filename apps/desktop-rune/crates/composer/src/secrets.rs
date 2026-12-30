@@ -5,7 +5,7 @@ use rune::{TextEdit, Tx};
 use std::ops::Range;
 use t3_core::{App, ThreadRef};
 use t3_prefs::t;
-use t3_requests::pasted::{Keys, Target};
+use t3_requests::pasted::{self, Keys, Target};
 use t3_store::saved_secrets;
 
 #[derive(Clone)]
@@ -43,4 +43,11 @@ pub(crate) fn blocks(app: &App, thread: &ThreadRef) -> Option<String> {
         false => "Resolve duplicate key names before sending.",
     };
     Some(t(app, why, &[]))
+}
+
+pub(crate) fn open(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
+    if pasted::available(app, thread) {
+        app.get_mut::<Composer>().draft_mut(thread);
+        pasted::open(app, tx, thread);
+    }
 }

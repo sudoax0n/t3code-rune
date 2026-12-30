@@ -40,7 +40,11 @@ pub(crate) fn status_label(app: &App, status: AgentStatus) -> String {
 pub(crate) fn thread_of(app: &App, parent: &ThreadRef, record: &Subagent) -> Option<ThreadRef> {
     let (environment, thread) = match (&record.child_thread_id, &record.remote_child) {
         (Some(child), _) => (&parent.environment, child),
-        (None, Some(remote)) if app.environments.contains_key(&remote.environment_id) => {
+        (None, Some(remote))
+            if app.environments.contains_key(&remote.environment_id)
+                || (t3_prefs::server::capability(app, &parent.environment, "linkThreadStream")
+                    && t3_prefs::server::capability(app, &parent.environment, "peerLinks")) =>
+        {
             (&remote.environment_id, &remote.thread_id)
         }
         _ => return None,
@@ -49,6 +53,11 @@ pub(crate) fn thread_of(app: &App, parent: &ThreadRef, record: &Subagent) -> Opt
 }
 
 pub(crate) fn open(app: &mut App, tx: &mut Tx, parent: &ThreadRef, child: &ThreadRef) {
+    if let Some(request) =
+        t3_prefs::server::LinkedThreadRequest::new(app, &parent.environment, child)
+    {
+        return app.emit(tx, request);
+    }
     let other = if cfg!(target_os = "macos") { tx.mods().cmd } else { tx.mods().ctrl };
     let main = t3_prefs::client::settings(app).side_thread_open_target
         == t3_prefs::client::SideThreadTarget::Main;

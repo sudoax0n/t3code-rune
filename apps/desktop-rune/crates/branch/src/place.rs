@@ -175,7 +175,33 @@ pub(crate) fn machines<'a>(
     found
 }
 
-/// The message names something only its machine has.
+/// The connected machines a thread's project can be cloned to, by name: those that do not have it.
+/// Machines that have not listed their projects yet are left out, as they may.
+pub fn machines_to_add<'a>(app: &'a App, thread: &ThreadRef) -> Vec<&'a EnvironmentId> {
+    let Some(place) = Place::of(app, thread) else { return Vec::new() };
+    if place.is_scratch(app) || place.project.remote_url().is_none() {
+        return Vec::new();
+    }
+    let having: Vec<_> = machines(app, &place).into_iter().map(|(id, _)| id).collect();
+    let store = app.get::<Store>();
+    let is_without = |id: &&EnvironmentId| {
+        store.shell(id).is_some_and(|shell| shell.is_loaded()) && !having.contains(id)
+    };
+    let mut found: Vec<_> = app.environments.keys().filter(is_without).collect();
+    found.sort_by_cached_key(|id| (machine_label(app, id).to_lowercase(), (*id).clone()));
+    found
+}
+
+/// A started thread moves with its conversation instead, from its own menu.
+pub(crate) fn can_add_to_machine(app: &App, place: &Place) -> bool {
+    place.server.is_none() && !machines_to_add(app, place.thread).is_empty()
+}
+
+/// A running terminal keeps its draft in this project.
+pub(crate) fn keeps_project(app: &App, thread: &ThreadRef) -> bool {
+    app.get::<Branches>().keeps_project.is_some_and(|reason| reason(app, thread))
+}
+
 pub(crate) fn keeps_machine(app: &App, thread: &ThreadRef) -> bool {
     app.get::<Branches>().keeps_machine.is_some_and(|reason| reason(app, thread))
 }
@@ -187,6 +213,7 @@ pub(crate) fn can_balance(app: &App, place: &Place) -> bool {
         && place.server.is_none()
         && place.worktree.is_none()
         && !place.is_scratch(app)
+        && crate::pending_machine(app, place.thread).is_none()
         && !keeps_machine(app, place.thread)
         && machines(app, place).len() > 1
 }

@@ -17,6 +17,34 @@ fn references_are_found_outside_closed_code_blocks() {
 }
 
 #[test]
+fn addresses_end_where_words_without_a_space_follow() {
+    for (text, expected) in [
+        ("看https://a.dev/b这里", "看<https://a.dev/b>这里"),
+        ("(https://a.dev/b)这里", "(<https://a.dev/b>)这里"),
+        ("看**https://a.dev/b**这里", "&#30475;**<https://a.dev/b>**&#36825;里"),
+        ("`a` https://a.dev/b这里 ` c", "`a` <https://a.dev/b>这里 ` c"),
+        ("don`t https://a.dev/b这里", "don`t <https://a.dev/b>这里"),
+        ("- a\n  - b\n    - https://a.dev/b这里", "- a\n  - b\n    - <https://a.dev/b>这里"),
+    ] {
+        assert_eq!(close_addresses(text.to_owned()), expected);
+    }
+    for text in [
+        "https://a.dev/b 这里 https://a.dev/wiki/中文",
+        "[这](https://a.dev/b这) <https://a.dev/b这>",
+        "[看 https://a.dev/b这里](https://a.dev/c)",
+        "<a href=\"https://a.dev/b这里\">",
+        "`curl https://a.dev/b这里`",
+        "``a ` https://a.dev/b这里``",
+        "```\nhttps://a.dev/b这里\n```",
+        "~~~\nhttps://a.dev/b这里\n~~~",
+        "```\nhttps://a.dev/b这里",
+        "这\n\n    https://a.dev/b这里",
+    ] {
+        assert_eq!(close_addresses(text.to_owned()), text);
+    }
+}
+
+#[test]
 fn a_reference_keeps_only_its_own_brackets() {
     let text = "arr[0] ![shot \\ one](t3-context://v1/image/i-1) end";
     let found = &references(text)[0];

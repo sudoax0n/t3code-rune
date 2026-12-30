@@ -169,13 +169,56 @@ fn content(app: &App, cx: &mut Cx<App>, place: &Place, comment: &Comment) -> El 
     let body = match editing {
         Some((_, editing)) => {
             let [at, save, cancel] = [(); 3].map(|()| key.clone());
+            let (read, write) = (key.clone(), key.clone());
+            let (a, b) = (comment.id.clone(), comment.id.clone());
+            let owner = format!("issue-edit/{}/{}/{}", key.0, key.1, comment.id);
+            let mic = if editing.saving {
+                None
+            } else {
+                t3_settings_system::voice::comment::microphone(
+                    app,
+                    &owner,
+                    &key.0,
+                    Some(&place.detail.project_id),
+                    move |app| {
+                        crate::detail_state::held(app, &read)?
+                            .comment
+                            .as_ref()
+                            .filter(|(id, _)| *id == a)
+                            .map(|(_, edit)| &edit.text)
+                    },
+                    move |app| {
+                        held_mut(app, &write)
+                            .comment
+                            .as_mut()
+                            .filter(|(id, _)| *id == b)
+                            .map(|(_, edit)| &mut edit.text)
+                    },
+                    |_| {},
+                )
+            };
             editor(
                 app,
-                ("issue-comment", &t(app, "Edit comment", &[])),
-                people(key, place.issue),
+                ("issue-comment", &t(app, "Edit comment", &[]), people(key, place.issue), mic),
+                |body| {
+                    t3_markdown::preview(
+                        app,
+                        cx,
+                        &format!("issue-comment-preview-{}", comment.id),
+                        body,
+                        place.thread,
+                        &page(app, key, place.detail),
+                        None,
+                    )
+                },
                 editing,
                 move |app| held_mut(app, &at).comment.as_mut().map(|(_, editing)| editing),
-                move |app, tx| save_comment(app, tx, &save),
+                move |app, tx| {
+                    let save = save.clone();
+                    t3_settings_system::voice::submit_after(app, tx, &owner, move |app, tx| {
+                        save_comment(app, tx, &save)
+                    })
+                },
                 move |app, tx| {
                     held_mut(app, &cancel).comment = None;
                     tx.instant();

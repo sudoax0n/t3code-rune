@@ -14,6 +14,7 @@ use crate::{bots, browse, content, files, new_thread as start, ports, search, sn
 pub fn arrive(app: &mut App) {
     match palette(app).page().clone() {
         Page::Root => bots::follow(app),
+        Page::Folder(..) => browse::forget(app),
         Page::Sources(environment) => add::discover(app, &environment),
         Page::Ports => ports::follow(app),
         _ => {}
@@ -33,6 +34,7 @@ pub fn rows(app: &App) -> Vec<Row> {
         Page::Themes => list(app, typed, crate::themes::themes(app)),
         Page::Appearance => list(app, typed, crate::themes::appearance(app)),
         Page::Snooze(thread) => list(app, typed, snooze_rows(app, thread)),
+        Page::AutoSettle(thread) => list(app, typed, auto_settle_rows(app, thread)),
         Page::Ports => ports::rows(app, &state.servers, typed),
         Page::Port(forward) => list(app, typed, ports::actions(app, forward)),
         Page::Environments => list(app, typed, add::environments(app)),
@@ -69,7 +71,7 @@ const JUMPS: [&str; 9] = [
     "thread.jump.9",
 ];
 
-/// The same keys while thread tabs are on.
+/// The same keys where there are thread tabs.
 const TAB_JUMPS: [&str; 9] = [
     "tabs.jump.1",
     "tabs.jump.2",
@@ -102,8 +104,7 @@ fn projects(app: &App, begin: start::Begin) -> Group {
             start::without_project(app, tx, &environment, begin);
         }));
     }
-    let tabs = t3_prefs::client::settings(app).thread_tabs_enabled;
-    for (item, jump) in items.iter_mut().zip(if tabs { TAB_JUMPS } else { JUMPS }) {
+    for (item, jump) in items.iter_mut().zip(TAB_JUMPS) {
         item.command = Some(jump);
     }
     if items.is_empty() {
@@ -130,6 +131,29 @@ fn bot_rows(app: &App, desktop: bool) -> Group {
     }
     items.sort_by_cached_key(|item| item.title.to_lowercase());
     Group::new("bots", t(app, "Bots", &[]), items)
+}
+
+fn auto_settle_rows(app: &App, thread: &ThreadRef) -> Group {
+    let never = app
+        .get::<t3_store::Store>()
+        .thread(thread)
+        .is_some_and(|row| row.auto_settle_disabled_at.is_some());
+    let choice = |label: &str, enabled: bool| {
+        let thread = thread.clone();
+        let icon = Lead::Icon(Icon::Timer);
+        let mut item = Item::new(
+            format!("auto-settle:{enabled}"),
+            t(app, label, &[]),
+            icon,
+            move |app, tx| {
+                t3_sidebar_row::set_auto_settle(app, tx, &thread, enabled);
+            },
+        );
+        item.trail = (never != enabled).then(|| t(app, "Current", &[]));
+        item
+    };
+    let items = vec![choice("Follow settings", true), choice("Never", false)];
+    Group::new("auto-settle", t(app, "Auto-settle behavior", &[]), items)
 }
 
 fn snooze_rows(app: &App, thread: &ThreadRef) -> Group {
@@ -181,6 +205,7 @@ pub fn icon(page: &Page) -> Icon {
         Page::Themes => Icon::Palette,
         Page::Appearance => Icon::Monitor,
         Page::Snooze(_) => Icon::Clock,
+        Page::AutoSettle(_) => Icon::Timer,
         Page::Ports | Page::Port(_) => Icon::Cable,
         Page::Environments | Page::Sources(_) => Icon::FolderPlus,
         Page::Folder(_, Purpose::AddProject) => Icon::FolderPlus,

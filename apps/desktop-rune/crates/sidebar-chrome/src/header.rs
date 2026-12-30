@@ -102,7 +102,6 @@ fn pages(app: &App) -> El {
     });
     col()
         .w_full()
-        .role("navigation")
         .child(page(app, "tasks", Icon::SquareKanban, tasks, 0))
         .child(page(app, "automations", Icon::CalendarClock, automations, 0))
         .children(machines)

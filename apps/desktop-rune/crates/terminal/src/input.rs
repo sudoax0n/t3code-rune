@@ -100,7 +100,16 @@ fn typed(app: &mut App, key: &Key, data: &str) {
     writer::write(app, key, data, false);
 }
 
+// Modified shortcuts are handled by app key capture. Only plain F6 and
+// Shift+F6 still need to reach Rune, leaving e.g. Alt+F6 for the shell.
+fn workspace_key(event: &KeyEvent) -> bool {
+    event.key == Press::Function(6) && matches!(event.mods, Mods::NONE | Mods::SHIFT)
+}
+
 pub fn key(app: &mut App, tx: &mut Tx, key: &Key, event: &KeyEvent) -> bool {
+    if workspace_key(event) {
+        return false;
+    }
     let Some(session) = session::get(app, key) else { return false };
     let platform = tx.key_platform();
     let mac = platform == KeyPlatform::Mac;
@@ -127,6 +136,9 @@ pub fn key(app: &mut App, tx: &mut Tx, key: &Key, event: &KeyEvent) -> bool {
 }
 
 pub fn key_up(app: &mut App, tx: &mut Tx, key: &Key, event: &KeyEvent) -> bool {
+    if workspace_key(event) {
+        return false;
+    }
     let Some(session) = session::get(app, key) else { return false };
     let mode = session.shared.engine.lock().mode();
     let mac = tx.key_platform() == KeyPlatform::Mac;

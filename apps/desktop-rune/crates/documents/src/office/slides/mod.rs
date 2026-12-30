@@ -1,14 +1,16 @@
 //! Slides, drawn from their shapes.
 
-use rune::{Align, Color, El, FillRule, LineCap, Path, Shape as Ink, col, el};
+use rune::{Align, Color, El, FillRule, LineCap, Path, Shape as Ink, Tx, col, el, row, text};
 use t3_core::App;
+use t3_prefs::t;
+use t3_ui::{Icon, font};
 
 use super::chart::Chart;
 use super::{Document, paged};
 use crate::chrome;
 use crate::flow::{Block, Paper, draw as draw_block, open_web};
 use crate::picture::Picture;
-use crate::state::{Entry, Id};
+use crate::state::{self, Entry, Id};
 
 mod forms;
 mod read;
@@ -19,6 +21,7 @@ pub use forms::Form;
 pub use read::open;
 
 pub struct Deck {
+    pub position: Option<paged::Position>,
     pub slides: Vec<Slide>,
     pub size: [f32; 2],
     pub fit: paged::Fit,
@@ -27,6 +30,8 @@ pub struct Deck {
 
 #[derive(Default)]
 pub struct Slide {
+    pub hidden: bool,
+    pub notes: String,
     pub ground: Fill,
     pub shapes: Vec<Shape>,
 }
@@ -67,9 +72,73 @@ pub struct Words {
 pub fn view(app: &App, id: Id, entry: &Entry, deck: &Deck, page: El) -> El {
     let count = deck.slides.len();
     let pages = paged::Pages { count, size, fixed: true, draw };
-    page.child(paged::bar(app, entry, ["{count} slide", "{count} slides"], count))
+    let controls = if let Some(position) = &deck.position {
+        bar(app, id, position.current(count), count)
+    } else {
+        paged::bar(app, entry, ["{count} slide", "{count} slides"], count)
+    };
+    page.child(controls)
         .children(deck.notice.map(|notice| chrome::notice(app, notice)))
         .child(paged::view(app, id, &deck.fit, pages))
+}
+
+fn bar(app: &App, id: Id, current: usize, count: usize) -> El {
+    let page = (current + 1).to_string();
+    let total = count.to_string();
+    let label = t(
+        app,
+        "Slide {page} of {count}",
+        &[("page", page.as_str().into()), ("count", total.as_str().into())],
+    );
+    let go = move |to: usize| {
+        move |app: &mut App, tx: &mut Tx| {
+            let Some(Document::Slides(deck)) = state::office_mut(app, id) else { return };
+            if to < deck.slides.len()
+                && let Some(position) = &mut deck.position
+            {
+                position.chosen = Some(to);
+                tx.scroll_key_to(paged::page_key(id, to), 0.0);
+                tx.instant();
+            }
+        }
+    };
+    chrome::bar(app)
+        .child(chrome::tool(
+            app,
+            Icon::ChevronLeft,
+            "Previous slide",
+            current > 0,
+            go(current.saturating_sub(1)),
+        ))
+        .child(row().grow(1.0).min_w(0.0).center().child(chrome::status(app, label)))
+        .child(chrome::tool(
+            app,
+            Icon::ChevronRight,
+            "Next slide",
+            current + 1 < count,
+            go(current + 1),
+        ))
+}
+
+pub(super) fn footer(app: &App, slide: &Slide) -> Option<El> {
+    if !slide.hidden && slide.notes.is_empty() {
+        return None;
+    }
+    let line =
+        |value| text(value).font(font::SMALL).color(app.colors.text_muted).wrap_anywhere().w_full();
+    let mut footer = col().w_full().pt(8.0).gap(4.0);
+    if slide.hidden {
+        footer = footer.child(line(t(app, "Hidden slide", &[])));
+    }
+    if !slide.notes.is_empty() {
+        footer = footer.child(
+            line(slide.notes.clone())
+                .role("note")
+                .label(t(app, "Speaker notes", &[]))
+                .selectable(true),
+        );
+    }
+    Some(footer)
 }
 
 fn size(doc: &Document, _: usize) -> [f32; 2] {
@@ -90,7 +159,10 @@ fn draw(_: &App, doc: &Document, index: usize, scale: f32) -> El {
     let ground =
         filled(el().absolute(0.0, 0.0).size(width, height), &slide.ground, [width, height]);
     let shapes: Vec<_> = slide.shapes.iter().map(|shape| draw_shape(shape, scale)).collect();
-    el().size(width, height).child(ground).children(shapes)
+    let veil = slide
+        .hidden
+        .then(|| el().absolute(0.0, 0.0).size(width, height).fill(Color::WHITE.alpha(0.5)));
+    el().size(width, height).child(ground).children(shapes).children(veil)
 }
 
 fn filled(place: El, fill: &Fill, [width, height]: [f32; 2]) -> El {

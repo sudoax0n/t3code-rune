@@ -15,6 +15,13 @@ polling = "3"
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 ureq = { version = "3.6", features = ["json"] }
 zune-jpeg = "0.5"
+async-trait = "0.1"
+rtc = { version = "0.21.5", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+uuid = { version = "1", features = ["v4"] }
+# Use the same rustls provider as the rest of the app so TLS has a single default.
+webrtc = { version = "0.21.5", default-features = false, features = ["runtime-tokio", "crypto-aws-lc-rs", "turn-tls"] }
+webpki-roots = "1"
 t3-core = { path = "../core" }
 t3-cloud = { path = "../cloud" }
 t3-ui = { path = "../ui" }

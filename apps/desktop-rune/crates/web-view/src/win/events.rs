@@ -174,7 +174,9 @@ unsafe fn ends(shared: &Shared, args: &ICoreWebView2NavigationCompletedEventArgs
     let status = value(|out| unsafe { answer.HttpStatusCode(out) });
     let error = value(|out| unsafe { args.WebErrorStatus(out) });
     let cancelled = error == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED;
-    if !success && status == 0 && !cancelled && !shared.downloads.take() {
+    if success || status != 0 {
+        shared.tell(Event::Loaded);
+    } else if !cancelled && !shared.downloads.take() {
         shared.fail(problem(error));
     }
     Ok(())

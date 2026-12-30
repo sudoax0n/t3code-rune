@@ -44,10 +44,10 @@ fn transport(app: &App, info: &ConnectionInfo) -> String {
     }
 }
 
-/// The state in a few words, and whether it is a problem.
-fn status(app: &App, info: &ConnectionInfo) -> (String, bool) {
+/// The state in a few words.
+fn status(app: &App, info: &ConnectionInfo) -> String {
     if !info.enabled {
-        return (t_in(app, "environment switched off", "Off", &[]), false);
+        return t_in(app, "environment switched off", "Off", &[]);
     }
     let failure = info.status.failure.as_ref();
     let because = |words: &str, plain: &str| match failure {
@@ -58,16 +58,14 @@ fn status(app: &App, info: &ConnectionInfo) -> (String, bool) {
         None => t(app, plain, &[]),
     };
     match info.status.phase {
-        Phase::Connected => (t(app, "Connected", &[]), false),
-        Phase::Connecting if failure.is_none() => (t(app, "Connecting", &[]), false),
+        Phase::Connected => t(app, "Connected", &[]),
+        Phase::Connecting if failure.is_none() => t(app, "Connecting", &[]),
         _ if failure.is_some_and(|failure| failure.kind == FailureKind::ApprovalPending) => {
-            (t(app, "Waiting for approval", &[]), false)
+            t(app, "Waiting for approval", &[])
         }
-        Phase::Connecting | Phase::Reconnecting => {
-            (because("Reconnecting: {error}", "Reconnecting"), failure.is_some())
-        }
-        Phase::Blocked => (because("Connection failed: {error}", "Connection failed"), true),
-        Phase::Available => (t(app, "Not connected", &[]), false),
+        Phase::Connecting | Phase::Reconnecting => because("Reconnecting: {error}", "Reconnecting"),
+        Phase::Blocked => because("Connection failed: {error}", "Connection failed"),
+        Phase::Available => t(app, "Not connected", &[]),
     }
 }
 
@@ -79,10 +77,14 @@ pub fn view(app: &App, info: &ConnectionInfo) -> El {
     let update = info.environment.as_ref().filter(|_| info.enabled);
     // A server that restarts to update is expected to be away.
     let is_updating = update.is_some_and(|id| t3_server_updates::is_running(app, id));
-    let (words, wrong) = status(app, info);
-    let wrong = wrong && !is_updating;
+    let words = status(app, info);
+    let problem = info.status.failure.as_ref().filter(|_| {
+        info.enabled
+            && !is_updating
+            && matches!(info.status.phase, Phase::Connecting | Phase::Reconnecting | Phase::Blocked)
+    });
     let version = online.and_then(|id| machine::version(app, id));
-    let is_told = !wrong && !(is_updating && info.status.phase != Phase::Connected);
+    let is_told = problem.is_none() && !(is_updating && info.status.phase != Phase::Connected);
     let facts = [Some(transport(app, info)), is_told.then(|| words.clone()), version];
     let facts = facts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let facts = text(facts).font(font::SMALL).color(c.text_muted).wrap().shrink().min_w(0.0);
@@ -103,15 +105,14 @@ pub fn view(app: &App, info: &ConnectionInfo) -> El {
         subtitle = subtitle.child(row().gap(4.0).items_center().child(dot()).child(toggle));
     }
     let name = text(label.to_owned()).font(font::BODY_MEDIUM).color(c.text).truncate();
-    let problem = wrong.then(|| {
-        text(words)
-            .font(font::SMALL)
-            .color(c.error)
-            .wrap()
-            .selectable(true)
-            .key("problem")
-            .transition(motion::rise())
-    });
+    // On a failed connection the retry controls leave little room for a long address.
+    let (subtitle, problem) = match problem {
+        Some(failure) => {
+            let details = super::diagnosis::view(app, info, words, failure.kind);
+            (None, Some(col().w_full().pt(4.0).child(subtitle).child(details)))
+        }
+        None => (Some(subtitle), None),
+    };
     let head = row()
         .w_full()
         .gap(12.0)
@@ -124,14 +125,17 @@ pub fn view(app: &App, info: &ConnectionInfo) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(name)
-                .child(subtitle)
-                .children(problem)
+                .children(subtitle)
                 .children(update.and_then(|id| t3_server_updates::line(app, id))),
         )
         .children(update.and_then(|id| t3_server_updates::action(app, id)))
         .children((!is_updating).then(|| retry(app, info)).flatten())
         .children(pin(app, info, label))
-        .child(power(app, info, label))
+        // In WSL-only mode, turning it off must also bring the Windows server back.
+        .children(
+            (info.kind != ConnectionKind::Wsl || !t3_backend::settings(app).wsl_only)
+                .then(|| power(app, info, label)),
+        )
         .child(more(app, info, label));
     let details = online.map(|id| {
         motion::expand(format!("permissions-{}", info.id), unfolded, permissions(app, info, id))
@@ -145,12 +149,13 @@ pub fn view(app: &App, info: &ConnectionInfo) -> El {
         .px(16.0)
         .py(11.0)
         .child(head.opacity(if info.enabled { 1.0 } else { 0.65 }))
+        .children(problem)
         .children(ways)
         .children(details)
 }
 
 /// Words that unfold a part of the row.
-fn disclosure(
+pub(super) fn disclosure(
     app: &App,
     info: &ConnectionInfo,
     part: &str,

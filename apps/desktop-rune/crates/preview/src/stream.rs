@@ -238,6 +238,7 @@ impl Stream {
     pub fn open(
         target: Target,
         cap: (u32, u32),
+        interactive: bool,
         on_event: impl Fn(Event) + Send + 'static,
         on_frame: impl Fn(Vec<u8>) + Send + 'static,
     ) -> std::io::Result<Self> {
@@ -246,6 +247,7 @@ impl Stream {
         let worker = Worker {
             target,
             cap,
+            interactive,
             poller: Arc::clone(&poller),
             inbox,
             on_event: Box::new(on_event),
@@ -295,6 +297,7 @@ enum Finish {
 struct Worker {
     target: Target,
     cap: (u32, u32),
+    interactive: bool,
     poller: Arc<Poller>,
     inbox: Receiver<Command>,
     on_event: Box<dyn Fn(Event) + Send>,
@@ -376,7 +379,12 @@ impl Worker {
 
     fn connect(&mut self) -> Result<Socket, Error> {
         let (width, height) = (self.cap.0.to_string(), self.cap.1.to_string());
-        let url = self.target.url("ws", &[("maxWidth", &width), ("maxHeight", &height)])?;
+        // The server automatically gives the first interactive viewer control of an idle tab.
+        let interactive = if self.interactive { "true" } else { "false" };
+        let url = self.target.url(
+            "ws",
+            &[("maxWidth", &width), ("maxHeight", &height), ("interactive", interactive)],
+        )?;
         // `http` becomes `ws` and `https` becomes `wss`.
         let request = url.replacen("http", "ws", 1).into_client_request()?;
         let uri = request.uri();

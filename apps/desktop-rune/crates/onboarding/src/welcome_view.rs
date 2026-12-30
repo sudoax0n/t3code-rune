@@ -1,11 +1,13 @@
 //! The welcome page: one computer's agents, then the projects found in their history.
 
 use rune::{Cx, El, Link, LinkPaint, ScrollSpec, Span, TextStyle, Tx, col, el, row, text};
+use t3_backend::ThreadCopy;
 use t3_core::App;
 use t3_prefs::server;
 use t3_prefs::{t, t_in};
-use t3_ui::{Button, ButtonSize, font, motion, open_link, text_button};
+use t3_ui::{Button, ButtonSize, Icon, font, icon, motion, open_link, text_button};
 
+use crate::first_run::{Decision, FirstRun};
 use crate::import::{self, Picks};
 use crate::welcome::{self, Welcome};
 use crate::{account, agents, agents_view, home, import_view, phone};
@@ -51,6 +53,9 @@ pub fn page(app: &App, cx: &mut Cx<App>) -> El {
             .mt(gap)
             .gap(gap)
             .child(agents_view::section(app, cx, environment, &groups))
+            .children(copy_threads(app).map(|section| {
+                el().key("threads").w_full().transition(motion::rise()).child(section)
+            }))
             .children(projects.then(|| import_view::section(app, &picks)).flatten().map(
                 |section| el().key("projects").w_full().transition(motion::rise()).child(section),
             ))
@@ -81,6 +86,26 @@ pub fn page(app: &App, cx: &mut Cx<App>) -> El {
     } else {
         page
     }
+}
+
+/// Offered on the first run only: Settings has it afterwards.
+fn copy_threads(app: &App) -> Option<El> {
+    let is_first_run = app.get::<FirstRun>().decision == Decision::Welcome;
+    let status = t3_backend::thread_copy(app)
+        .filter(|status| is_first_run && *status != ThreadCopy::Done)?;
+    let c = &app.colors;
+    let title =
+        text(t(app, "Bring in your T3 Code threads and settings", &[])).font(font::BODY_MEDIUM);
+    let offer = row()
+        .w_full()
+        .min_h(40.0)
+        .py(4.0)
+        .gap(12.0)
+        .items_center()
+        .child(row_icon(icon(Icon::History, 16.0).color(c.text_muted)))
+        .child(col().grow(1.0).min_w(0.0).child(title.color(c.text).wrap()))
+        .child(home::copy_button(app, status, "Copy", ButtonSize::Sm).build(app));
+    Some(band(app, "T3 Code".into(), None, offer))
 }
 
 fn footer(app: &App, ready: bool, projects: bool, picks: &Picks) -> El {

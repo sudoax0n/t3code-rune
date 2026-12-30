@@ -5,10 +5,13 @@ edition = "2024"
 publish = false
 
 [dependencies]
+base64 = "0.22"
 # The person's local hour, and quiet hours in the time zone they were set in.
 jiff = "0.2"
-rune = { workspace = true }
+rune = { workspace = true, features = ["jpeg-encode"] }
 rune-kit = { workspace = true }
+# System voice for the morning brief when Read Aloud is off.
+rune-speech = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 t3-core = { path = "../core" }
@@ -16,5 +19,13 @@ t3-cloud = { path = "../cloud" }
 t3-store = { path = "../store" }
 t3-ui = { path = "../ui" }
 t3-prefs = { path = "../prefs" }
+t3-settings-connections = { path = "../settings-connections" }
 t3-settings-system = { path = "../settings-system" }
 ureq = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Graphics_Gdi",
+  "Win32_Storage_Xps",
+  "Win32_UI_WindowsAndMessaging",
+] }

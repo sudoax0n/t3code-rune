@@ -1,6 +1,7 @@
 //! The Providers page over a stand-in server in this process, so no real provider is started.
 //!
 //! `cargo run -p t3-settings-providers --example settings-providers-scene -- --realtime --at 2 --snap out.png`
+//! `STATE=current|read-only|check-failed|update-failed` exercises provider updates.
 //! `SELECT=codex_work` picks an instance and `STATE=empty|loading` shows those states. `MODE=light` is the light theme.
 
 use std::net::{TcpListener, TcpStream};
@@ -64,6 +65,12 @@ fn setup(app: &mut App) {
     app.modal = Some(Route::Settings("providers"));
 
     let home = EnvironmentId::from("local");
+    let scopes: &[&str] = if state() == "read-only" {
+        &["orchestration:read"]
+    } else {
+        &["orchestration:read", "providers:manage"]
+    };
+    t3_settings_connections::set_demo_permissions(app, &home, scopes);
     let client = t3_rpc::Client::connect(&serve(), |_| {}).expect("the stand-in server is up");
     let environment = Environment {
         label: "This computer".into(),
@@ -152,6 +159,29 @@ impl Server {
             }
             "provider.auth.subscribe" => self.chunk(id, auth(instance)),
             "provider.install.subscribe" => self.chunk(id, install(instance)),
+            "server.refreshProviders" if state() == "check-failed" => {
+                let cause =
+                    json!([{ "_tag": "Fail", "error": { "detail": "Server unavailable." } }]);
+                let exit = json!({ "_tag": "Failure", "cause": cause });
+                self.send(json!({ "_tag": "Exit", "requestId": id, "exit": exit }));
+            }
+            "server.refreshProviders" => self.ok(id, json!({ "providers": self.providers })),
+            "server.updateProvider" => {
+                let fail = state() == "update-failed" && instance == "codex";
+                for p in self.providers.iter_mut().filter(|p| p["instanceId"] == instance) {
+                    if fail {
+                        p["updateState"] =
+                            json!({ "status": "failed", "message": "No space left." });
+                    } else {
+                        p["version"] = p["versionAdvisory"]["latestVersion"].clone();
+                        p["versionAdvisory"]["currentVersion"] = p["version"].clone();
+                        p["versionAdvisory"]["status"] = "current".into();
+                        p["updateState"] = json!({ "status": "succeeded" });
+                    }
+                }
+                self.tell("providerStatuses", json!({ "providers": self.providers }));
+                self.ok(id, json!({ "providers": self.providers }));
+            }
             "server.updateSettings" => self.update(id, input),
             "server.searchAcpRegistry" => self.ok(id, json!({ "agents": agents(input) })),
             "server.prepareAcpRegistryAgent" => {
@@ -361,9 +391,7 @@ fn providers() -> Vec<Value> {
     let update = json!({
         "auth": { "status": "authenticated", "type": "chatgpt", "label": "ChatGPT Plus",
             "email": "someone@example.com" },
-        "versionAdvisory": { "status": "behind_latest", "currentVersion": "0.98.0",
-            "latestVersion": "0.99.1", "canUpdate": true, "updateCommand": "npm i -g codex",
-            "message": "Update available." },
+        "versionAdvisory": { "updateCommand": "npm i -g codex" },
     });
     let signed_out = json!({ "status": "error", "auth": { "status": "unauthenticated" },
         "message": "Not signed in.", "setup": { "canAuthenticate": true, "canInstall": false } });
@@ -373,7 +401,7 @@ fn providers() -> Vec<Value> {
     let managed = json!({ "setup": { "canAuthenticate": true, "canInstall": true },
         "auth": { "status": "authenticated", "email": "work@example.com" } });
     let off = json!({ "enabled": false, "status": "disabled", "auth": { "status": "unknown" } });
-    vec![
+    let mut all = vec![
         provider(
             "githubCopilot",
             "githubCopilot",
@@ -404,5 +432,23 @@ fn providers() -> Vec<Value> {
         provider("cursor", "cursor", "2.0.0", json!([]), signed_out),
         provider("antigravity", "antigravity", "1.0.0", json!([]), missing),
         provider("goose", "acpRegistry", "1.4.0", json!([]), off),
-    ]
+    ];
+    for p in &mut all {
+        let latest = match p["instanceId"].as_str() {
+            Some("codex") => "0.99.1",
+            Some("claudeAgent") => "2.1.5",
+            Some("opencode") => "1.3.0",
+            Some("githubCopilot") => "1.0",
+            _ => continue,
+        };
+        if state() == "current" {
+            p["version"] = latest.into();
+        }
+        let status = if p["version"] == latest { "current" } else { "behind_latest" };
+        p["versionAdvisory"] = json!({
+            "status": status, "currentVersion": p["version"], "latestVersion": latest,
+            "canUpdate": true, "updateCommand": p["versionAdvisory"]["updateCommand"]
+        });
+    }
+    all
 }

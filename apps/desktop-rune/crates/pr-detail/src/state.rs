@@ -11,6 +11,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use t3_core::intent::Connected;
 use t3_core::{App, EnvironmentId, RpcError, StreamEvent, Subscription};
+use t3_pr_code::anchor::{self, Anchor};
+use t3_pr_code::suggest::Editing;
 use t3_prefs::{server, ui_state};
 
 use crate::forge::{self, Forge, Link};
@@ -37,8 +39,6 @@ pub struct Panels {
     prs: HashMap<Key, Pr>,
     refreshes: HashMap<EnvironmentId, Subscription>,
     clock: u64,
-    /// The merge method picked last, offered first wherever the project names none.
-    pub method: Option<MergeMethod>,
     /// A checkout is being prepared for a new thread. One at a time.
     pub handing_off: bool,
 }
@@ -101,6 +101,7 @@ impl Default for ArtifactPage {
 pub struct Pr {
     pub link: Link,
     pub project: Option<String>,
+    pub acting: Option<crate::machines::Target>,
     pub detail: Remote<Detail>,
     pub activity: Remote<Activity>,
     pub stack: Remote<Option<Stack>>,
@@ -109,10 +110,13 @@ pub struct Pr {
     /// The commit shown when the panel opened. Merges and reviews hold to it.
     pub head: Option<String>,
     pub tab: Tab,
+    pub(super) pending: Option<Anchor>,
     pub condensed: bool,
     pub title: Option<TextEdit>,
-    pub body: Option<TextEdit>,
-    pub comment: Option<(String, TextEdit)>,
+    pub body: Option<Editing>,
+    /// Latest checkbox clicks, including those made during an earlier save.
+    pub task_draft: Option<String>,
+    pub comment: Option<(String, Editing)>,
     pub method: Option<MergeMethod>,
     /// The button waiting for its second press.
     pub armed: Option<(String, u32)>,
@@ -148,6 +152,15 @@ impl<T> Remote<T> {
         *self = Self { turn: self.turn + 1, ..Self::default() };
     }
 
+    fn failed(&mut self, failure: Failure) {
+        // A transient failure can leave the previous answer on screen. A removed
+        // or inaccessible review must stop showing its contents and actions.
+        if failure.missing {
+            self.value = None;
+        }
+        self.error = Some(failure);
+    }
+
     pub fn set(&mut self, value: T) {
         self.value = Some(Rc::new(value));
         self.error = None;
@@ -159,6 +172,7 @@ impl Pr {
         Self {
             link,
             project: None,
+            acting: None,
             detail: Remote::default(),
             activity: Remote::default(),
             stack: Remote::default(),
@@ -166,9 +180,11 @@ impl Pr {
             artifacts: ArtifactPage::default(),
             head: None,
             tab: Tab::default(),
+            pending: None,
             condensed: false,
             title: None,
             body: None,
+            task_draft: None,
             comment: None,
             method: None,
             armed: None,
@@ -272,6 +288,86 @@ fn shown(app: &App, environment: &EnvironmentId) -> Vec<Key> {
         .collect()
 }
 
+/// Keeps one panel per pull request. The destination belongs to this click, not to the saved tab.
+pub fn reveal<'a>(
+    app: &mut App,
+    tx: &mut Tx,
+    environment: &EnvironmentId,
+    url: &'a str,
+) -> &'a str {
+    let base = anchor::base(url);
+    let Some(target) = anchor::parse(url) else { return base };
+    let Some(link) = forge::parse(base) else { return url };
+    if app.try_get::<Panels>().is_none() {
+        return url;
+    }
+    let key = Key::new(environment, base);
+    let tab = match target {
+        // Wait for capabilities before requesting artifacts.
+        Anchor::Checks | Anchor::Artifacts => Tab::Summary,
+        Anchor::Comment(_) | Anchor::Timeline => Tab::Timeline,
+        Anchor::Code { .. } => Tab::Code,
+    };
+    let pr = app.get_mut::<Panels>().prs.entry(key.clone()).or_insert_with(|| Pr::new(link));
+    if pr.is_shown() {
+        show_tab(app, tx, &key, tab);
+    } else {
+        pr.tab = tab;
+    }
+    if let Some(pr) = pr_mut(app, &key) {
+        pr.pending = Some(target);
+    }
+    reveal_loaded(app, tx, &key);
+    base
+}
+
+fn reveal_loaded(app: &mut App, tx: &mut Tx, key: &Key) {
+    let Some(pr) = pr_mut(app, key).filter(|pr| pr.is_shown()) else { return };
+    let Some(detail) = pr.detail.get() else { return };
+    let Some(target) = pr.pending.as_ref() else { return };
+    match target {
+        Anchor::Artifacts
+            if detail.capabilities.artifacts && pr.forge().artifacts_url(&detail.url).is_some() =>
+        {
+            return show_tab(app, tx, key, Tab::Artifacts);
+        }
+        Anchor::Checks => {
+            pr.flipped.insert("checks".into());
+            tx.scroll_center_in("pr-scroll-summary", "pr-checks");
+        }
+        Anchor::Comment(id) => {
+            let target = pr
+                .activity
+                .get()
+                .and_then(|activity| crate::talk::linked_comment(detail, activity, id));
+            let Some((row, child, starts_open)) = target else {
+                // A later background refresh must not move someone who has started reading.
+                if !pr.activity.loading
+                    && (pr.activity.value.is_some() || pr.activity.error.is_some())
+                {
+                    pr.pending = None;
+                }
+                return;
+            };
+            if starts_open {
+                pr.flipped.remove(&row);
+            } else {
+                pr.flipped.insert(row.clone());
+            }
+            let place = child.map_or_else(|| row.clone(), |child| format!("{row}/{child}"));
+            tx.scroll_center_in("pr-scroll-timeline", place);
+        }
+        Anchor::Code { commit, file } if detail.capabilities.diff => {
+            let (commit, file) = (commit.clone(), file.clone());
+            pr.pending = None;
+            return t3_pr_code::follow(app, tx, &key.environment, &key.url, commit, file);
+        }
+        Anchor::Code { .. } => return show_tab(app, tx, key, Tab::Summary),
+        _ => {}
+    }
+    pr.pending = None;
+}
+
 /// The panel appeared: shows what is known and asks for the rest.
 pub fn open(app: &mut App, tx: &mut Tx, key: &Key) {
     let Some(link) = forge::parse(&key.url) else { return };
@@ -285,6 +381,7 @@ pub fn open(app: &mut App, tx: &mut Tx, key: &Key) {
     pr.head = None;
     watch(app, &key.environment);
     reload(app, tx, key);
+    reveal_loaded(app, tx, key);
     let Some(pr) = pr_mut(app, key) else { return };
     pr.poll = pr.turn();
     let turn = pr.poll;
@@ -296,10 +393,17 @@ pub fn close(app: &mut App, key: &Key) {
     let panels = app.get_mut::<Panels>();
     if let Some(pr) = panels.prs.get_mut(key) {
         pr.viewers = pr.viewers.saturating_sub(1);
+        if !pr.is_shown() {
+            pr.acting = None;
+            pr.pending = None;
+        }
         pr.armed = None;
         pr.picker = None;
     }
-    let hidden = panels.prs.iter().filter(|(_, pr)| !pr.is_shown() && !pr.has_draft());
+    let hidden = panels
+        .prs
+        .iter()
+        .filter(|(_, pr)| !pr.is_shown() && !pr.has_draft() && pr.busy.values().all(|done| *done));
     let mut hidden: Vec<(u64, Key)> = hidden.map(|(key, pr)| (pr.used, key.clone())).collect();
     hidden.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
     for (_, key) in hidden.into_iter().skip(KEPT) {
@@ -316,7 +420,10 @@ pub fn close(app: &mut App, key: &Key) {
 
 impl Pr {
     fn has_draft(&self) -> bool {
-        self.title.is_some() || self.body.is_some() || self.comment.is_some()
+        self.title.is_some()
+            || self.body.is_some()
+            || self.task_draft.is_some()
+            || self.comment.is_some()
     }
 }
 
@@ -337,13 +444,17 @@ pub fn reload(app: &mut App, tx: &mut Tx, key: &Key) {
     }
     load_detail(app, tx, key);
     read(app, tx, key, "pullRequests.stack", json!({}), |pr| &mut pr.stack, |_, _, _| {});
-    read(app, tx, key, "pullRequests.linkedThreads", json!({}), |pr| &mut pr.threads, |_, _, _| {});
+    load_threads(app, tx, key);
     if needs_activity(tab) {
         load_activity(app, tx, key);
     }
     if tab == Tab::Artifacts {
         load_artifacts(app, tx, key);
     }
+}
+
+pub fn load_threads(app: &mut App, tx: &mut Tx, key: &Key) {
+    read(app, tx, key, "pullRequests.linkedThreads", json!({}), |pr| &mut pr.threads, |_, _, _| {});
 }
 
 /// Has the server ask the host again instead of answering from what it remembers.
@@ -378,12 +489,13 @@ pub fn load_detail(app: &mut App, tx: &mut Tx, key: &Key) {
             if moved && needs_activity(pr.tab) {
                 load_activity(app, tx, key);
             }
+            reveal_loaded(app, tx, key);
         },
     );
 }
 
 pub fn load_activity(app: &mut App, tx: &mut Tx, key: &Key) {
-    read(app, tx, key, "pullRequests.activity", json!({}), |pr| &mut pr.activity, |_, _, _| {});
+    read(app, tx, key, "pullRequests.activity", json!({}), |pr| &mut pr.activity, reveal_loaded);
 }
 
 pub fn load_artifacts(app: &mut App, tx: &mut Tx, key: &Key) {
@@ -430,7 +542,10 @@ fn read<T: DeserializeOwned + 'static>(
     part: fn(&mut Pr) -> &mut Remote<T>,
     then: impl FnOnce(&mut App, &mut Tx, &Key) + Send + 'static,
 ) {
-    let Some(pr) = pr_mut(app, key).filter(|pr| pr.project.is_some()) else { return };
+    // A detail reply or an invalidation may arrive after another tab was selected.
+    let Some(pr) = pr_mut(app, key).filter(|pr| pr.is_shown() && pr.project.is_some()) else {
+        return;
+    };
     let payload = merged(pr.reference(), extra);
     let remote = part(pr);
     remote.turn += 1;
@@ -452,7 +567,7 @@ fn read<T: DeserializeOwned + 'static>(
         });
         match decoded {
             Ok(value) => remote.set(value),
-            Err(failure) => remote.error = Some(failure),
+            Err(failure) => remote.failed(failure),
         }
         then(app, tx, &key);
     });
@@ -594,6 +709,7 @@ fn merge_checks(detail: &mut Remote<Detail>, reply: ChecksReply) {
 pub fn show_tab(app: &mut App, tx: &mut Tx, key: &Key, tab: Tab) {
     let Some(pr) = pr_mut(app, key) else { return };
     pr.tab = tab;
+    pr.pending = None;
     pr.condensed = false;
     let missing = pr.activity.value.is_none() && !pr.activity.loading;
     tx.animated();
@@ -693,4 +809,87 @@ pub fn seed_artifacts(app: &mut App, key: &Key, list: Value, open: Option<u64>) 
     pr.artifacts.list.set(list());
     pr.artifacts.html.set(list());
     pr.artifacts.open = open;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_review_replaces_the_cached_detail() {
+        let mut remote = Remote::default();
+        remote.set(Detail::default());
+        remote.failed(Failure::from(&RpcError::Interrupted));
+        assert!(remote.get().is_some());
+        remote.failed(Failure::from(&RpcError::Failed(json!({"reason": "not-found"}))));
+        assert!(remote.get().is_none());
+        assert!(remote.error.unwrap().missing);
+    }
+
+    #[test]
+    fn a_late_detail_reply_cannot_start_an_activity_read_for_a_hidden_review() {
+        let mut app = App::default();
+        let mut tx = Tx::default();
+        register(&mut app);
+        let key = Key::new(&"machine".into(), "https://github.com/acme/repo/pull/1");
+        let mut review = Pr::new(forge::parse(&key.url).unwrap());
+        review.project = Some("project".into());
+        review.viewers = 1;
+        app.get_mut::<Panels>().prs.insert(key.clone(), review);
+        close(&mut app, &key);
+        load_activity(&mut app, &mut tx, &key);
+        assert!(!pr(&app, &key).unwrap().activity.loading);
+    }
+
+    #[test]
+    fn a_refresh_cannot_replay_a_missing_comment_link() {
+        let mut app = App::default();
+        let mut tx = Tx::default();
+        register(&mut app);
+        let url = "https://github.com/owner/repo/pull/1";
+        let env = "local".into();
+        let key = Key::new(&env, url);
+        reveal(&mut app, &mut tx, &env, &format!("{url}#r42"));
+        let panel = pr_mut(&mut app, &key).unwrap();
+        panel.viewers = 1;
+        panel.detail.set(Detail::default());
+        panel.activity.set(Activity::default());
+        reveal_loaded(&mut app, &mut tx, &key);
+        assert!(pr(&app, &key).unwrap().pending.is_none());
+    }
+
+    #[test]
+    fn a_link_waits_for_activity_and_opens_the_resolved_thread_once() {
+        let mut app = App::default();
+        let mut tx = Tx::default();
+        register(&mut app);
+        let url = "https://github.com/owner/repo/pull/1";
+        let env = "local".into();
+        let key = Key::new(&env, url);
+        let link = format!("{url}/files#r42");
+        assert_eq!(reveal(&mut app, &mut tx, &env, &link), url);
+        let panel = pr_mut(&mut app, &key).unwrap();
+        assert_eq!(panel.tab, Tab::Timeline);
+        panel.viewers = 1;
+        panel.detail.set(Detail::default());
+        reveal_loaded(&mut app, &mut tx, &key);
+        let panel = pr_mut(&mut app, &key).unwrap();
+        assert!(panel.pending.is_some());
+        panel.activity.set(
+            Activity::deserialize(json!({
+                "reviewThreads": [{"id":"thread", "isResolved":true, "comments":[
+                    {"id":"root"}, {"id":"reply", "url":format!("{url}#discussion_r42")}
+                ]}]
+            }))
+            .unwrap(),
+        );
+        reveal_loaded(&mut app, &mut tx, &key);
+        let panel = pr(&app, &key).unwrap();
+        assert!(panel.is_open("said-thread", false));
+        assert!(panel.pending.is_none());
+        reveal(&mut app, &mut tx, &env, &format!("{url}/checks"));
+        let panel = pr(&app, &key).unwrap();
+        assert_eq!(panel.tab, Tab::Summary);
+        assert!(panel.is_open("checks", false));
+    }
 }

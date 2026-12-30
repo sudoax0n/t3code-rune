@@ -3,6 +3,7 @@
 
 use rune::{Color, Cursor, El, InlineAlign, InlineBox, ScrollSpec, TextStyle, Tx, col, row, text};
 use serde_json::Value;
+use t3_core::citation::{Citation, Reveal, START};
 use t3_core::intent::{Navigate, OpenPanel, Panel};
 use t3_core::{App, Route, ThreadRef};
 use t3_prefs::{Arg, t};
@@ -11,7 +12,7 @@ use t3_ui::{Icon, Popover, file_icon, font, icon, pull_request_mark, toggle};
 
 use crate::note::{Note, kind};
 use crate::preview::open_file;
-use crate::text::{FileKind, Reference, fenced, field, replace_references};
+use crate::text::{FileKind, Reference, close_addresses, fenced, field, replace_references};
 use crate::viewer::{Media, open_media, thumbnail};
 
 /// The address a chip has inside the markdown, followed by its number.
@@ -41,6 +42,7 @@ enum Press {
     File(String, Option<u32>),
     Attachment(t3_store::Attachment),
     Thread(ThreadRef),
+    Source(Box<Citation>),
     View(Vec<Media>, usize),
     PullRequest(String),
 }
@@ -80,13 +82,16 @@ impl Chip {
 }
 
 fn run(app: &mut App, tx: &mut Tx, key: &str, thread: &ThreadRef, press: &Press) {
-    let mut panel = |panel| app.emit(tx, OpenPanel { thread: thread.clone(), panel });
     match press.clone() {
         Press::Nothing => {}
+        Press::Source(quote) => app.emit(tx, Reveal(*quote)),
         Press::Details => toggle(app, tx, key),
-        Press::File(path, line) => panel(Panel::File { path, line }),
+        Press::File(path, line) => {
+            app.emit(tx, t3_core::intent::OpenFileLink { thread: thread.clone(), path, line })
+        }
         Press::PullRequest(url) => {
-            panel(Panel::PullRequest { environment: thread.environment.clone(), url });
+            let panel = Panel::PullRequest { environment: thread.environment.clone(), url };
+            app.emit(tx, OpenPanel { thread: thread.clone(), panel });
         }
         Press::Attachment(file) => open_file(app, tx, thread, &file),
         Press::Thread(target) => app.emit(tx, Navigate(Route::Thread(target))),
@@ -94,10 +99,16 @@ fn run(app: &mut App, tx: &mut Tx, key: &str, thread: &ThreadRef, press: &Press)
     }
 }
 
-/// Opens a link in a message: a file in the panel, anything else as a link in a reply.
+/// Opens a link in a message: a file where the person prefers, anything else as a link in a reply.
 pub(crate) fn follow(app: &mut App, tx: &mut Tx, thread: &ThreadRef, url: &str) {
     match crate::text::file_link(url) {
-        Some((path, line)) => run(app, tx, "", thread, &Press::File(path, line)),
+        Some((path, line)) => {
+            let owner = thread.clone();
+            let press = Press::File(path.clone(), line);
+            t3_markdown::with_workspace_file(app, tx, thread, &path, move |app, tx| {
+                run(app, tx, "", &owner, &press);
+            });
+        }
         None => t3_markdown::open_address(app, tx, thread, url),
     }
 }
@@ -135,8 +146,9 @@ pub(crate) fn prepare(note: &Note, gallery: &[Media]) -> (String, Vec<Chip>, Vec
         records.push(None);
         add(found)
     };
+    let markdown = with_citations(markdown, &mut other);
     let markdown = with_secrets(note.app, markdown, &mut other);
-    let markdown = with_skills(note, markdown, other);
+    let markdown = close_addresses(with_skills(note, markdown, other));
     for (chip, record) in chips.iter().zip(records) {
         if matches!(chip.press, Press::Details) {
             Popover::new(&chip.key).label(&chip.label).width(400.0).build_beside(
@@ -147,6 +159,36 @@ pub(crate) fn prepare(note: &Note, gallery: &[Media]) -> (String, Vec<Chip>, Vec
         }
     }
     (markdown, chips, quotes)
+}
+
+fn with_citations(markdown: String, add: &mut impl FnMut(Chip) -> String) -> String {
+    if !markdown.contains(START) {
+        return markdown;
+    }
+    let fences = fenced(&markdown);
+    let mut out = String::new();
+    let mut from = 0;
+    for (at, _) in markdown.match_indices(START) {
+        if at < from || fences.iter().any(|fence| fence.contains(&at)) {
+            continue;
+        }
+        let Some(end) = markdown[at..].find(')').map(|i| at + i + 1) else { break };
+        let Some(quote) = Citation::parse(&markdown[at..end]) else { continue };
+        out.push_str(&markdown[from..at]);
+        let label = crate::select::excerpt(&quote.text);
+        let comment = escaped(&quote.comment);
+        let help = Some(quote.text.clone());
+        let chip = plain(Glyph::Icon(Icon::Quote, None), &label, Press::Source(Box::new(quote)));
+        out.push_str(&add(Chip { help, ..chip }));
+        if !comment.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(&comment);
+            out.push_str("\n\n");
+        }
+        from = end;
+    }
+    out.push_str(&markdown[from..]);
+    out
 }
 
 fn escaped(label: &str) -> String {
@@ -263,7 +305,12 @@ fn chip(note: &Note, reference: &Reference, record: Option<&Value>, gallery: &[M
         }
         "environment" => with(Icon::Monitor, Press::Nothing),
         "bot" => with(Icon::Bot, Press::Nothing),
-        "response" => with(Icon::Quote, Press::Details),
+        "response" => {
+            let press = Citation::response(record)
+                .map(|quote| Press::Source(Box::new(quote)))
+                .unwrap_or(Press::Details);
+            with(Icon::Quote, press)
+        }
         "terminal" => with(Icon::Terminal, Press::Details),
         "element" => with(Icon::MousePointer2, Press::Details),
         "preview-annotation" => with(Icon::MousePointerClick, Press::Details),

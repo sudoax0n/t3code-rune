@@ -49,6 +49,19 @@ impl<'s, 'a> Options<'s, 'a> {
         self.controls.as_deref().unwrap_or_default()
     }
 
+    // Below the list, show the current effort in the same menu as other select options.
+    fn layout(&self, stacked: bool) -> options::Groups<'_> {
+        let mut layout = groups(self.known());
+        if stacked
+            && let Some(effort) = layout.effort
+            && self.typed(effort) == Ultrathink::None
+        {
+            layout.effort = None;
+            layout.others.insert(0, effort);
+        }
+        layout
+    }
+
     /// The word in the prompt decides this control, or none does.
     fn typed(&self, control: &Control) -> Ultrathink {
         let selects = |it: &&Control| matches!(it, Control::Select { .. });
@@ -89,9 +102,9 @@ fn option_key(control: &Control) -> String {
     format!("model-option:{}", options::id(control))
 }
 
-pub fn levels(app: &App, subject: &Subject) -> Vec<Level> {
+pub fn levels(app: &App, subject: &Subject, stacked: bool) -> Vec<Level> {
     let options = Options::of(subject);
-    let groups = groups(options.known());
+    let groups = options.layout(stacked);
     let mut levels = Vec::new();
     match groups.effort {
         Some(control @ Control::Boolean { .. }) => {
@@ -122,33 +135,13 @@ pub fn levels(app: &App, subject: &Subject) -> Vec<Level> {
     levels
 }
 
-pub fn column(app: &App, subject: &Subject) -> El {
+pub fn column(app: &App, subject: &Subject, stacked: bool) -> El {
     let c = &app.colors;
     let options = Options::of(subject);
-    let groups = groups(options.known());
-    let heading = match (groups.effort, groups.others.is_empty()) {
-        (Some(effort), _) => options::label(effort).to_owned(),
-        (None, false) => t_in(app, "heading for model options", "Options", &[]),
-        (None, true) => t_in(app, "heading for reasoning effort levels", "Effort", &[]),
-    };
-    let model = subject.entry().and_then(|entry| {
-        let model = subject.catalog.model(entry, &subject.shown.model)?;
-        Some(model.short_name(entry.driver()))
-    });
-    let head = row()
-        .w_full()
-        .h(HEAD)
-        .px(14.0)
-        .gap(8.0)
-        .items_center()
-        .justify_between()
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.hairline)
-        .child(text(heading).font(font::BODY).color(c.text_muted).truncate())
-        .children(
-            model.map(|name| text(name).font(font::BODY).color(c.text_faint).truncate().shrink()),
-        );
-
-    let mut body = col().w_full().gap(2.0).padding(6.0);
+    let groups = options.layout(stacked);
+    let inline = stacked && groups.effort.is_none() && groups.others.len() == 2;
+    let body = if inline { row() } else { col() };
+    let mut body = body.w_full().gap(2.0).padding(6.0);
     if options.controls.is_none() {
         body = body.children(subject.shown.options.iter().map(|option| kept(app, option)));
     } else if groups.effort.is_none() && groups.others.is_empty() {
@@ -170,20 +163,47 @@ pub fn column(app: &App, subject: &Subject) -> El {
             body = body.child(el().w_full().py(3.0).child(t3_ui::separator(app)));
         }
     }
-    let others = groups.others.iter().map(|control| match control {
-        Control::Select { .. } => select_row(app, &options, control),
-        Control::Boolean { .. } => switch_row(app, &options, control),
+    let others = groups.others.iter().map(|control| {
+        let option = match control {
+            Control::Select { .. } => select_row(app, &options, control, stacked),
+            Control::Boolean { .. } => switch_row(app, &options, control),
+        };
+        if inline { option.w(0.0).grow(1.0) } else { option }
     });
     let body = body.children(others);
-    col().w_full().h_full().child(head).child(
-        col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .on_key_preview(picker::level_key)
-            .child(body),
-    )
+    let scroller = col()
+        .w_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .on_key_preview(picker::level_key)
+        .child(body);
+    if stacked {
+        return scroller;
+    }
+
+    let heading = match (groups.effort, groups.others.is_empty()) {
+        (Some(effort), _) => options::label(effort).to_owned(),
+        (None, false) => t_in(app, "heading for model options", "Options", &[]),
+        (None, true) => t_in(app, "heading for reasoning effort levels", "Effort", &[]),
+    };
+    let model = subject.entry().and_then(|entry| {
+        let model = subject.catalog.model(entry, &subject.shown.model)?;
+        Some(model.short_name(entry.driver()))
+    });
+    let head = row()
+        .w_full()
+        .h(HEAD)
+        .px(10.0)
+        .gap(6.0)
+        .items_center()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.hairline)
+        .child(text(heading).font(font::BODY).color(c.text_muted).truncate())
+        .children(model.map(|name| {
+            text(name).font(font::SMALL).color(c.text_faint).truncate_middle().shrink()
+        }));
+
+    col().w_full().h_full().child(head).child(scroller.grow(1.0))
 }
 
 /// An option of a model that is missing now, which nobody can change.
@@ -293,7 +313,12 @@ fn option_text(app: &App, label: &str, value: String) -> El {
         .child(text(value).font(font::BODY).color(c.text).truncate())
 }
 
-fn select_row(app: &App, options: &Options, control: &Control) -> El {
+fn select_row(app: &App, options: &Options, control: &Control, stacked: bool) -> El {
+    let (placement, arrow) = if stacked {
+        (Placement::TopStart, Icon::ChevronUp)
+    } else {
+        (Placement::RightStart, Icon::ChevronRight)
+    };
     let c = &app.colors;
     let label = options::label(control);
     let current = options::chosen(control);
@@ -303,14 +328,12 @@ fn select_row(app: &App, options: &Options, control: &Control) -> El {
         .py(4.0)
         .label(format!("{label}: {value}"))
         .child(option_text(app, label, value))
-        .child(icon(Icon::ChevronRight, 14.0).color(c.text_muted));
+        .child(icon(arrow, 14.0).color(c.text_muted));
     let change = options.change(control);
-    Popover::new(key.clone())
-        .label(label)
-        .placement(Placement::RightStart)
-        .padding(4.0)
-        .width(264.0)
-        .build(app, trigger, || {
+    Popover::new(key.clone()).label(label).placement(placement).padding(4.0).width(264.0).build(
+        app,
+        trigger,
+        || {
             let rows = choices(control).map(|choice| {
                 let is_current = current.is_some_and(|it| it.id == choice.id);
                 let (change, id, menu) = (change.clone(), choice.id.clone(), key.clone());
@@ -335,7 +358,8 @@ fn select_row(app: &App, options: &Options, control: &Control) -> El {
                     choice_key(app, event, tx, &keys, &menu)
                 })
                 .children(rows)
-        })
+        },
+    )
 }
 
 fn choice_row(app: &App, control: &Control, choice: &SelectChoice, is_current: bool) -> El {
@@ -416,15 +440,14 @@ pub fn footer(app: &App, subject: &Subject, extra: Option<El>) -> Option<El> {
     }
     let line = row()
         .w_full()
-        .h(44.0)
-        .px(8.0)
+        .flex_wrap()
+        .padding(8.0)
         .gap(8.0)
         .items_center()
         .border_sides([1.0, 0.0, 0.0, 0.0], app.colors.hairline)
         .children(speed)
         .children(ultracode)
-        .child(el().grow(1.0))
-        .children(extra);
+        .children(extra.map(|menu| row().grow(1.0).justify_end().child(menu)));
     Some(line)
 }
 

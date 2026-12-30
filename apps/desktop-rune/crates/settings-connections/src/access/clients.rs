@@ -153,7 +153,7 @@ fn pinned(app: &App, width: f32, content: El, line: [f32; 4]) -> El {
         .w(width)
         .h_full()
         .fill(c.overlay)
-        .child(settings_card(app).h_full().radius(0.0).child(cell))
+        .child(settings_card(app).h_full().radius(0.0).clip_rounded(0.0).child(cell))
 }
 
 fn line(app: &App, columns: &[&Env], client: &Row, name_width: f32) -> El {

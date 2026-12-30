@@ -133,6 +133,7 @@ impl Page {
             can_go_back: at > 0,
             can_go_forward: at + 1 < visited.len(),
         }));
+        (self.emit)(Event::Loaded);
     }
 
     pub fn back(&self) {
