@@ -43,6 +43,7 @@ const PROFILES: [&str; 15] = [
 #[derive(Serialize, Deserialize)]
 pub struct ShellEnvironment {
     shell: String,
+    inputs: String,
     values: BTreeMap<String, String>,
     /// Size and time of each profile that was there.
     profiles: Vec<(PathBuf, u64, i64)>,
@@ -70,9 +71,10 @@ fn profiles(user: &Path) -> Vec<(PathBuf, u64, i64)> {
 }
 
 /// What the last start read, unless it may have changed since.
-pub fn last(home: &Home) -> Option<ShellEnvironment> {
+fn last(home: &Home, shell: &str, inputs: &str) -> Option<ShellEnvironment> {
     let saved: ShellEnvironment = serde_json::from_slice(&std::fs::read(file(home)).ok()?).ok()?;
-    let is_current = own_shell().as_ref() == Some(&saved.shell)
+    let is_current = shell == saved.shell
+        && inputs == saved.inputs
         && saved.profiles == profiles(&std::env::home_dir()?)
         && saved.folders.iter().all(|folder| folder.is_dir());
     is_current.then_some(saved)
@@ -102,16 +104,44 @@ fn merge(shell: &str, own: &str) -> String {
     folders.join(":")
 }
 
-/// Reads it for the next start, once this one is out of the way.
-pub fn read_later(home: &Home) {
+/// A profile can pick tools by working directory, or extend the launching terminal's PATH.
+pub fn prepare(home: &Home, server: &Command) -> Option<ShellEnvironment> {
+    let shell = own_shell()?;
+    let cwd = server.get_current_dir()?;
+    let inherited = [
+        "HOME",
+        "PATH",
+        "__MISE_DIFF",
+        "FNM_MULTISHELL_PATH",
+        "JAVA_HOME",
+        "ZDOTDIR",
+        "XDG_CONFIG_HOME",
+        "NVM_DIR",
+        "SSH_CONNECTION",
+        "SSH_TTY",
+    ]
+    .map(std::env::var_os);
+    let inputs = crate::random::sha256_hex(&serde_json::to_string(&(cwd, inherited)).ok()?);
+    let saved = last(home, &shell, &inputs);
+    let mut command = Command::new(&shell);
+    command.current_dir(cwd);
+    for (name, value) in server.get_envs() {
+        // The server removes its allocator settings before starting child processes.
+        if name == "GLIBC_TUNABLES" {
+            continue;
+        }
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
     let home = home.clone();
-    let Some(shell) = own_shell() else { return };
     std::thread::spawn(move || {
         std::thread::sleep(READ_AFTER);
         let Some(user) = std::env::home_dir() else { return };
         // Taken first, so a profile that changes meanwhile counts as changed.
         let profiles = profiles(&user);
-        let values = read(&shell, READ_LIMIT);
+        let values = read(command, READ_LIMIT);
         let Some(path) = values.get("PATH") else {
             let _ = std::fs::remove_file(file(&home));
             return;
@@ -119,24 +149,28 @@ pub fn read_later(home: &Home) {
         let folders = path.split(':').map(PathBuf::from);
         let may_go = |it: &PathBuf| it.starts_with(&user) || it.starts_with("/run");
         let folders = folders.filter(|it| may_go(it) && it.is_dir()).collect();
-        let saved = ShellEnvironment { shell, values, profiles, folders };
+        let saved = ShellEnvironment { shell, inputs, values, profiles, folders };
         let Ok(text) = serde_json::to_vec(&saved) else { return };
         if let Err(error) = write_private(&file(&home), &text) {
             eprintln!("could not keep the shell's environment: {error}");
         }
     });
+    saved
 }
 
 /// Empty when the shell fails or takes too long.
-fn read(shell: &str, limit: Duration) -> BTreeMap<String, String> {
+fn read(mut command: Command, limit: Duration) -> BTreeMap<String, String> {
     // A trap that echoes each command would print the marks as well.
-    let mut script = String::from(if shell.ends_with("fish") { "" } else { "trap - DEBUG; " });
+    let mut script = String::from(if command.get_program().as_encoded_bytes().ends_with(b"fish") {
+        ""
+    } else {
+        "trap - DEBUG; "
+    });
     for name in NAMES {
         // An exported value can contain any text, including newlines, but never a NUL.
         script += &format!("builtin printf '\\000{name}\\000'; /usr/bin/printenv {name} || true; ");
     }
     script += "builtin printf '\\000'";
-    let mut command = Command::new(shell);
     command.arg("-ilc").arg(script);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     // SAFETY: setsid is async-signal-safe. The timeout must only signal the new group.
@@ -216,14 +250,14 @@ mod tests {
 
     #[test]
     fn a_real_shell_is_read_and_a_stuck_one_is_ended() {
-        let found = read("/bin/bash", Duration::from_secs(20));
+        let found = read(Command::new("/bin/bash"), Duration::from_secs(20));
         assert!(found["PATH"].contains("/bin"));
         let start = Instant::now();
         let stuck = std::env::temp_dir().join(format!("stuck-{}", crate::random::hex::<8>()));
         write_private(&stuck, b"#!/bin/sh\nsleep 30 & sleep 30\n").unwrap();
         std::fs::set_permissions(&stuck, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
-        assert!(read(stuck.to_str().unwrap(), Duration::from_millis(200)).is_empty());
+        assert!(read(Command::new(&stuck), Duration::from_millis(200)).is_empty());
         std::fs::remove_file(stuck).unwrap();
         assert!(start.elapsed() < Duration::from_secs(10));
     }
@@ -235,7 +269,7 @@ mod tests {
         std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
         let start = Instant::now();
-        let _ = read(shell.to_str().unwrap(), Duration::from_millis(200));
+        let _ = read(Command::new(&shell), Duration::from_millis(200));
         std::fs::remove_file(shell).unwrap();
         assert!(start.elapsed() < Duration::from_secs(2));
     }

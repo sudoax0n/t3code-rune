@@ -188,9 +188,7 @@ impl Local {
         }
         command.env("T3CODE_TELEMETRY_ENABLED", "false");
         #[cfg(unix)]
-        let shell = super::shell_env::last(&home);
-        #[cfg(unix)]
-        super::shell_env::read_later(&home);
+        let shell = super::shell_env::prepare(&home, &command);
 
         let readiness_secret = crate::random::hex::<32>();
         let settings = &self.settings;
