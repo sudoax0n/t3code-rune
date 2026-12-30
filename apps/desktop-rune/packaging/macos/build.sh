@@ -69,7 +69,15 @@ if [[ -n ${BROWSER_PASSKEYS_PROFILE:-} ]]; then
   entitlements="$WORK/app-entitlements.plist"
 fi
 "${SIGN[@]}" --entitlements "$entitlements" "$APP"
-codesign --verify --deep --strict "$APP"
+# macOS can keep files compressed on disk and unpack them as it reads them, which halves the installed
+# size. Copying the app out of the disk image with macOS keeps them that way.
+if ditto --hfsCompression "$APP" "$WORK/small.app" && codesign --verify --deep --strict "$WORK/small.app"; then
+  rm -rf "$APP"
+  mv "$WORK/small.app" "$APP"
+else
+  rm -rf "$WORK/small.app"
+  codesign --verify --deep --strict "$APP"
+fi
 
 ln -s /Applications "$WORK/dmg/Applications"
 DMG=$OUT/t3-code-rune-$VERSION-$ARCH.dmg

@@ -223,7 +223,7 @@ impl Bundle {
         // Marked as downloaded, an app without a known developer would not open.
         let quarantine = ["-dr", "com.apple.quarantine"];
         let _ = Command::new("/usr/bin/xattr").args(quarantine).arg(&new).output();
-        self.replace(&new)
+        self.replace(&compressed(&new).unwrap_or(new))
     }
 
     #[cfg(target_os = "macos")]
@@ -283,6 +283,26 @@ pub(crate) fn before_launch() {
             .exec();
         std::process::exit(1);
     }
+}
+
+/// A copy that macOS keeps compressed on disk, like the one in the disk image. Unpacking a zip does
+/// not do that.
+#[cfg(target_os = "macos")]
+fn compressed(app: &Path) -> Option<PathBuf> {
+    let copy = app.with_extension("small.app");
+    // ditto would add to a folder that is already there.
+    let _ = fs::remove_dir_all(&copy);
+    let works = |command: &mut Command| command.output().is_ok_and(|done| done.status.success());
+    let mut check = Command::new("/usr/bin/codesign");
+    check.args(["--verify", "--deep", "--strict"]).arg(&copy);
+    if works(Command::new("/usr/bin/ditto").arg("--hfsCompression").arg(app).arg(&copy))
+        && works(&mut check)
+    {
+        return Some(copy);
+    }
+    // A failed copy can have filled the disk.
+    let _ = fs::remove_dir_all(&copy);
+    None
 }
 
 fn refusal(app: &Path, can_write: bool) -> Option<&'static str> {
