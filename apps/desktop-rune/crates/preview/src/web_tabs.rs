@@ -8,7 +8,7 @@ use rune::{El, TextEdit, Tx, el, row};
 use serde_json::Value;
 use t3_core::{App, EnvironmentId, ThreadRef, WindowKey};
 use t3_prefs::{client, t};
-use t3_store::Timestamp;
+use t3_store::{Id, Timestamp};
 use t3_thread_find::{Count, find_bar};
 use t3_web_view::{
     Content, Event, Live, Popup, Profile, Room, State, Stored, WebView, app_shortcuts,
@@ -24,8 +24,6 @@ use crate::{annotate, capture, float, history, toolbar};
 const MOST_RUNNING: usize = 6;
 /// How long a page out of sight goes on. Its tab stays, but what was typed in the page is lost.
 const KEPT: Duration = Duration::from_secs(10 * 60);
-/// Names the question to a page that is about to end.
-const REST: &str = "rest";
 const FIND: &str = "browser-find";
 
 pub struct WebTabs {
@@ -48,8 +46,8 @@ struct View {
     /// Only close the server tab after this page actually loads.
     moving: Option<Session>,
     opening: Option<Instant>,
-    /// Since when it is out of sight.
-    left: Option<Instant>,
+    /// Identifies the latest check and its retry. Showing the page cancels both.
+    rest: Option<Id>,
 }
 
 impl View {
@@ -61,7 +59,7 @@ impl View {
             last: State::default(),
             moving: None,
             opening: None,
-            left: None,
+            rest: None,
         }
     }
 }
@@ -299,9 +297,9 @@ pub fn settle(app: &mut App) {
             }
             if let Some(view) = state.web.views.get_mut(&old) {
                 view.screenshots.clear();
-                let left = Instant::now();
-                view.left = Some(left);
-                hidden = Some((old, left));
+                let request = t3_store::new_id();
+                view.rest = Some(request.clone());
+                hidden = Some((old, request));
             }
         }
         state.web.shown = next.cloned();
@@ -310,11 +308,11 @@ pub fn settle(app: &mut App) {
         state.device = Default::default();
     }
     if let Some(view) = next.and_then(|tab| state.web.views.get_mut(tab)) {
-        view.left = None;
+        view.rest = None;
     }
     let shown = state.shown.clone();
-    if let Some((tab, left)) = hidden {
-        rest_later(app, tab, left);
+    if let Some((tab, request)) = hidden {
+        rest_later(app, tab, request);
     }
     let (Some((tab, url)), Some(thread)) = (wanted, shown) else {
         return;
@@ -353,22 +351,27 @@ pub fn settle(app: &mut App) {
 }
 
 /// Ends a page that stays out of sight.
-fn rest_later(app: &App, tab: TabId, left: Instant) {
+fn rest_later(app: &App, tab: TabId, request: Id) {
     t3_ui::after(app, KEPT, move |app, tx| {
-        rest(app, tab, left);
+        rest(app, tab, request);
         tx.live_only();
     });
 }
 
-fn rest(app: &App, tab: TabId, left: Instant) {
-    let state = browser(app);
-    let view = state.web.views.get(&tab).filter(|view| view.left == Some(left));
-    let Some(view) = view else { return };
-    if crate::picture::holds(state, &tab) {
-        rest_later(app, tab, left);
-    } else {
-        view.page.ask_busy(REST.into());
+fn rest(app: &mut App, tab: TabId, request: Id) {
+    let state = browser_mut(app);
+    let held = crate::picture::holds(state, &tab);
+    let Some(view) = state.web.views.get_mut(&tab) else { return };
+    if view.rest.as_ref() != Some(&request) {
+        return;
     }
+    // The page may never answer. Retry even then, ignoring answers from earlier checks.
+    let next = t3_store::new_id();
+    view.rest = Some(next.clone());
+    if !held {
+        view.page.ask_busy(next.clone());
+    }
+    rest_later(app, tab, next);
 }
 
 fn expire(app: &mut App, tx: &mut Tx, thread: &ThreadRef, tab: &TabId, started: Instant) {
@@ -679,11 +682,11 @@ fn hear(app: &mut App, tx: &mut Tx, thread: &ThreadRef, tab: &TabId, event: Even
                 annotate::pictured(app, tx, png);
             }
         }
-        Event::Picked(request, answer) if &*request == REST => {
-            let Some(left) = view.left else { return };
-            if answer.is_some_and(|answer| answer["busy"] == true) {
-                rest_later(app, tab.clone(), left);
-            } else {
+        Event::Picked(request, answer) if view.rest.as_ref() == Some(&request) => {
+            if answer.is_some_and(|answer| answer["busy"] == false)
+                && !view.page.is_downloading()
+                && !crate::picture::holds(browser, tab)
+            {
                 browser.web.live.end(tab);
                 browser.web.views.remove(tab);
             }
@@ -1196,26 +1199,40 @@ mod tests {
         let show = |app: &mut App, thread: Option<&ThreadRef>| {
             browser_mut(app).shown = thread.cloned();
             settle(app);
-            browser(app).web.views[&tab].left
+            browser(app).web.views[&tab].rest.clone()
         };
         let asked = |app: &App| page(app, &tab).unwrap().asked().len();
-        let answer = |app: &mut App, tx: &mut Tx, busy: bool| {
+        let check = |app: &mut App, timer| {
+            rest(app, tab.clone(), timer);
+            let asked = page(app, &tab).unwrap().asked();
+            Id::from(asked.last().unwrap().strip_prefix("evaluate ").unwrap())
+        };
+        let answer = |app: &mut App, tx: &mut Tx, request: Id, busy: bool| {
             let answer = Some(serde_json::json!({ "busy": busy }));
-            hear(app, tx, &thread, &tab, Event::Picked(REST.into(), answer));
+            hear(app, tx, &thread, &tab, Event::Picked(request, answer));
             browser(app).web.views.contains_key(&tab)
         };
 
         let early = show(&mut app, None).unwrap();
         assert_eq!(show(&mut app, Some(&thread)), None);
         let before = asked(&app);
-        rest(&app, tab.clone(), early);
+        rest(&mut app, tab.clone(), early);
         assert_eq!(asked(&app), before, "it came back in time");
 
-        let left = show(&mut app, None).unwrap();
-        rest(&app, tab.clone(), left);
-        assert_eq!(asked(&app), before + 1);
-        assert!(answer(&mut app, &mut tx, true), "it plays something");
-        assert!(!answer(&mut app, &mut tx, false));
+        let hidden = show(&mut app, None).unwrap();
+        let old = check(&mut app, hidden);
+        show(&mut app, Some(&thread));
+        let hidden = show(&mut app, None).unwrap();
+        assert!(answer(&mut app, &mut tx, old, false), "it just went out of sight again");
+        let busy = check(&mut app, hidden);
+        assert!(answer(&mut app, &mut tx, busy.clone(), true), "it plays something");
+        let failed = check(&mut app, busy);
+        hear(&mut app, &mut tx, &thread, &tab, Event::Picked(failed.clone(), None));
+        assert!(page(&app, &tab).is_some(), "a failed script cannot confirm the page is idle");
+        let slow = check(&mut app, failed);
+        let current = check(&mut app, slow.clone());
+        assert!(answer(&mut app, &mut tx, slow, false), "a newer check is pending");
+        assert!(!answer(&mut app, &mut tx, current, false));
         assert_eq!(show(&mut app, Some(&thread)), None);
         assert_eq!(shown(&app).unwrap().asked(), ["open http://localhost:3000/"]);
     }
