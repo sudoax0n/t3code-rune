@@ -1,6 +1,7 @@
 //! The short sounds behind notifications and snapshots.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::cell::RefCell;
+use std::thread::{self, JoinHandle};
 
 use rune_media_av::{AudioClip, AudioClipPlayer};
 use t3_core::App;
@@ -30,7 +31,7 @@ impl Sound {
 
 /// The sounds that ring now, or are about to.
 #[derive(Default)]
-struct Sounds(Arc<Mutex<Vec<Sound>>>);
+struct Sounds(RefCell<Vec<(Sound, JoinHandle<()>)>>);
 
 pub(crate) fn register(app: &mut App) {
     app.insert(Sounds::default());
@@ -41,28 +42,61 @@ pub fn play(app: &App, sound: Sound) {
     if rune::is_headless() {
         return;
     }
-    let ringing = Arc::clone(&app.get::<Sounds>().0);
-    {
-        let mut ringing = ringing.lock().unwrap_or_else(PoisonError::into_inner);
-        if ringing.contains(&sound) {
-            return;
+    start(app, sound, move || {
+        let Ok(clip) = AudioClip::decode(sound.bytes().to_vec()) else { return };
+        let length = clip.duration();
+        // No sound device is an ordinary machine without speakers.
+        if let Ok(player) = AudioClipPlayer::open(clip) {
+            player.play();
+            thread::sleep(length);
         }
-        ringing.push(sound);
-    }
-    // The device can take seconds to answer, and the window must not wait for it.
-    std::thread::spawn(move || {
-        ring(sound);
-        ringing.lock().unwrap_or_else(PoisonError::into_inner).retain(|it| *it != sound);
     });
 }
 
-/// Returns once the sound has ended, since dropping its player stops it.
-fn ring(sound: Sound) {
-    let Ok(clip) = AudioClip::decode(sound.bytes().to_vec()) else { return };
-    let length = clip.duration();
-    // No sound device is an ordinary machine without speakers.
-    if let Ok(player) = AudioClipPlayer::open(clip) {
-        player.play();
-        std::thread::sleep(length);
+fn start(app: &App, sound: Sound, run: impl FnOnce() + Send + 'static) {
+    let mut ringing = app.get::<Sounds>().0.borrow_mut();
+    ringing.retain(|(_, worker)| !worker.is_finished());
+    if ringing.iter().any(|(other, _)| *other == sound) {
+        return;
+    }
+    // The device can take seconds to answer, and the window must not wait for it.
+    if let Ok(worker) = thread::Builder::new().spawn(run) {
+        ringing.push((sound, worker));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_worker_panic_does_not_mute_later_sounds() {
+        use std::sync::mpsc;
+        let mut app = App::default();
+        register(&mut app);
+        let (release, gate) = mpsc::channel();
+        start(&app, Sound::Input, move || {
+            gate.recv().unwrap();
+            panic!("simulated device panic");
+        });
+        let (sent, heard) = mpsc::channel();
+        let ring = |name| {
+            let sent = sent.clone();
+            start(&app, Sound::Input, move || sent.send(name).unwrap());
+        };
+        for _ in 0..10 {
+            ring("duplicate");
+        }
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            ring("retry");
+            if let Ok(sound) = heard.recv_timeout(Duration::from_millis(10)) {
+                assert_eq!(sound, "retry");
+                break;
+            }
+            assert!(Instant::now() < deadline, "no retry after panic");
+        }
     }
 }
