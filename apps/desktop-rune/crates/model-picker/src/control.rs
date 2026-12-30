@@ -63,7 +63,8 @@ pub fn view(app: &App, thread: &ThreadRef) -> El {
         .children(context::meter(app, thread))
 }
 
-/// A quiet button of the composer: dim until pointed at.
+/// A quiet button of the composer: dim until pointed at. Pressing it with the pointer leaves the
+/// cursor in the message, which gets the keys back once what it opened is closed.
 pub fn button(app: &App) -> El {
     let c = &app.colors;
     row()
@@ -76,6 +77,8 @@ pub fn button(app: &App) -> El {
         .hover_fill(c.hover())
         .focus_ring(1.5, -1.5, c.focus)
         .focusable(true)
+        .keyboard_focus_only()
+        .preserve_focus_on_press(true)
         .press_on_return()
 }
 
