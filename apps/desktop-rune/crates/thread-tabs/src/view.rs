@@ -1,7 +1,7 @@
 //! The row of tabs along the top of the window. The one on screen opens into the page below it, and
 //! a split view is one tab with two halves.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -10,7 +10,7 @@ use rune::{
     Transition, Tx, col, el, row, text,
 };
 use t3_core::{App, Route, Slot, Split, ThreadRef, motion};
-use t3_prefs::{keys, t};
+use t3_prefs::{client, keys, t};
 use t3_store::Store;
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, Menu, MenuItem, Placement, font, icon};
 
@@ -21,6 +21,8 @@ use crate::{
 
 pub const STRIP: &str = "thread-tab-strip";
 pub const MENU: &str = "thread-tab-menu";
+/// The tabs there is no room for.
+const REST: &str = "thread-tab-rest";
 /// What the tabs and the button after them share.
 const ROOM: &str = "thread-tab-room";
 /// The tabs' middle is level with the button that hides the sidebar and, except on Windows, with the
@@ -38,6 +40,10 @@ const PLUS: f32 = 32.0;
 /// Tabs share the room between these widths, and scroll when there are too many.
 const NARROW: f32 = 52.0;
 const WIDE: f32 = 208.0;
+/// With readable tabs on, none gets narrower than this. The rest go into a menu, whose button
+/// takes `MORE`.
+const READABLE: f32 = 172.0;
+const MORE: f32 = 50.0;
 /// The tab on screen stays wide enough to read.
 const ACTIVE: f32 = 128.0;
 const ACTIVE_HALF: f32 = 118.0;
@@ -62,6 +68,8 @@ pub struct Strip {
     /// Where the halves are, or would be. None while the page has no room for two.
     halves: Cell<Option<split::Halves>>,
     scrolled: f32,
+    /// The tabs in the menu at the end of the row.
+    pub folded: RefCell<Vec<ThreadRef>>,
     pub menu: Option<ThreadRef>,
 }
 
@@ -126,13 +134,49 @@ fn fit(room: f32, places: &[Place]) -> f32 {
     share
 }
 
+/// Which tabs stay in the row when each keeps a width that can be read. `rank` lists all of them,
+/// the one to keep first at the start. Halves of a split view stay together. All of them when they
+/// fit.
+fn readable(room: f32, places: &[Place], rank: impl Iterator<Item = usize>) -> Vec<bool> {
+    let width = |at: usize| places[at].width(READABLE);
+    if (0..places.len()).map(width).sum::<f32>() <= room {
+        return vec![true; places.len()];
+    }
+    let mut stays = vec![false; places.len()];
+    let mut left = room - MORE;
+    for at in rank {
+        if stays[at] {
+            continue;
+        }
+        // The left half counts the halves before it to tell which one it is.
+        let halves = places[..at].iter().rev().take_while(|place| place.half).count();
+        let unit = match (places[at].half, halves % 2) {
+            (false, _) => at..at + 1,
+            (true, 0) => at..at + 2,
+            (true, _) => at - 1..at + 1,
+        };
+        left -= unit.clone().map(width).sum::<f32>();
+        // The one on screen always has its tab.
+        if left < 0.0 && !places[at].shown {
+            break;
+        }
+        stays[unit].fill(true);
+    }
+    stays
+}
+
 /// Where a tab dragged this far lands. It passes a neighbour at the middle of that one, and stays
-/// among the pinned tabs or the others.
+/// among the pinned tabs or the others. Tabs without a width are in the menu, so they are only
+/// passed together with one in the row.
 fn destination(from: usize, dx: f32, widths: &[f32], among: Range<usize>) -> usize {
-    let mut to = from;
+    let (mut to, mut at) = (from, from);
     let mut remaining = dx.abs();
     let direction = if dx < 0.0 { -1 } else { 1 };
-    while let Some(next) = to.checked_add_signed(direction).filter(|at| among.contains(at)) {
+    while let Some(next) = at.checked_add_signed(direction).filter(|at| among.contains(at)) {
+        at = next;
+        if widths[next] == 0.0 {
+            continue;
+        }
         if remaining < widths[next] / 2.0 {
             break;
         }
@@ -193,17 +237,32 @@ pub fn strip(app: &App, cx: &mut Cx<App>) -> Option<El> {
     let shown = t3_composer::current(app);
     let places: Vec<Place> =
         open.iter().map(|thread| Place::of(app, thread, shown.as_ref())).collect();
-    let share = strip.held.unwrap_or_else(|| fit(room, &places));
+    let stays = if client::settings(app).readable_tabs_enabled {
+        readable(room, &places, rank(app, &places))
+    } else {
+        vec![true; open.len()]
+    };
+    let in_row: Vec<Place> =
+        places.iter().zip(&stays).filter(|(_, stays)| **stays).map(|(place, _)| *place).collect();
+    let is_folded = in_row.len() < open.len();
+    let taken = if is_folded { MORE } else { 0.0 };
+    let share = strip.held.unwrap_or_else(|| fit(room - taken, &in_row));
+    let folded = open.iter().zip(&stays).filter(|(_, stays)| !**stays);
+    *strip.folded.borrow_mut() = folded.map(|(thread, _)| thread.clone()).collect();
     let widths: Rc<[f32]> = open
         .iter()
         .zip(&places)
-        .map(|(thread, place)| {
+        .zip(&stays)
+        .map(|((thread, place), stays)| {
+            if !stays {
+                return 0.0;
+            }
             let least = if t3_header::is_renaming(app, thread) { WIDE } else { 0.0 };
             place.width(share).max(least)
         })
         .collect();
     strip.halves.set(shown.as_ref().and_then(|_| split::Halves::of(app, cx)));
-    let all = open.iter().enumerate().map(|(index, thread)| {
+    let all = open.iter().enumerate().filter(|(index, _)| stays[*index]).map(|(index, thread)| {
         if let Some(field) = t3_header::tab_rename(app, thread) {
             let line = row().key(tab_key(thread)).size(widths[index], TAB).px(6.0).items_center();
             let first = tabs(app).partner(thread).is_none_or(|(_, is_right)| is_right);
@@ -248,6 +307,7 @@ pub fn strip(app: &App, cx: &mut Cx<App>) -> Option<El> {
         .gap(2.0)
         .items_center()
         .child(list)
+        .children(is_folded.then(|| rest(app)))
         .child(add.no_window_drag().shrink_by(0.0));
     let available = cx.layout_size("thread-tab-line").map_or(cx.window_width(), |[w, _]| w);
     let threads = shown.as_ref().filter(|_| has_tools(app));
@@ -326,6 +386,55 @@ pub fn lead(app: &App, thread: &ThreadRef) -> El {
         Some(project) => t3_images::project(app, &thread.environment, project, 16.0),
         None => icon(Icon::MessageSquare, 16.0).color(app.colors.text_muted),
     }
+}
+
+/// All tabs, the one to keep in the row first: what the person has in hand, pinned tabs, threads
+/// that need them, then the ones they were in last.
+fn rank(app: &App, places: &[Place]) -> impl Iterator<Item = usize> {
+    let ThreadTabs { tabs, recent, strip, .. } = app.get::<ThreadTabs>();
+    let held = strip.dragging.as_ref().map(|held| held.from);
+    let store = app.get::<Store>();
+    let mut rank: Vec<usize> = (0..places.len()).collect();
+    rank.sort_by_cached_key(|&at| {
+        let thread = &tabs.open[at];
+        let in_hand = places[at].shown || held == Some(at) || t3_header::is_renaming(app, thread);
+        let waits = store.status(thread).needs_user();
+        let last = recent.iter().position(|tab| tab == thread).unwrap_or(usize::MAX);
+        (!in_hand, !places[at].pinned, !waits, last)
+    });
+    rank.into_iter()
+}
+
+/// The tabs there is no room for, behind a button that says how many. It takes the colour of the
+/// most pressing one.
+fn rest(app: &App) -> El {
+    let folded = app.get::<ThreadTabs>().strip.folded.borrow();
+    let c = &app.colors;
+    let waits = folded.iter().any(|thread| app.get::<Store>().status(thread).needs_user());
+    let count = folded.len();
+    let label = t3_prefs::t!(app, "Show {count} more", count = count as i64);
+    let words = text(format!("+{count}")).font(font::SMALL_MEDIUM);
+    let words = words.color(if waits { c.attention } else { c.text_muted });
+    let button = Button::icon(Icon::ChevronDown, label)
+        .key("thread-tab-rest-button")
+        .size(ButtonSize::Compact)
+        .lead_el(words)
+        .build(app);
+    let threads = folded.clone();
+    let list = t3_ui::menu(app, REST, button.w(MORE - 4.0), |menu| {
+        menu.placement(Placement::BottomEnd).items(threads.into_iter().map(|thread| {
+            let news = t3_sidebar_row::news(app, &thread).map(|(_, words)| words);
+            let item = MenuItem::new(title(app, &thread))
+                .key(tab_key(&thread))
+                .lead(lead(app, &thread))
+                .on_select(move |app, tx| show(app, tx, &thread));
+            match news {
+                Some(news) => item.detail(news),
+                None => item,
+            }
+        }))
+    });
+    list.no_window_drag().shrink_by(0.0)
 }
 
 /// The active tab: round at the top, and spreading at the foot where it meets the page.
@@ -744,8 +853,32 @@ mod tests {
         assert_eq!(destination(0, 155.0, &widths, 0..3), 1);
         assert_eq!(destination(2, -380.0, &widths, 0..3), 0);
         assert_eq!(destination(1, -75.0, &widths, 0..3), 0);
+        // One in the menu is passed with the next in the row, not before.
+        let widths = [140.0, 0.0, 140.0];
+        assert_eq!(destination(0, 60.0, &widths, 0..3), 0);
+        assert_eq!(destination(0, 80.0, &widths, 0..3), 2);
+        let widths = [140.0, 300.0, 140.0];
         // Not past the pinned tabs.
         assert_eq!(destination(2, -380.0, &widths, 1..3), 1);
+    }
+
+    #[test]
+    fn tabs_that_cannot_be_read_go_into_the_menu() {
+        let shown = Place { shown: true, ..TAB };
+        let half = Place { half: true, ..TAB };
+        // They all fit, so nothing has to go.
+        assert_eq!(readable(520.0, &[shown, TAB, TAB], 0..3), [true; 3]);
+        // The button takes room from the row, and the first in rank stay.
+        let stays = readable(520.0, &[TAB, TAB, shown, TAB], [2, 3, 0, 1].into_iter());
+        assert_eq!(stays, [false, false, true, true]);
+        // Halves come and go together, whichever of them ranks first.
+        let pairs = [shown, half, half, half, half];
+        assert_eq!(
+            readable(480.0, &pairs, [0, 4, 1, 2, 3].into_iter()),
+            [true, false, false, true, true]
+        );
+        // However little room there is, the one on screen has its tab.
+        assert_eq!(readable(90.0, &[TAB, shown], [1, 0].into_iter()), [false, true]);
     }
 
     #[test]
