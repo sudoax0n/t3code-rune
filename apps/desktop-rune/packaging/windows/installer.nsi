@@ -185,6 +185,11 @@ Section "Install"
   File "${FILES}\icon.ico"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
+  ; Windows can keep these files compressed and unpack them as it reads them. Where that does not
+  ; work, they stay as they are. LZX saves a fifth more, but takes 25 seconds instead of 6.
+  nsExec::Exec '"$SYSDIR\compact.exe" /c /s /a /i /q /exe:xpress16k "*"'
+  Pop $0
+
   CreateShortCut "$SMPROGRAMS\T3 Code Rune.lnk" "$INSTDIR\t3code.exe" "" "$INSTDIR\icon.ico"
 
   WriteRegStr HKCU "${CLASSES}\t3code" "" "URL:T3 Code Rune"
