@@ -90,7 +90,6 @@ records! {
         pub path: String,
         pub name: String,
         /// The server found this repository itself. Never sent back.
-        #[serde(skip_serializing)]
         pub discovered: bool,
     }
 }

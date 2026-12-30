@@ -72,7 +72,11 @@ impl Bundle {
             return Err("The previous update has not finished yet.".into());
         }
         let _ = fs::remove_dir_all(&self.folder);
-        fs::create_dir_all(&self.folder).map_err(|error| explain(&error.to_string()))?;
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&self.folder)
+            .map_err(|error| explain(&error.to_string()))?;
         Ok(self.folder.join("update.zip"))
     }
 
@@ -197,32 +201,48 @@ impl Bundle {
         fs::write(self.folder.join("put-back"), "")
     }
 
-    /// Unpacks a verified download, checks that it is this app, and swaps it in.
+    /// Checks that a verified download is this app, and swaps it in. The download is a zip, or the
+    /// app itself when a patch made it.
     #[cfg(target_os = "macos")]
-    pub fn install(&self, zip: &Path, version: &str) -> Result<(), String> {
-        use rune_update::macos::bundle::{bundle_info, find_app_bundle, unpack_zip, verify_bundle};
-        use rune_update::trust::MacTeamPolicy;
+    pub fn install(&self, download: &Path, version: &str, patched: bool) -> Result<(), String> {
+        use rune_update::macos::bundle::{find_app_bundle, unpack_zip};
 
         if let Some(refusal) = self.refusal() {
             return Err(refusal.into());
         }
-        let unpacked = self.folder.join("new");
-        let _ = fs::remove_dir_all(&unpacked);
-        fs::create_dir_all(&unpacked).map_err(|error| explain(&error.to_string()))?;
-        unpack_zip(zip, &unpacked)?;
-        let new = find_app_bundle(&unpacked)?;
+        let new = if patched {
+            download.to_owned()
+        } else {
+            let unpacked = self.folder.join("new");
+            let _ = fs::remove_dir_all(&unpacked);
+            fs::create_dir_all(&unpacked).map_err(|error| explain(&error.to_string()))?;
+            unpack_zip(download, &unpacked)?;
+            find_app_bundle(&unpacked)?
+        };
+        self.verify(&new, version)?;
+        // Marked as downloaded, an app without a known developer would not open.
+        let quarantine = ["-dr", "com.apple.quarantine"];
+        let _ = Command::new("/usr/bin/xattr").args(quarantine).arg(&new).output();
+        self.replace(&compressed(&new).unwrap_or(new))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn verify(&self, new: &Path, version: &str) -> Result<(), String> {
+        use rune_update::macos::bundle::{bundle_info, verify_bundle};
+        use rune_update::trust::MacTeamPolicy;
+
+        if !new.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            return Err("The update is not an app folder.".into());
+        }
         // An app signed by a known developer is only replaced by one from the same developer.
         // Without that, the checksum in the release is all there is to go by.
         let own = bundle_info(&self.app)?;
         let team = own.team.map_or(MacTeamPolicy::Disabled, MacTeamPolicy::TeamId);
-        verify_bundle(&new, &own.id, &team, false)?;
-        if bundle_info(&new)?.version != version {
+        verify_bundle(new, &own.id, &team, false)?;
+        if bundle_info(new)?.version != version {
             return Err("The download is another version than the release says.".into());
         }
-        // Marked as downloaded, an app without a known developer would not open.
-        let quarantine = ["-dr", "com.apple.quarantine"];
-        let _ = Command::new("/usr/bin/xattr").args(quarantine).arg(&new).output();
-        self.replace(&new)
+        Ok(())
     }
 
     /// Without a known developer, macOS takes every version for an app it has not met.
@@ -263,6 +283,26 @@ pub(crate) fn before_launch() {
             .exec();
         std::process::exit(1);
     }
+}
+
+/// A copy that macOS keeps compressed on disk, like the one in the disk image. Unpacking a zip does
+/// not do that.
+#[cfg(target_os = "macos")]
+fn compressed(app: &Path) -> Option<PathBuf> {
+    let copy = app.with_extension("small.app");
+    // ditto would add to a folder that is already there.
+    let _ = fs::remove_dir_all(&copy);
+    let works = |command: &mut Command| command.output().is_ok_and(|done| done.status.success());
+    let mut check = Command::new("/usr/bin/codesign");
+    check.args(["--verify", "--deep", "--strict"]).arg(&copy);
+    if works(Command::new("/usr/bin/ditto").arg("--hfsCompression").arg(app).arg(&copy))
+        && works(&mut check)
+    {
+        return Some(copy);
+    }
+    // A failed copy can have filled the disk.
+    let _ = fs::remove_dir_all(&copy);
+    None
 }
 
 fn refusal(app: &Path, can_write: bool) -> Option<&'static str> {
