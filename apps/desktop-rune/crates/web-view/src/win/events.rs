@@ -235,9 +235,22 @@ unsafe fn downloads(
     let later = Rc::downgrade(shared);
     let changed = StateChangedEventHandler::create(Box::new({
         let path = path.clone();
+        // WebView2 can resume an interrupted download on its own.
+        let mut running = true;
         move |download, _| {
             let (Some(shared), Some(download)) = (later.upgrade(), download) else { return Ok(()) };
-            match value(|out| unsafe { download.State(out) }) {
+            let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+            unsafe { download.State(&mut state)? };
+            let active = state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+            if active != running {
+                running = active;
+                if active {
+                    shared.downloading.update(|count| count + 1);
+                } else {
+                    shared.downloading.update(|count| count.saturating_sub(1));
+                }
+            }
+            match state {
                 COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => {
                     shared.tell(Event::Downloaded(path.clone()));
                 }
@@ -254,8 +267,10 @@ unsafe fn downloads(
         args.SetResultFilePath(&HSTRING::from(path.as_os_str()))?;
         // The app tells of it, so the browser's own list stays away.
         args.SetHandled(true)?;
-        args.DownloadOperation()?.add_StateChanged(&changed, &mut 0)
+        args.DownloadOperation()?.add_StateChanged(&changed, &mut 0)?;
     }
+    shared.downloading.update(|count| count + 1);
+    Ok(())
 }
 
 /// A page in the chat has nowhere else to go, so its menu does not offer it.
