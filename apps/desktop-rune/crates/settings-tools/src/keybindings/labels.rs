@@ -94,15 +94,6 @@ pub const COMMANDS: &[&str] = &[
     "thread.popout",
     "thread.regenerateTitle",
     "thread.undo",
-    "thread.jump.1",
-    "thread.jump.2",
-    "thread.jump.3",
-    "thread.jump.4",
-    "thread.jump.5",
-    "thread.jump.6",
-    "thread.jump.7",
-    "thread.jump.8",
-    "thread.jump.9",
 ];
 
 pub const GROUPS: [&str; 8] = [
