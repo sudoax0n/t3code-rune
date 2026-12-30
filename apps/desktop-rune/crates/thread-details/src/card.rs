@@ -27,7 +27,6 @@ pub(crate) fn overlay(app: &App, cx: &mut Cx<App>) -> El {
     let window = cx.window_size();
     let [x, y, width, _] = cx.layout("thread").unwrap_or([0.0, 0.0, window.0, window.1]);
     state(app).clear.set(is_clear(width));
-    crate::memory::dialog(app, cx, thread);
     if !state::is_open(app, thread) {
         return layer;
     }

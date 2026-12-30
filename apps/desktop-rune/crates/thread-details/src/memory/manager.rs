@@ -1,18 +1,19 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rune::{Color, Cx, El, TextEdit, TextStyle, Tx, col, el, row, text};
-use t3_core::{App, Route, ThreadRef, intent};
-use t3_prefs::{t, tr};
+use rune::{
+    Color, Cx, El, ScrollSpec, SharedWindowSpec, TextEdit, TextStyle, Tx, col, el, row, text,
+};
+use t3_core::{App, EnvironmentId, Route, ThreadRef, intent};
+use t3_prefs::{client, t, tr};
 use t3_store::Store;
-use t3_ui::{Button, ButtonSize, Dialog, FieldSize, Icon, agent_icon, font, icon, search_input};
+use t3_ui::{
+    Button, ButtonSize, FieldSize, Icon, Toast, agent_icon, font, icon, search_input, toast,
+};
 
 use super::process::{Entry, Group, Owner};
-use super::{cpu, enabled};
+use super::{Monitor, cpu, local};
 use crate::row as rows;
-use crate::state::{Details, state};
-
-pub(super) const KEY: &str = "local-task-manager";
 
 // A thread can have both terminal processes and agent processes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -41,14 +42,57 @@ pub(super) struct View {
 }
 
 fn view(app: &mut App) -> &mut View {
-    &mut app.get_mut::<Details>().memory.manager
+    &mut app.get_mut::<Monitor>().manager
 }
 
-pub(super) fn open(app: &mut App, tx: &mut Tx) {
-    let expanded =
-        state(app).memory.session.as_ref().map(|thread| Row::Thread(thread.thread.clone()));
-    *view(app) = View { expanded, ..View::default() };
-    t3_ui::open(app, tx, KEY);
+pub(super) fn open(app: &mut App, tx: &mut Tx, thread: Option<Arc<str>>) {
+    if !client::settings(app).task_manager_enabled {
+        return;
+    }
+    let monitor = app.get_mut::<Monitor>();
+    if thread.is_some() || monitor.window.is_none() {
+        monitor.manager = View { expanded: thread.map(Row::Thread), ..View::default() };
+    }
+    if let Some(window) = &monitor.window
+        && !window.is_closed()
+    {
+        window.open();
+        return;
+    }
+    monitor.opened += 1;
+    let key = format!("task-manager-{}", monitor.opened);
+    let spec = SharedWindowSpec::new(key, t(app, "Task Manager", &[]), (800.0, 600.0), content)
+        .min_size((360.0, 360.0))
+        .font_smoothing(font::smoothing(client::settings(app).font_smoothing))
+        .on_close(|app, tx| {
+            if let Some(key) = tx.window_key() {
+                closed(app, key);
+            }
+        })
+        .on_open_failed(|app, error, tx| {
+            let title = t(app, "Could not open Task Manager", &[]);
+            toast(app, tx, Toast::error(title).description(error));
+        });
+    app.get_mut::<Monitor>().window = Some(tx.open_shared_window(spec));
+    super::start(app);
+}
+
+fn closed(app: &mut App, key: &str) {
+    let monitor = app.get_mut::<Monitor>();
+    if monitor.window.as_ref().is_some_and(|w| w.key() == key) {
+        monitor.window = None;
+        monitor.manager = View::default();
+        monitor.stop_if_idle();
+    }
+}
+
+fn open_thread(app: &App, tx: &mut Tx, route: Route) {
+    if let Some(key) = app.window_of(&route) {
+        tx.focus_window(&**key);
+    } else if let Some(handle) = &app.handle {
+        handle.open();
+        handle.update(move |app: &mut App, tx: &mut Tx| app.emit(tx, intent::Navigate(route)));
+    }
 }
 
 impl Owner {
@@ -97,7 +141,7 @@ fn summary(app: &App, entries: &[Entry], narrow: bool) -> El {
                 .radius(2.0)
                 .fill(color),
         );
-        let checked = state(app).memory.manager.filter == Some(owner);
+        let checked = app.get::<Monitor>().manager.filter == Some(owner);
         let dot = el().size(8.0, 8.0).radius(2.0).fill(color);
         let label = format!("{}  {}", owner.name(app), tr(app).bytes(bytes));
         let btn = Button::new(label)
@@ -120,7 +164,7 @@ fn summary(app: &App, entries: &[Entry], narrow: bool) -> El {
     let mut top = row().w_full().items_center().child(
         col().grow(1.0).gap(6.0).child(rows::note(label, app.colors.text_muted)).child(value),
     );
-    let totals = &state(app).memory.totals;
+    let totals = &app.get::<Monitor>().totals;
     if !narrow && totals.len() >= 2 {
         top = top.child(el().w(264.0).child(super::chart(app, totals)));
     }
@@ -128,8 +172,8 @@ fn summary(app: &App, entries: &[Entry], narrow: bool) -> El {
 }
 
 fn tools(app: &App, narrow: bool) -> El {
-    let v = &state(app).memory.manager;
-    let mut tabs = row().items_center().gap(4.0);
+    let v = &app.get::<Monitor>().manager;
+    let mut tabs = row().key("tabs").items_center().gap(4.0);
     for (processes, title) in [(false, "Threads"), (true, "Processes")] {
         tabs = tabs.child(
             Button::new(t(app, title, &[]))
@@ -147,20 +191,17 @@ fn tools(app: &App, narrow: bool) -> El {
     let search = search_input(&v.query, t(app, "Search", &[]), FieldSize::Compact)
         .on_edit(|app: &mut App| &mut view(app).query)
         .build(&app.kit);
-    if narrow {
-        col().w_full().gap(6.0).child(tabs).child(search)
+    let field = if narrow { el().w_full() } else { el().w(205.0) };
+    let tools = if narrow {
+        col().gap(6.0).child(tabs)
     } else {
-        row()
-            .w_full()
-            .items_center()
-            .child(tabs)
-            .child(el().grow(1.0))
-            .child(el().w(205.0).child(search))
-    }
+        row().items_center().child(tabs).child(el().grow(1.0))
+    };
+    tools.w_full().child(field.key("search").child(search))
 }
 
 fn heading(app: &App) -> El {
-    let v = &state(app).memory.manager;
+    let v = &app.get::<Monitor>().manager;
     let title = if v.processes { "Process" } else { "Thread or service" };
     let mut head = row()
         .w_full()
@@ -184,10 +225,10 @@ fn heading(app: &App) -> El {
     head
 }
 
-fn group_name(app: &App, thread: &ThreadRef, group: &Group) -> String {
+fn group_name(app: &App, environment: &EnvironmentId, group: &Group) -> String {
     if let Some(id) = &group.thread {
         if let Some(record) =
-            app.get::<Store>().shell(&thread.environment).and_then(|shell| shell.thread(id))
+            app.get::<Store>().shell(environment).and_then(|shell| shell.thread(id))
         {
             return record.title.clone();
         }
@@ -216,7 +257,12 @@ fn numbers(app: &App, line: El, entries: &[&Entry]) -> El {
 fn process_row(app: &App, entry: &Entry, narrow: bool, nested: bool) -> El {
     let name = rows::name(app, entry.name.clone()).help(entry.name.clone());
     let pid = rows::note(format!("PID {}", entry.pid), app.colors.text_muted);
-    let mut line = row().w_full().px(12.0).items_center().h(if narrow { 46.0 } else { 32.0 });
+    let mut line = row()
+        .key(format!("process-{}", entry.pid))
+        .w_full()
+        .px(12.0)
+        .items_center()
+        .h(if narrow { 46.0 } else { 32.0 });
     if !nested {
         line = line.child(entry.group.owner.mark(app));
     }
@@ -229,8 +275,8 @@ fn process_row(app: &App, entry: &Entry, narrow: bool, nested: bool) -> El {
     numbers(app, line.child(words), &[entry])
 }
 
-fn table(app: &App, thread: &ThreadRef, narrow: bool) -> El {
-    let monitor = &state(app).memory;
+fn table(app: &App, environment: &EnvironmentId, narrow: bool) -> El {
+    let monitor = app.get::<Monitor>();
     let v = &monitor.manager;
     let query = v.query.text.trim().to_lowercase();
     let mut groups: HashMap<Row, Vec<&Entry>> = HashMap::new();
@@ -249,7 +295,7 @@ fn table(app: &App, thread: &ThreadRef, narrow: bool) -> El {
     // A process-name or PID search should still show the full thread total.
     if !query.is_empty() {
         rows.retain(|(_, parts)| {
-            group_name(app, thread, &parts[0].group).to_lowercase().contains(&query)
+            group_name(app, environment, &parts[0].group).to_lowercase().contains(&query)
                 || parts.iter().any(|p| {
                     p.name.to_lowercase().contains(&query)
                         || p.pid.to_string().contains(&query)
@@ -283,15 +329,17 @@ fn table(app: &App, thread: &ThreadRef, narrow: bool) -> El {
         .unwrap_or_default();
     for (key, parts) in rows {
         let group = &parts[0].group;
-        list = list.child(el().w_full().h(1.0).fill(app.colors.hairline));
+        let id = if v.processes { parts[0].pid.to_string() } else { format!("{key:?}") };
+        list = list.child(t3_ui::separator(app).key(format!("divider-{id}")));
         if v.processes {
             list = list.child(process_row(app, parts[0], narrow, false));
             continue;
         }
-        let name = group_name(app, thread, group);
+        let name = group_name(app, environment, group);
         let expanded = v.expanded.as_ref() == Some(&key);
         let chevron = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
         let mut line = row()
+            .key(id)
             .w_full()
             .px(12.0)
             .min_h(40.0)
@@ -319,7 +367,7 @@ fn table(app: &App, thread: &ThreadRef, narrow: bool) -> El {
             let record = group
                 .thread
                 .as_ref()
-                .and_then(|id| app.get::<Store>().shell(&thread.environment)?.thread(id));
+                .and_then(|id| app.get::<Store>().shell(environment)?.thread(id));
             let status = if let Some(record) = record {
                 if record.status.is_active() { "Working" } else { "Idle" }
             } else if group.shared {
@@ -354,18 +402,17 @@ fn table(app: &App, thread: &ThreadRef, narrow: bool) -> El {
                 list = list.child(process_row(app, p, narrow, true));
             }
             if let Some(id) = &group.thread {
-                let target =
-                    ThreadRef { thread: id.clone(), environment: thread.environment.clone() };
+                let target = ThreadRef { thread: id.clone(), environment: environment.clone() };
                 if app.get::<Store>().thread(&target).is_some() {
                     let jump = Button::new(t(app, "Open thread", &[]))
                         .ghost()
                         .size(ButtonSize::Compact)
                         .trail(Icon::ArrowUpRight)
                         .on_press(move |app, tx| {
-                            t3_ui::close(app, tx, KEY);
-                            app.emit(tx, intent::Navigate(Route::Thread(target.clone())));
+                            open_thread(app, tx, Route::Thread(target.clone()));
                         });
-                    list = list.child(row().pl(22.0).pb(6.0).child(jump.build(app)));
+                    list = list
+                        .child(row().key("open-thread").pl(22.0).pb(6.0).child(jump.build(app)));
                 }
             }
         }
@@ -373,16 +420,27 @@ fn table(app: &App, thread: &ThreadRef, narrow: bool) -> El {
     list
 }
 
-pub(crate) fn dialog(app: &App, cx: &Cx<App>, thread: &ThreadRef) {
-    if !enabled(app) {
-        return;
+fn content(app: &App, cx: &mut Cx<App>) -> El {
+    let narrow = cx.window_width() < 670.0;
+    let mut body = col().w_full().padding(if narrow { 14.0 } else { 22.0 }).gap(16.0);
+    let monitor = app.get::<Monitor>();
+    if !monitor.ready {
+        body = body.child(rows::note(t(app, "Reading processes…", &[]), app.colors.text_muted));
+    } else if let Some((environment, _)) = local(app) {
+        body = body
+            .child(summary(app, &monitor.entries, narrow).key("usage-summary"))
+            .child(tools(app, narrow).key("usage-tools"))
+            .child(table(app, environment, narrow).key("usage-table"));
+    } else {
+        body =
+            body.child(rows::note(t(app, "Local server unavailable", &[]), app.colors.text_muted));
     }
-    Dialog::new(KEY, t(app, "Task Manager", &[])).width(790.0).build(app, |dialog| {
-        let narrow = cx.window_width() < 670.0;
-        let entries = &state(app).memory.entries;
-        dialog
-            .child(summary(app, entries, narrow))
-            .child(tools(app, narrow))
-            .child(table(app, thread, narrow))
-    });
+    let viewport = col()
+        .key("task-manager")
+        .w_full()
+        .h_full()
+        .fill(app.colors.canvas)
+        .scroll(ScrollSpec::default())
+        .child(body);
+    t3_ui::scroll_bar(app, viewport)
 }

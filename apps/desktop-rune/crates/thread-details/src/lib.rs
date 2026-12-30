@@ -37,6 +37,7 @@ pub use pulls::{Chain as PullRequestChain, chains as pull_request_chains};
 pub fn register(app: &mut App) {
     t3_pr_detail::breakdown::register(app);
     app.insert_per_window::<state::Details>();
+    memory::register(app);
     app.fill(Slot::Overlay("thread-details"), card::overlay);
     app.command("threadPanel.toggle", |app, tx| {
         if let Route::Thread(thread) = app.route.clone() {
