@@ -161,6 +161,8 @@ jobs:
           # Released apps look for newer versions here. Test builds do not update.
           if [[ $GITHUB_REF == refs/tags/v* ]]; then
             echo "T3CODE_DESKTOP_UPDATE_REPOSITORY=$GITHUB_REPOSITORY" >> "$GITHUB_ENV"
+            # Optimizes the program as one piece: up to 17% smaller, but about ten minutes slower to build.
+            echo "CARGO_PROFILE_RELEASE_LTO=fat" >> "$GITHUB_ENV"
           fi
       - name: Build client and pinned server in parallel
         run: |

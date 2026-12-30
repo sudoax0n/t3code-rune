@@ -98,9 +98,24 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
-# Keep the renderer, text shaping and codecs optimized for speed.
-[profile.release.package."*"]
-opt-level = 3
+# Keep the renderer, text shaping and codecs optimized for speed. The framework's windows, widgets and
+# accessibility are large and gain nothing from it.
+[profile.release.package]
+"*" = { opt-level = 3 }
+rune-a11y = { opt-level = "s" }
+rune-dbus = { opt-level = "s" }
+rune-edit = { opt-level = "s" }
+rune-headless = { opt-level = "s" }
+rune-host = { opt-level = "s" }
+rune-kit-core = { opt-level = "s" }
+rune-mermaid = { opt-level = "s" }
+rune-runtime-a11y = { opt-level = "s" }
+rune-shell = { opt-level = "s" }
+rune-text-fonts = { opt-level = "s" }
+rune-transfer = { opt-level = "s" }
+rune-wayland = { opt-level = "s" }
+rune-wgsl = { opt-level = "s" }
+rune-window = { opt-level = "s" }
 
 [profile.dev]
 debug = "line-tables-only"
