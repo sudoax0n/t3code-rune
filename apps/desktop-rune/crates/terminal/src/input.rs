@@ -1,14 +1,14 @@
 //! The keyboard and input methods in a terminal.
 
-use alacritty_terminal::grid::Scroll;
-use alacritty_terminal::term::TermMode;
 use rune::{Ime, Key as Press, KeyEvent, KeyPlatform, Mods, Tx};
 use t3_core::App;
+use t3_ghostty::{KeyAction, Scroll};
 
-use crate::keys::{Kind, Stroke, encode};
+use crate::emulator::Engine;
+use crate::keys::Stroke;
 use crate::session::{self, Key};
 use crate::state::Terminals;
-use crate::{actions, find, writer};
+use crate::{actions, find, state, writer};
 
 /// Command on a Mac, Control elsewhere, whatever else is held.
 fn primary(mods: Mods, mac: bool) -> bool {
@@ -35,7 +35,7 @@ fn shortcut(
         Press::Command('c') if plain => {
             let copied = actions::copy(app, tx, key);
             if copied && let Some(session) = session::get(app, key) {
-                session.shared.engine.lock().term.selection = None;
+                session.shared.engine.lock().clear_selection();
             }
             return copied;
         }
@@ -56,15 +56,15 @@ fn shortcut(
 }
 
 /// Moving through the history. A full screen program gets these keys itself.
-fn scrolling(event: &KeyEvent, mac: bool) -> Option<Scroll> {
+fn scrolling(event: &KeyEvent, mac: bool) -> Option<fn(&mut Engine)> {
     let mods = event.mods;
     let page = mods == Mods { shift: true, ..Mods::NONE };
     let jump = mods.shift && !mods.alt && primary(mods, mac);
     Some(match event.key {
-        Press::PageUp if page => Scroll::PageUp,
-        Press::PageDown if page => Scroll::PageDown,
-        Press::Home if jump => Scroll::Top,
-        Press::End if jump => Scroll::Bottom,
+        Press::PageUp if page => |engine| engine.scroll_page(true),
+        Press::PageDown if page => |engine| engine.scroll_page(false),
+        Press::Home if jump => |engine| engine.scroll(Scroll::Top),
+        Press::End if jump => |engine| engine.scroll(Scroll::Bottom),
         _ => return None,
     })
 }
@@ -94,59 +94,69 @@ fn editing(event: &KeyEvent, mac: bool, alt_screen: bool) -> Option<&'static str
 fn typed(app: &mut App, key: &Key, data: &str) {
     if let Some(session) = session::get(app, key) {
         let mut engine = session.shared.engine.lock();
-        engine.term.selection = None;
+        engine.clear_selection();
         engine.scroll(Scroll::Bottom);
     }
     writer::write(app, key, data, false);
 }
 
-// Modified shortcuts are handled by app key capture. Only plain F6 and
-// Shift+F6 still need to reach Rune, leaving e.g. Alt+F6 for the shell.
-fn workspace_key(event: &KeyEvent) -> bool {
-    event.key == Press::Function(6) && matches!(event.mods, Mods::NONE | Mods::SHIFT)
+/// F6 moves between the areas of the window. A full screen program, many of which list it at the
+/// bottom, gets it instead, and Control+F6 still leaves the terminal.
+fn workspace_key(event: &KeyEvent, full_screen: bool) -> bool {
+    let plain = matches!(event.mods, Mods::NONE | Mods::SHIFT);
+    event.key == Press::Function(6) && plain && !full_screen
 }
 
 pub fn key(app: &mut App, tx: &mut Tx, key: &Key, event: &KeyEvent) -> bool {
-    if workspace_key(event) {
+    let Some(session) = session::get(app, key) else { return false };
+    let full_screen = {
+        let mut engine = session.shared.engine.lock();
+        if engine.needs_tidying() && state::is_idle(app, key) {
+            engine.tidy();
+        }
+        engine.full_screen()
+    };
+    if workspace_key(event, full_screen) {
         return false;
     }
-    let Some(session) = session::get(app, key) else { return false };
     let platform = tx.key_platform();
     let mac = platform == KeyPlatform::Mac;
-    let mode = session.shared.engine.lock().mode();
     if shortcut(app, tx, key, event, platform) {
         return true;
     }
-    let alt_screen = mode.contains(TermMode::ALT_SCREEN);
-    if let Some(scroll) = scrolling(event, mac).filter(|_| !alt_screen) {
-        if let Some(session) = session::get(app, key) {
-            session.shared.engine.lock().scroll(scroll);
-        }
+    let Some(session) = session::get(app, key) else { return false };
+    if let Some(scroll) = scrolling(event, mac).filter(|_| !full_screen) {
+        scroll(&mut session.shared.engine.lock());
         return true;
     }
-    let kind = if tx.key_repeat() { Kind::Repeat } else { Kind::Press };
-    let stroke = Stroke { key: &event.key, mods: event.mods, base: tx.key_base(), kind, mac };
-    let data = match editing(event, mac, alt_screen) {
-        Some(data) => Some(data.to_owned()),
-        None => encode(&stroke, mode),
+    let data = match editing(event, mac, full_screen) {
+        Some(data) => data.to_owned(),
+        None => {
+            let action = if tx.key_repeat() { KeyAction::Repeat } else { KeyAction::Press };
+            let stroke = Stroke::new(&event.key, event.mods, action, tx);
+            let mut engine = session.shared.engine.lock();
+            stroke.send(|press| engine.key(press)).unwrap_or_default()
+        }
     };
-    let Some(data) = data else { return false };
+    if data.is_empty() {
+        return false;
+    }
     typed(app, key, &data);
     true
 }
 
 pub fn key_up(app: &mut App, tx: &mut Tx, key: &Key, event: &KeyEvent) -> bool {
-    if workspace_key(event) {
-        return false;
-    }
     let Some(session) = session::get(app, key) else { return false };
-    let mode = session.shared.engine.lock().mode();
-    let mac = tx.key_platform() == KeyPlatform::Mac;
-    let base = tx.key_base();
-    let stroke = Stroke { key: &event.key, mods: event.mods, base, kind: Kind::Release, mac };
-    let Some(data) = encode(&stroke, mode) else { return false };
+    let data = {
+        let mut engine = session.shared.engine.lock();
+        if workspace_key(event, engine.full_screen()) {
+            return false;
+        }
+        let stroke = Stroke::new(&event.key, event.mods, KeyAction::Release, tx);
+        stroke.send(|press| engine.key(press)).unwrap_or_default()
+    };
     writer::write(app, key, &data, false);
-    true
+    !data.is_empty()
 }
 
 pub fn focus(app: &mut App, key: &Key, focused: bool) {
@@ -159,7 +169,7 @@ pub fn focus(app: &mut App, key: &Key, focused: bool) {
     if focused {
         session.pane.rang = false;
     }
-    if session.shared.engine.lock().mode().contains(TermMode::FOCUS_IN_OUT) {
+    if session.shared.engine.lock().focus_events() {
         writer::write(app, key, if focused { "\x1b[I" } else { "\x1b[O" }, false);
     }
 }
@@ -254,13 +264,20 @@ mod tests {
 
     #[test]
     fn home_and_end_jump_with_shift_and_the_main_modifier() {
-        let scroll = |key, mods, mac| scrolling(&KeyEvent { key, mods }, mac);
+        let scrolls = |key, mods, mac| scrolling(&KeyEvent { key, mods }, mac).is_some();
         let cmd_shift = Mods { shift: true, ..CMD };
-        assert!(matches!(scroll(Press::Home, CTRL_SHIFT, false), Some(Scroll::Top)));
-        assert!(matches!(scroll(Press::End, cmd_shift, true), Some(Scroll::Bottom)));
-        assert!(matches!(scroll(Press::PageUp, SHIFT, false), Some(Scroll::PageUp)));
+        assert!(scrolls(Press::Home, CTRL_SHIFT, false));
+        assert!(scrolls(Press::End, cmd_shift, true));
+        assert!(scrolls(Press::PageUp, SHIFT, false));
         // The program gets these.
-        assert!(scroll(Press::Home, SHIFT, false).is_none());
-        assert!(scroll(Press::PageUp, CTRL_SHIFT, false).is_none());
+        assert!(!scrolls(Press::Home, SHIFT, false));
+        assert!(!scrolls(Press::PageUp, CTRL_SHIFT, false));
+    }
+
+    #[test]
+    fn a_full_screen_program_gets_f6() {
+        let f6 = KeyEvent { key: Press::Function(6), mods: Mods::NONE };
+        assert!(workspace_key(&f6, false));
+        assert!(!workspace_key(&f6, true));
     }
 }

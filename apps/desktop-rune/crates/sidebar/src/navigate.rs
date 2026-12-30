@@ -161,36 +161,35 @@ fn drafts(app: &App) -> Vec<t3_composer::Unsent> {
     crate::drafts::listed(app)
 }
 
+/// Every thread in the sidebar from top to bottom: those that need the person, those not sent yet
+/// and the rest.
+fn stops(app: &App) -> Vec<ThreadRef> {
+    let (list, drafts) = (state::list(app), drafts(app));
+    let drafts = drafts.iter().map(|draft| &draft.thread);
+    list.waiting().chain(drafts).chain(list.others()).cloned().collect()
+}
+
 /// The next or previous row as the list shows them, going round at the ends.
 pub fn move_by(app: &mut App, tx: &mut Tx, forward: bool) {
-    let list = state::list(app);
-    let drafts = drafts(app);
-    let mut rows = drafts.iter().map(|draft| &draft.thread).chain(list.threads());
-    let count = drafts.len() + list.threads().count();
+    let stops = stops(app);
+    let count = stops.len();
     if count == 0 {
         return;
     }
     let open = t3_composer::current(app);
-    let current = rows.position(|thread| Some(thread) == open.as_ref());
+    let current = stops.iter().position(|thread| Some(thread) == open.as_ref());
     let next = match (current, forward) {
         (None, true) => 0,
         (None, false) => count - 1,
         (Some(at), true) => (at + 1) % count,
         (Some(at), false) => (at + count - 1) % count,
     };
-    open_row(app, tx, &drafts, next);
-}
-
-pub fn jump(app: &mut App, tx: &mut Tx, index: usize) {
-    open_row(app, tx, &drafts(app), index);
-}
-
-fn open_row(app: &mut App, tx: &mut Tx, drafts: &[t3_composer::Unsent], index: usize) {
-    if let Some(draft) = drafts.get(index) {
+    let next = &stops[next];
+    if t3_composer::is_unsent(app, next) {
         crate::select::clear(app);
-        t3_composer::resume_draft(app, tx, &draft.thread);
-    } else if let Some(thread) = state::list(app).threads().nth(index - drafts.len()) {
-        app.emit(tx, Navigate(Route::Thread(thread.clone())));
+        t3_composer::resume_draft(app, tx, next);
+    } else {
+        app.emit(tx, Navigate(Route::Thread(next.clone())));
     }
 }
 

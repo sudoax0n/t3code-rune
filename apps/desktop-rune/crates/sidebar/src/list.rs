@@ -17,6 +17,9 @@ pub const FOLDER_PREVIEW: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Section {
+    /// Threads where nothing moves until the person does something. They leave the section they
+    /// are otherwise in, so none is ever behind a fold.
+    NeedsYou,
     Pinned,
     Active,
     Working,
@@ -25,16 +28,17 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Self; 5] =
-        [Self::Pinned, Self::Active, Self::Working, Self::Snoozed, Self::Settled];
+    pub const ALL: [Self; 6] =
+        [Self::NeedsYou, Self::Pinned, Self::Active, Self::Working, Self::Snoozed, Self::Settled];
 
     /// Folded behind its own header until opened.
     pub fn is_shelf(self) -> bool {
-        !matches!(self, Self::Pinned | Self::Active)
+        !matches!(self, Self::NeedsYou | Self::Pinned | Self::Active)
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::NeedsYou => "Needs you",
             Self::Pinned => "Pinned",
             Self::Active => "Active",
             Self::Working => "Working",
@@ -49,6 +53,7 @@ impl Section {
 pub struct Entry {
     pub thread: ThreadRef,
     pub shell: Arc<Thread>,
+    pub needs_user: bool,
     pub working: bool,
     pub snoozed: bool,
     /// When this window saw it come back from work, newer than any move.
@@ -106,6 +111,8 @@ pub enum Kind {
         group: Option<Id>,
     },
     Group(Group),
+    /// Names the threads that need the person. It does not fold.
+    NeedsYou(usize),
     Shelf {
         section: Section,
         count: usize,
@@ -139,6 +146,9 @@ pub struct List {
     pub rows: Vec<Row>,
     /// Changes with the row keys and their order.
     pub version: u64,
+    /// How many rows Needs you takes, its heading included. They stand above everything else in
+    /// the sidebar, so unsent threads and bots come between them and the other rows.
+    pub first: usize,
     index: HashMap<String, usize>,
     /// Pinned and active threads, collapsed groups included, for planning a drop.
     order: HashMap<Section, Vec<ThreadRef>>,
@@ -168,10 +178,17 @@ impl List {
 
     /// Threads with a visible row, top to bottom.
     pub fn threads(&self) -> impl DoubleEndedIterator<Item = &ThreadRef> {
-        self.rows.iter().filter_map(|row| match &row.kind {
-            Kind::Thread { thread, .. } => Some(thread),
-            _ => None,
-        })
+        threads(&self.rows)
+    }
+
+    /// The threads that need the person, the one that has waited longest first.
+    pub fn waiting(&self) -> impl DoubleEndedIterator<Item = &ThreadRef> {
+        threads(&self.rows[..self.first])
+    }
+
+    /// The threads under those.
+    pub fn others(&self) -> impl DoubleEndedIterator<Item = &ThreadRef> {
+        threads(&self.rows[self.first..])
     }
 
     pub fn section(&self, section: Section) -> &[ThreadRef] {
@@ -190,6 +207,13 @@ impl List {
     pub fn is_empty(&self) -> bool {
         !self.rows.iter().any(|row| !matches!(row.kind, Kind::Marker(_)))
     }
+}
+
+fn threads(rows: &[Row]) -> impl DoubleEndedIterator<Item = &ThreadRef> {
+    rows.iter().filter_map(|row| match &row.kind {
+        Kind::Thread { thread, .. } => Some(thread),
+        _ => None,
+    })
 }
 
 // A thread crossing the Settled heading should leave one list and enter the other,
@@ -239,6 +263,8 @@ pub fn arrange(mut input: Input) -> List {
     let mut writer = Writer { input: &input, totals, rows: Vec::new() };
     writer.write(&sections, &hidden);
     list.rows = writer.rows;
+    let waiting = sections[&Section::NeedsYou].len();
+    list.first = if waiting > 0 { waiting + 1 } else { 0 };
     let mut hasher = DefaultHasher::new();
     for (index, row) in list.rows.iter().enumerate() {
         row.key.hash(&mut hasher);
@@ -268,6 +294,8 @@ fn own_section(entry: &Entry, input: &Input) -> Section {
         Section::Snoozed
     } else if entry.shell.is_settled() {
         Section::Settled
+    } else if entry.needs_user {
+        Section::NeedsYou
     } else if entry.shell.is_pinned() {
         Section::Pinned
     } else if input.working_shelf && entry.working && group_of(entry, input).is_none() {
@@ -299,7 +327,8 @@ fn split(
             *count += 1;
             continue;
         }
-        if section == Section::Pinned {
+        // A pinned member that needs the person must not take its group down with it.
+        if section == Section::Pinned || section == Section::NeedsYou && entry.shell.is_pinned() {
             pinned_groups.extend(group_of(&entry, input));
         }
         sections.entry(section).or_default().push(entry);
@@ -308,9 +337,11 @@ fn split(
     let (joining, active): (Vec<_>, Vec<_>) = take(Section::Active)
         .into_iter()
         .partition(|entry| group_of(entry, input).is_some_and(|id| pinned_groups.contains(&id)));
+    let mut waiting = take(Section::NeedsYou);
     let (mut pinned, mut working) = (take(Section::Pinned), take(Section::Working));
     let (mut snoozed, mut settled) = (take(Section::Snoozed), take(Section::Settled));
 
+    waiting.sort_by_key(|entry| (entry.shell.waiting_since(), entry.thread.clone()));
     // Folder rows sort by the last user message, never by a manual order key.
     let mut active: Vec<Entry> = active;
     if !list.in_folders {
@@ -347,7 +378,9 @@ fn split(
     } else {
         units(active, input, true)
     };
+    let waiting = waiting.into_iter().map(|entry| Unit { group: None, entries: vec![entry] });
     HashMap::from([
+        (Section::NeedsYou, waiting.collect()),
         (Section::Pinned, units(pinned, input, false)),
         (Section::Active, active),
         (Section::Working, units(working, input, true)),
@@ -480,6 +513,13 @@ impl Writer<'_> {
         let dragging = self.input.drag.is_some();
         for section in Section::ALL {
             let units = &sections[&section];
+            if section == Section::NeedsYou {
+                if !units.is_empty() {
+                    self.push("needs-you".into(), Kind::NeedsYou(units.len()));
+                    self.units(section, units);
+                }
+                continue;
+            }
             if section.is_shelf() {
                 let shown = units.iter().map(|unit| unit.entries.len()).sum::<usize>();
                 self.shelf(section, units, shown + hidden.get(&section).copied().unwrap_or(0));

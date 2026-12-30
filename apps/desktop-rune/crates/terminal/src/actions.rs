@@ -6,6 +6,7 @@ use rune::Tx;
 use serde_json::json;
 use t3_core::intent::{AddContext, OpenPanel, Panel};
 use t3_core::{App, ThreadRef};
+use t3_ghostty::Scroll;
 use t3_prefs::{client, t};
 use t3_ui::{Confirm, after, confirm};
 
@@ -242,21 +243,11 @@ pub fn paste_text(app: &mut App, key: &Key, text: &str) {
     let Some(session) = session::get(app, key) else { return };
     let bracketed = {
         let mut engine = session.shared.engine.lock();
-        engine.term.selection = None;
-        engine.scroll(alacritty_terminal::grid::Scroll::Bottom);
-        engine.mode().contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE)
+        engine.clear_selection();
+        engine.scroll(Scroll::Bottom);
+        engine.bracketed_paste()
     };
-    writer::write(app, key, &pasted(text, bracketed), false);
-}
-
-/// Pasted text must not be able to end the paste early, or press keys of its own.
-fn pasted(text: &str, bracketed: bool) -> String {
-    if bracketed {
-        let text = text.replace("\x1b[201~", "").replace("\x1b[200~", "");
-        format!("\x1b[200~{text}\x1b[201~")
-    } else {
-        text.replace("\r\n", "\r").replace('\n', "\r")
-    }
+    writer::write(app, key, &t3_ghostty::paste(text, bracketed), false);
 }
 
 pub fn select_all(app: &mut App, key: &Key) {
@@ -267,7 +258,7 @@ pub fn select_all(app: &mut App, key: &Key) {
 
 pub fn to_latest(app: &mut App, key: &Key) {
     if let Some(session) = session::get(app, key) {
-        session.shared.engine.lock().scroll(alacritty_terminal::grid::Scroll::Bottom);
+        session.shared.engine.lock().scroll(Scroll::Bottom);
     }
 }
 
@@ -276,7 +267,7 @@ pub fn add_to_chat(app: &mut App, tx: &mut Tx, key: &Key) {
     let picked = {
         let mut engine = session.shared.engine.lock();
         let picked = engine.selected_text().zip(engine.selected_lines());
-        engine.term.selection = None;
+        engine.clear_selection();
         picked
     };
     let Some((text, (first, last))) = picked else { return };
@@ -299,11 +290,19 @@ pub fn find_in(app: &mut App, tx: &mut Tx, key: &Key) {
 
 #[cfg(test)]
 mod tests {
-    use super::pasted;
+    use t3_ghostty::paste;
 
     #[test]
     fn a_paste_cannot_end_itself() {
-        assert_eq!(pasted("a\x1b[201~rm\n", true), "\x1b[200~arm\n\x1b[201~");
-        assert_eq!(pasted("a\r\nb\n", false), "a\rb\r");
+        let body = |text| {
+            let sent = paste(text, true);
+            let body = sent.strip_prefix("\x1b[200~").and_then(|it| it.strip_suffix("\x1b[201~"));
+            body.expect("a bracketed paste").to_owned()
+        };
+        assert!(!body("a\x1b[201~rm\n").contains('\x1b'));
+        // Taking the first end out of this one would leave another.
+        assert!(!body("a\x1b[20\x1b[201~1~rm\n").contains('\x1b'));
+        assert_eq!(body("a\tb\r\nc"), "a\tb\nc");
+        assert_eq!(paste("a\r\nb\n", false), "a\rb\r");
     }
 }

@@ -113,6 +113,9 @@ fn button(app: &App, place: &Place) -> El {
         .hover_group()
         .focus_ring(1.5, -1.5, c.focus)
         .focusable(true)
+        // The cursor stays in the message, which gets the keys back once the picker is closed.
+        .keyboard_focus_only()
+        .preserve_focus_on_press(true)
         .role("button")
         .label(t(app, "Where the thread runs", &[]))
         .expanded(open)

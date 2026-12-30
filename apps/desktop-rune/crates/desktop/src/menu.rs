@@ -4,7 +4,7 @@ use rune::{Cx, El, Key, KeyEvent, KeyFallback, Mods, Shortcut, Tx, el};
 use t3_core::intent::{ModalChanged, Navigate};
 use t3_core::{App, Command, Route, Slot};
 use t3_prefs::keys::{self, KeybindingsChanged};
-use t3_prefs::{LanguageChanged, t};
+use t3_prefs::{LanguageChanged, client, t};
 use t3_sidebar_chrome as chrome;
 use t3_store::{ShellChanged, Store};
 use t3_ui::{Menu, MenuItem, context_menu, is_open, open_menu_at};
@@ -104,7 +104,12 @@ const THREAD: &[Entry] = &[
     Run("Stop generation", "thread.stop"),
 ];
 
-const WINDOW: &[Entry] = &[Item("Minimize", "mod+m", |_, tx| tx.minimize())];
+const TASK_MANAGER: Entry = Run("Task Manager", "taskManager.open");
+const WINDOW: &[Entry] = &[Item("Minimize", "mod+m", |_, tx| tx.minimize()), TASK_MANAGER];
+
+fn visible(app: &App, entry: &Entry) -> bool {
+    !matches!(entry, Run(_, "taskManager.open")) || client::settings(app).task_manager_enabled
+}
 
 const HELP: &[Entry] = &[Item("Check for Updates...", "", updates::check_from_menu)];
 
@@ -120,13 +125,14 @@ const IN_WINDOW: [(&str, &[Entry]); 7] = [
 
 /// What macOS adds itself is left out. Rune knows the usual menus by their English names, and puts
 /// its own items and these into one only when the names match.
-const IN_MENU_BAR: [(Option<&str>, &[Entry]); 7] = [
+const IN_MENU_BAR: [(Option<&str>, &[Entry]); 8] = [
     (None, &[Item("Settings...", "mod+,", settings)]),
     (Some("File"), &THREADS),
     (Some("Edit"), &[PASTE_TEXT, Line, FIND]),
     (Some("View"), VIEW),
     (Some("Go"), GO),
     (Some("Thread"), THREAD),
+    (Some("Window"), &[TASK_MANAGER]),
     (Some("Help"), HELP),
 ];
 
@@ -239,6 +245,11 @@ pub(crate) fn register(app: &mut App) {
     app.insert(AltTap::default());
     if MAC {
         app.insert(MenuBar::default());
+        app.on::<client::ClientSettingsChanged>(|app, _, change| {
+            if change.before.task_manager_enabled != client::settings(app).task_manager_enabled {
+                follow(app);
+            }
+        });
         app.on::<LanguageChanged>(|app, _, _| follow(app));
         app.on::<KeybindingsChanged>(|app, _, _| follow(app));
         app.on::<ShellChanged>(|app, _, _| follow(app));
@@ -300,7 +311,7 @@ fn overlay(app: &App, _: &mut Cx<App>) -> El {
 }
 
 fn fill(app: &App, menu: Menu, entries: &[Entry]) -> Menu {
-    entries.iter().fold(menu, |menu, entry| match *entry {
+    entries.iter().filter(|entry| visible(app, entry)).fold(menu, |menu, entry| match *entry {
         Line => menu.separator(),
         Item(label, keys, run) => {
             let item = MenuItem::new(t(app, label, &[])).on_select(run);
@@ -340,16 +351,14 @@ pub(crate) fn install(app: &mut App) {
 /// Builds the menu bar again when something in it reads or works differently now.
 fn follow(app: &mut App) {
     let entries = IN_MENU_BAR.iter().flat_map(|(menu, entries)| {
-        entries.iter().map(move |entry| (menu.unwrap_or("App"), entry))
+        entries.iter().filter(|entry| visible(app, entry)).map(move |entry| (*menu, *entry))
     });
-    let shown: Vec<Option<Shown>> = entries.map(|(menu, entry)| show(app, menu, entry)).collect();
+    let shown: Vec<Option<Shown>> =
+        entries.clone().map(|(menu, entry)| show(app, menu.unwrap_or("App"), &entry)).collect();
     if app.get::<MenuBar>().0.as_ref().is_none_or(|before| *before == shown) {
         return;
     }
     let Some(handle) = app.handle.clone() else { return };
-    let entries = IN_MENU_BAR
-        .iter()
-        .flat_map(|(menu, entries)| entries.iter().map(move |entry| (*menu, *entry)));
     let items = entries.zip(&shown).map(|((menu, entry), shown)| {
         let item = match (entry, shown.clone()) {
             (Item(.., run), Some(shown)) => item(shown, run),
@@ -432,6 +441,28 @@ mod tests {
         let app = App::default();
         assert!(can_run(&app, "filePicker.toggle"));
         assert!(can_run(&app, "projectSearch.toggle"));
+    }
+
+    #[test]
+    fn task_manager_follows_labs_in_both_window_menus() {
+        let mut app = App::default();
+        let folder = std::env::temp_dir().join(format!("t3-menu-test-{}", std::process::id()));
+        t3_prefs::register_in(&mut app, &folder);
+        let menus = [
+            IN_MENU_BAR.iter().find(|(title, _)| *title == Some("Window")).unwrap().1,
+            IN_WINDOW.iter().find(|(title, _)| *title == "Window").unwrap().1,
+        ];
+        for enabled in [false, true, false] {
+            client::update(&mut app, &mut Tx::default(), |s| s.task_manager_enabled = enabled);
+            for menu in menus {
+                let shown = menu.iter().any(|entry| {
+                    matches!(entry, Run(_, "taskManager.open")) && visible(&app, entry)
+                });
+                assert_eq!(shown, enabled);
+            }
+        }
+        t3_prefs::flush(&app);
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]

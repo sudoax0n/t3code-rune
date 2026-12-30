@@ -102,6 +102,7 @@ fn run(app: &mut App, tx: &mut Tx, key: &str, thread: &ThreadRef, press: &Press)
 /// Opens a link in a message: a file where the person prefers, anything else as a link in a reply.
 pub(crate) fn follow(app: &mut App, tx: &mut Tx, thread: &ThreadRef, url: &str) {
     match crate::text::file_link(url) {
+        Some((path, _)) if t3_markdown::open_video(app, tx, thread, &path) => {}
         Some((path, line)) => {
             let owner = thread.clone();
             let press = Press::File(path.clone(), line);

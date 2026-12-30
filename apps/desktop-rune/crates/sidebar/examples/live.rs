@@ -167,39 +167,24 @@ fn main() -> Result<(), Error> {
     rest(&mut rt);
     println!("next opens the one below: {}", rt.state.route == Route::Thread(before[4].clone()));
     rt.update(|app, tx| {
-        app.run_command("thread.jump.2", tx);
+        app.run_command("thread.next", tx);
     });
     rt.update(t3_sidebar_chrome::go_back);
     rest(&mut rt);
     println!("back returns to it: {}", rt.state.route == Route::Thread(before[4].clone()));
 
-    // The full window has tab shortcuts on the same digits.
-    t3_prefs::keys::when(&mut rt.state, "threadTabs", |_, _| true);
-    let mods = rune::Mods { cmd: true, ctrl: !cfg!(target_os = "macos"), ..rune::Mods::NONE };
-    let key = move || rune::KeyEvent { key: rune::Key::Command('1'), mods };
-    rt.set_wall_time(rt.wall_time());
-    rt.update(move |app, tx| {
-        app.emit(tx, mods);
-        assert_eq!(t3_prefs::keys::command_for(app, &key(), tx).as_deref(), Some("tabs.jump.1"));
-    });
-    rt.advance_wall_time(Duration::from_millis(200));
-    rt.update(move |app, tx| {
-        assert_eq!(t3_prefs::keys::command_for(app, &key(), tx).as_deref(), Some("thread.jump.1"));
-        app.emit(tx, rune::Mods::NONE);
-        assert_eq!(t3_prefs::keys::command_for(app, &key(), tx).as_deref(), Some("tabs.jump.1"));
-    });
     let target = before[0].clone();
     rt.update(move |app, tx| {
         let draft = t3_composer::new_thread(app, tx, &target.environment, &project);
         t3_composer::set_text(app, tx, &draft, "Check the first draft");
         app.emit(tx, Navigate(Route::Thread(target.clone())));
-        app.run_command("thread.jump.1", tx);
+        app.run_command("thread.previous", tx);
         assert_eq!(t3_composer::current(app), Some(draft.clone()));
         app.run_command("thread.next", tx);
         assert_eq!(app.route, Route::Thread(target.clone()));
         app.run_command("thread.previous", tx);
         assert_eq!(t3_composer::current(app), Some(draft.clone()));
-        app.run_command("thread.jump.2", tx);
+        app.run_command("thread.next", tx);
         assert_eq!(app.route, Route::Thread(target));
         t3_composer::discard_unsent(app, tx, &draft);
     });

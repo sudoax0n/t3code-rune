@@ -1,32 +1,34 @@
 //! One terminal on screen: its cells, cursor, scrollbar and find bar.
 
-use std::ops::Range;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
-use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::Line;
-use alacritty_terminal::term::TermMode;
 use rune::{
-    Cursor, Cx, Drag, El, Family, ImePurpose, KeyEvent, Phase, PointerButton, PointerEvent,
+    Cursor, Cx, Drag, El, Family, ImePurpose, KeyEvent, Phase, Pixels, PointerButton, PointerEvent,
     TextStyle, Tx, WheelEvent, el, grid, row, text, text_input,
 };
 use t3_core::App;
+use t3_ghostty::{Image, MouseButton, MousePlace, Pointer, Scroll, Scrollbar};
 use t3_prefs::{client, keys, t};
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, MenuItem, context_menu, font};
 
-use crate::emulator::Size;
-use crate::hover::Target;
+use crate::emulator::{Engine, Size};
+use crate::hover::{Cells, Target};
 use crate::rows::{Marks, Metrics};
 use crate::session::{self, Key};
 use crate::state::Terminals;
 use crate::{actions, find, input as keyboard, pointer};
 
-const PADDING: f32 = 6.0;
+/// Around the cells. The text starts under the first tab's icon.
+const PAD_X: f32 = 14.0;
+const PAD_Y: f32 = 6.0;
 const SAMPLE: usize = 100;
+/// How much of a split's other panes fades into the background.
+const ASIDE: f32 = 0.4;
 /// The web terminal's row height for a font size.
 const LINE_HEIGHT: f32 = 1.35;
 
-type HoverLink = (Vec<(Line, Range<usize>)>, Target);
+type HoverLink = (Cells, Target);
 
 /// What the pane remembers between events.
 #[derive(Default)]
@@ -40,11 +42,10 @@ pub struct PaneState {
     pub cell: [f32; 2],
     /// Scrolling not yet worth a whole row.
     pub wheel: f32,
-    /// The cell last told to a program that follows the mouse, and the button held there.
-    pub reported: Option<(usize, usize)>,
-    pub held: Option<u32>,
-    /// The cell under the pointer.
-    pub over: Option<(usize, usize)>,
+    /// The button a program was told is held.
+    pub held: Option<MouseButton>,
+    /// Where the pointer is.
+    pub over: Option<(f32, f32)>,
     /// The press began on this link.
     pub pressed: Option<Target>,
     pub link: Option<HoverLink>,
@@ -53,17 +54,45 @@ pub struct PaneState {
 }
 
 impl PaneState {
-    /// The cell under a point of the pane, and whether the point is in its right half.
-    pub fn cell_at(&self, x: f32, y: f32, size: Size) -> ((usize, usize), bool) {
+    /// The column and visible row under a point of the pane, or the nearest ones.
+    pub fn cell_at(&self, x: f32, y: f32, size: Size) -> (usize, usize) {
         let [w, h] = self.cell;
         if w <= 0.0 || h <= 0.0 {
-            return ((0, 0), false);
+            return (0, 0);
         }
-        let col = ((x - PADDING) / w).max(0.0);
-        let row = ((y - PADDING) / h).max(0.0);
-        let past = col >= size.cols as f32;
-        let place = ((col as usize).min(size.cols - 1), (row as usize).min(size.rows - 1));
-        (place, past || col.fract() >= 0.5)
+        let (col, row) = ((x - PAD_X) / w, (y - PAD_Y) / h);
+        ((col.max(0.0) as usize).min(size.cols - 1), (row.max(0.0) as usize).min(size.rows - 1))
+    }
+
+    /// Where a point is from the first cell's corner, in device pixels.
+    fn device(&self, x: f32, y: f32, engine: &Engine) -> [f32; 2] {
+        let (w, h) = engine.cell();
+        let scale = |points: f32, cell: u16, size: f32| points * f32::from(cell) / size.max(1.0);
+        [scale(x - PAD_X, w, self.cell[0]), scale(y - PAD_Y, h, self.cell[1])]
+    }
+
+    pub fn pointer(&self, x: f32, y: f32, engine: &Engine) -> Pointer {
+        let size = engine.size();
+        let ((column, row), [x, y]) = (self.cell_at(x, y, size), self.device(x, y, engine));
+        let (width, height) = engine.cell();
+        Pointer {
+            column: column as u16,
+            row: row as u16,
+            x: x.into(),
+            y: y.into(),
+            cell_width: width.into(),
+            height: u32::from(height) * size.rows as u32,
+        }
+    }
+
+    pub fn mouse_place(&self, x: f32, y: f32, engine: &Engine) -> MousePlace {
+        let ([x, y], size, (w, h)) = (self.device(x, y, engine), engine.size(), engine.cell());
+        // A drag may leave the pane. The program hears of the nearest cell.
+        let within = |at: f32, cells: usize, cell: u16| {
+            at.clamp(0.0, (cells * usize::from(cell)).saturating_sub(1) as f32)
+        };
+        let (x, y) = (within(x, size.cols, w), within(y, size.rows, h));
+        MousePlace { x, y, cell: (w.into(), h.into()) }
     }
 
     /// How many rows above (negative) or below the pane a point is.
@@ -75,6 +104,37 @@ impl PaneState {
             ((y - self.area[1]) / h).ceil().max(0.0) as i32
         }
     }
+}
+
+/// The pictures on screen, by id and generation.
+pub type Pictures = HashMap<(u32, u64), Option<([u32; 2], Pixels)>>;
+
+/// Takes over those that are new and lets go of those that are gone.
+fn follow_pictures(pictures: &mut Pictures, engine: &Engine) -> Vec<Image> {
+    let images = engine.images();
+    pictures.retain(|known, _| images.iter().any(|it| (it.id, it.generation) == *known));
+    for image in &images {
+        pictures.entry((image.id, image.generation)).or_insert_with(|| {
+            let bitmap = engine.bitmap(image.id)?;
+            let size = [bitmap.width, bitmap.height];
+            Some((size, Pixels::from_rgba(bitmap.width, bitmap.height, bitmap.rgba)))
+        });
+    }
+    images
+}
+
+/// `px` is one device pixel.
+fn draw_picture(image: &Image, pictures: &Pictures, px: f32) -> Option<El> {
+    let (size, pixels) = pictures.get(&(image.id, image.generation))?.as_ref()?;
+    let [left, top, width, height] = image.place.map(|side| side as f32 * px);
+    let [x, y, w, h] = image.part.map(|side| side as f32);
+    // The whole picture, so large that the part to show fills the box around it.
+    let (across, down) = (width / w.max(1.0), height / h.max(1.0));
+    let whole = el()
+        .absolute(-x * across, -y * down)
+        .size(size[0] as f32 * across, size[1] as f32 * down)
+        .pixels(pixels);
+    Some(el().absolute(left, top).size(width, height).clip_rounded(0.0).child(whole))
 }
 
 /// The font as picked in settings, with nothing that joins characters.
@@ -134,19 +194,20 @@ fn fit(app: &mut App, tx: &Tx, key: &Key) {
     let Some(session) = session::get_mut(app, key) else { return };
     let [w, h] = session.pane.area;
     // A drawer sliding shut passes through every height. The shell need not hear of it.
-    if w < 2.0 * PADDING + 2.0 * metrics.w || h < 2.0 * PADDING + metrics.h {
+    if w < 2.0 * PAD_X + 2.0 * metrics.w || h < 2.0 * PAD_Y + metrics.h {
         return;
     }
     session.pane.cell = [metrics.w, metrics.h];
     let size = Size {
-        cols: ((w - 2.0 * PADDING) / metrics.w + 0.01) as usize,
-        rows: ((h - 2.0 * PADDING) / metrics.h + 0.01) as usize,
+        cols: ((w - 2.0 * PAD_X) / metrics.w + 0.01) as usize,
+        rows: ((h - 2.0 * PAD_Y) / metrics.h + 0.01) as usize,
     };
     let device = |points: f32| (points / metrics.px).round() as u16;
     session::fit(app, key, size, (device(metrics.w), device(metrics.h)));
 }
 
-pub fn view(app: &App, cx: &mut Cx<App>, key: &Key) -> El {
+/// `aside` is for a pane next to the one the keyboard is in.
+pub fn view(app: &App, cx: &mut Cx<App>, key: &Key, aside: bool) -> El {
     let element = key.element();
     let base = el().key(element.clone()).grow(1.0).min_w(0.0).min_h(0.0).clip_rounded(0.0);
     let base = base
@@ -176,41 +237,48 @@ pub fn view(app: &App, cx: &mut Cx<App>, key: &Key) -> El {
     session.shared.dirty.store(false, Ordering::Release);
     let pane = &session.pane;
     let searching = app.get::<Terminals>().find.as_ref().filter(|find| find.key == *key);
-    let (frame, mode) = {
-        let engine = session.shared.engine.lock();
-        let history = engine.term.history_size();
-        let top = -(engine.offset() as i32);
-        let shown = top..top + engine.term.screen_lines() as i32;
-        let mut found = Vec::new();
-        let mut current = None;
-        if let Some(find) = searching {
-            for (index, (start, end)) in find::marks(find, history).enumerate() {
-                if start.line.0 < shown.end && end.line.0 >= shown.start {
-                    found.push((start, end));
-                    if index == find.current {
-                        current = Some((start, end));
-                    }
-                }
-            }
+    let (frame, images, bar, mouse, found) = {
+        let mut engine = session.shared.engine.lock();
+        if let Some(report) = engine.set_theme(session::theme(app))
+            && let Some(handle) = &app.handle
+        {
+            let key = key.clone();
+            handle.update(move |app: &mut App, _| session::answer(app, &key, report));
         }
+        let matches = searching.map(|_| engine.matches()).unwrap_or_default();
         let marks = Marks {
             focused: pane.focused && cx.window_focused(),
-            found: &found,
-            current,
-            link: pane.link.as_ref().map_or(&[], |(ranges, _)| ranges),
+            found: &matches,
+            link: pane.link.as_ref().map_or(&[], |(cells, _)| cells),
         };
-        (session.rows.borrow_mut().frame(&engine, metrics, &marks), engine.mode())
+        let frame = session.rows.borrow_mut().frame(&mut engine, metrics, &marks);
+        let images = follow_pictures(&mut session.pictures.borrow_mut(), &engine);
+        (frame, images, engine.scrollbar(), engine.mouse(), engine.found())
     };
 
+    let pictures = |under: bool| {
+        let pictures = session.pictures.borrow();
+        let images = images.iter().filter(|image| image.under_text == under);
+        let drawn: Vec<El> =
+            images.filter_map(|image| draw_picture(image, &pictures, metrics.px)).collect();
+        let key = if under { "under" } else { "over" };
+        // The same box as the cells, which nothing may reach out of.
+        (!drawn.is_empty()).then(|| {
+            el().key(format!("{element}:{key}"))
+                .pin(Some(PAD_X), Some(PAD_Y), Some(PAD_X), Some(PAD_Y))
+                .clip_rounded(0.0)
+                .children(drawn)
+        })
+    };
     let mut cells = grid(frame.cols, metrics.w, metrics.h, frame.rows)
         .key(format!("{element}:cells"))
-        .absolute(PADDING, PADDING);
+        .absolute(PAD_X, PAD_Y);
     if let Some((col, row)) = frame.caret {
         cells = cells.grid_caret(col, row);
     }
-    let caret = frame.caret.map(|(col, row)| {
-        [PADDING + f32::from(col) * metrics.w, PADDING + f32::from(row) * metrics.h]
-    });
+    let caret = frame
+        .caret
+        .map(|(col, row)| [PAD_X + f32::from(col) * metrics.w, PAD_Y + f32::from(row) * metrics.h]);
     let composing = caret.filter(|_| pane.focused).map(|[x, y]| {
         let caret = el()
             .key(format!("{element}:caret"))
@@ -224,24 +292,32 @@ pub fn view(app: &App, cx: &mut Cx<App>, key: &Key) -> El {
         }
         let composing = text(pane.composing.clone()).font(metrics.style).color(app.colors.text);
         let line = el().absolute(0.0, metrics.h - 1.0).w_full().h(1.0).fill(app.colors.text);
-        caret.fill(app.colors.terminal).child(composing).child(line)
+        caret.fill(frame.background).child(composing).child(line)
     });
     let flash = pane.flash.then(|| {
         el().key(format!("{element}:bell"))
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .border(1.0, app.colors.accent)
     });
-    let bar = scrollbar(app, key, frame.history, frame.offset, pane.area[1], metrics.h);
+    let veil = aside.then(|| {
+        el().key(format!("{element}:aside"))
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(frame.background.alpha(ASIDE))
+    });
+    let bar = scrollbar(app, key, bar, pane.area[1]);
     let area = base
+        .fill(frame.background)
         .hover_group()
         .cursor(if pane.link.is_some() { Cursor::Pointer } else { Cursor::Text })
+        .children(pictures(true))
         .child(cells)
+        .children(pictures(false))
         .children(composing)
         .children(flash)
+        .children(veil)
         .children(bar)
-        .children(searching.map(|find| find_bar(app, find)));
+        .children(searching.map(|_| find_bar(app, found)));
     // A program that takes the mouse gets the right button too.
-    let mouse = mode.intersects(TermMode::MOUSE_MODE);
     let area = handlers(area, key, mouse);
     if mouse { area } else { menu(app, area, key) }
 }
@@ -333,34 +409,28 @@ fn menu(app: &App, area: El, key: &Key) -> El {
     })
 }
 
-fn scrollbar(
-    app: &App,
-    key: &Key,
-    history: usize,
-    offset: usize,
-    height: f32,
-    row_height: f32,
-) -> Option<El> {
+fn scrollbar(app: &App, key: &Key, bar: Scrollbar, height: f32) -> Option<El> {
+    let history = bar.total.saturating_sub(bar.rows);
     if history == 0 || height <= 0.0 {
         return None;
     }
-    let rows = (height - 2.0 * PADDING) / row_height;
     let track = height - 4.0;
-    let thumb = (track * rows / (rows + history as f32)).clamp(24.0_f32.min(track), track);
+    let shown = bar.rows as f32 / bar.total as f32;
+    let thumb = (track * shown).clamp(24.0_f32.min(track), track);
     let travel = track - thumb;
-    let top = 2.0 + travel * (1.0 - offset as f32 / history as f32);
+    let top = 2.0 + travel * bar.offset as f32 / history as f32;
     let element = key.element();
     let key = key.clone();
     let drag = move |app: &mut App, drag: &mut Drag, _: &mut Tx| {
         let Some(session) = session::get(app, &key) else { return };
         let mut engine = session.shared.engine.lock();
+        let bar = engine.scrollbar();
         if drag.phase == Phase::Down {
-            drag.data = engine.offset() as f32;
+            drag.data = bar.offset as f32;
         }
-        let history = engine.term.history_size() as f32;
-        let target = drag.data - drag.dy / travel.max(1.0) * history;
-        let step = target.round() as i32 - engine.offset() as i32;
-        engine.scroll(Scroll::Delta(step));
+        let history = bar.total.saturating_sub(bar.rows) as f32;
+        let row = drag.data + drag.dy / travel.max(1.0) * history;
+        engine.scroll(Scroll::To(row.round().max(0.0) as usize));
     };
     let thumb = el().absolute(3.0, 0.0).w(4.0).h(thumb).radius(2.0).fill(app.colors.text_faint);
     Some(
@@ -370,17 +440,16 @@ fn scrollbar(
             .h(track - travel)
             .hit()
             .cursor(Cursor::Default)
-            .group_opacity(if offset > 0 { 0.6 } else { 0.0 }, 0.6)
+            .group_opacity(if bar.offset < history { 0.6 } else { 0.0 }, 0.6)
             .on_drag(drag)
             .child(thumb),
     )
 }
 
-fn find_bar(app: &App, find: &find::Find) -> El {
+fn find_bar(app: &App, (count, current): (usize, Option<usize>)) -> El {
     let c = &app.colors;
-    let count = find.matches.len();
     let nothing = count == 0 && !app.get::<Terminals>().query.text.is_empty();
-    let place = if count == 0 { 0 } else { find.current + 1 };
+    let place = current.map_or(0, |current| current + 1);
     let button = |icon, label: &str, press: fn(&mut App, &mut Tx)| {
         Button::icon(icon, t(app, label, &[]))
             .key(format!("terminal-find-{label}"))
@@ -398,7 +467,7 @@ fn find_bar(app: &App, find: &find::Find) -> El {
         .caret_color(c.text)
         .single_line()
         .on_edit(|app: &mut App| &mut app.get_mut::<Terminals>().query)
-        .on_input_change(|app: &mut App, _: &mut Tx| find::search(app, false))
+        .on_input_change(|app: &mut App, _: &mut Tx| find::search(app))
         .w_full();
     row()
         .key("terminal-find")

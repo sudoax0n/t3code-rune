@@ -3,7 +3,9 @@
 use rune::{Cx, El, Mods, PointerButton, Tx, el};
 use rune_kit::{ImageZoom, Preview};
 use serde_json::json;
-use t3_core::intent::{Navigate, OpenPanel, OpenPicture, Panel, PanelRevision};
+use t3_core::intent::{
+    Navigate, OpenPanel, OpenPicture, OpenVideo, Panel, PanelRevision, PictureSource,
+};
 use t3_core::{App, Route, ThreadRef};
 use t3_prefs::client::BrowserLinkTarget;
 use t3_prefs::client::settings;
@@ -38,6 +40,9 @@ pub fn follow(app: &mut App, tx: &mut Tx, look: &std::rc::Rc<Look>, href: &str) 
     let target = links::target(href);
     if let Target::File(file) | Target::NamedFile(file) = &target {
         let Some(thread) = look.thread.as_ref() else { return };
+        if open_video(app, tx, thread, &file.path) {
+            return;
+        }
         let look = look.clone();
         let path = file.path.clone();
         return crate::with_workspace_file(app, tx, thread, &path, move |app, tx| {
@@ -70,6 +75,22 @@ fn dispatch(app: &mut App, tx: &mut Tx, look: &Look, target: Target) {
     }
 }
 
+/// Plays a video file over the window, wherever it is on the thread's machine. False leaves the
+/// click to whoever asked: the path is not a video, or a modifier or the middle button was held.
+pub fn open_video(app: &mut App, tx: &mut Tx, thread: &ThreadRef, path: &str) -> bool {
+    if external_click(tx) || !links::is_video(path) {
+        return false;
+    }
+    let Some(root) = root(app, Some(thread)) else { return false };
+    let full = paths::join(&root, path);
+    if !paths::is_absolute(&full) {
+        return false;
+    }
+    let from = PictureSource::Host { path: full, relative: !paths::is_absolute(path) };
+    app.emit(tx, OpenVideo { thread: Some(thread.clone()), from });
+    true
+}
+
 fn external_click(tx: &Tx) -> bool {
     tx.mods() != Mods::NONE || tx.button() == PointerButton::Middle
 }
@@ -86,6 +107,12 @@ pub fn open_thread(app: &mut App, tx: &mut Tx, source: Option<&ThreadRef>, targe
 
 pub fn web(app: &mut App, tx: &mut Tx, thread: Option<&ThreadRef>, url: &str) {
     PanelRevision::advance(app);
+    let is_reachable =
+        thread.is_none_or(|thread| !t3_port_forward::needs_forward(app, &thread.environment, url));
+    if links::is_video_file(url) && is_reachable && !external_click(tx) {
+        let from = PictureSource::Direct(url.to_owned());
+        return app.emit(tx, OpenVideo { thread: thread.cloned(), from });
+    }
     let Some(thread) = thread else {
         if tx.mods() == rune::Mods::NONE
             && tx.button() != rune::PointerButton::Middle

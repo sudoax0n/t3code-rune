@@ -629,6 +629,28 @@ mod tests {
     }
 
     #[test]
+    fn a_threads_tools_appear_where_they_stay() {
+        const DETAILS: &str = "threadPanel.toggle";
+        // The live timeline's clock can turn the change into one without motion.
+        let mut rt = start_with((1440.0, 860.0), |app| {
+            app.fill(Slot::Timeline, |_, _| el());
+            setup(app);
+        });
+        let thread = open(&rt);
+        command(&mut rt, "tabs.new");
+        frames(&mut rt);
+        assert!(rt.find(DETAILS).is_none());
+        rt.click(&tab(&thread));
+        let mut shown = Vec::new();
+        for _ in 0..40 {
+            rt.frame(0.016);
+            shown.extend(rt.presented(DETAILS).map(|(rect, _)| rect[0]));
+        }
+        let rest = *shown.last().expect("a thread has tools");
+        assert!(shown.iter().all(|x| (x - rest).abs() < 8.0), "{shown:?}");
+    }
+
+    #[test]
     fn the_halves_share_one_panel() {
         let mut rt = start();
         let left = open(&rt);

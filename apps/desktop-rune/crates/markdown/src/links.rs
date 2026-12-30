@@ -337,6 +337,11 @@ pub fn is_video(source: &str) -> bool {
     [".mp4", ".webm", ".mov", ".m4v", ".mkv"].iter().any(|ending| path.ends_with(ending))
 }
 
+/// Whether a web address leads to a video itself, not to a code host's page about one.
+pub fn is_video_file(url: &str) -> bool {
+    is_video(url) && !(web_host(url).and_then(code_host).is_some() && url.contains("/blob/"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

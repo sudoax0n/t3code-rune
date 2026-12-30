@@ -2,7 +2,9 @@
 //! the later one wins. A server sends its own list; these serve until one is connected.
 
 /// Keys, command, condition.
-pub const DEFAULTS: &[(&str, &str, &str)] = &[
+type Rule = (&'static str, &'static str, &'static str);
+
+pub const DEFAULTS: &[Rule] = &[
     ("mod+b", "sidebar.toggle", ""),
     ("f6", "workspace.focusNext", ""),
     ("shift+f6", "workspace.focusPrevious", ""),
@@ -95,15 +97,6 @@ pub const DEFAULTS: &[(&str, &str, &str)] = &[
     ("mod+shift+s", "thread.settle", "!terminalFocus"),
     ("mod+shift+p", "thread.pin", "!terminalFocus"),
     ("mod+z", "thread.undo", "!terminalFocus && !editableFocus"),
-    ("mod+1", "thread.jump.1", "!modelPickerOpen && isDesktop"),
-    ("mod+2", "thread.jump.2", "!modelPickerOpen && isDesktop"),
-    ("mod+3", "thread.jump.3", "!modelPickerOpen && isDesktop"),
-    ("mod+4", "thread.jump.4", "!modelPickerOpen && isDesktop"),
-    ("mod+5", "thread.jump.5", "!modelPickerOpen && isDesktop"),
-    ("mod+6", "thread.jump.6", "!modelPickerOpen && isDesktop"),
-    ("mod+7", "thread.jump.7", "!modelPickerOpen && isDesktop"),
-    ("mod+8", "thread.jump.8", "!modelPickerOpen && isDesktop"),
-    ("mod+9", "thread.jump.9", "!modelPickerOpen && isDesktop"),
     ("mod+1", "modelPicker.jump.1", "modelPickerOpen && isDesktop"),
     ("mod+2", "modelPicker.jump.2", "modelPickerOpen && isDesktop"),
     ("mod+3", "modelPicker.jump.3", "modelPickerOpen && isDesktop"),
@@ -124,17 +117,36 @@ pub const DEFAULTS: &[(&str, &str, &str)] = &[
     ("mod+alt+4", "usage.period.quarter", "usagePageOpen && isMac"),
 ];
 
+/// Defaults that take a key the shell needs where Mod is Control, and what this app has instead:
+/// Control+D ends input, Control+W deletes a word, Control+N and Control+O are the line editor's.
+/// The new keys are the ones terminals on those systems use.
+pub const IN_SHELLS: &[(Rule, &[(&str, &str)])] = &[
+    (
+        ("mod+d", "terminal.split", "terminalFocus"),
+        &[("mod+d", "terminalFocus && isMac"), ("ctrl+shift+o", "terminalFocus && !isMac")],
+    ),
+    (
+        ("mod+n", "terminal.new", "terminalFocus"),
+        &[("mod+n", "terminalFocus && isMac"), ("ctrl+shift+n", "terminalFocus && !isMac")],
+    ),
+    (
+        ("mod+w", "terminal.close", "terminalFocus"),
+        &[("mod+w", "terminalFocus && isMac"), ("ctrl+shift+w", "terminalFocus && !isMac")],
+    ),
+    (("mod+o", "editor.openFavorite", ""), &[("mod+o", "isMac || !terminalFocus")]),
+];
+
 /// Commands only this app has. A server never lists them, and a rule it does list for the same keys
 /// wins.
-pub const RUNE: &[(&str, &str, &str)] = &[("mod+shift+i", "thread.nextWaiting", "")];
+pub const RUNE: &[Rule] = &[("mod+shift+i", "thread.nextWaiting", "")];
 
 /// For the tabs above the conversation, which only this app has. They count in the main
 /// window, after server defaults but before assigned recent-thread shortcuts.
-pub const TABS: &[(&str, &str, &str)] = &[
+pub const TABS: &[Rule] = &[
     ("mod+t", "tabs.new", "threadTabs && (isMac || !terminalFocus) && !rightPanelFocus"),
     ("mod+shift+t", "tabs.newIn", "threadTabs && !rightPanelFocus"),
     ("mod+w", "tabs.close", "threadTabs && !terminalFocus && !rightPanelFocus"),
-    ("mod+shift+w", "tabs.reopen", "threadTabs"),
+    ("mod+shift+w", "tabs.reopen", "threadTabs && (isMac || !terminalFocus)"),
     ("ctrl+tab", "tabs.next", "threadTabs"),
     ("ctrl+shift+tab", "tabs.previous", "threadTabs"),
     ("mod+\\", "tabs.split", "threadTabs && !terminalFocus"),
@@ -146,13 +158,13 @@ pub const TABS: &[(&str, &str, &str)] = &[
     ("mod+alt+shift+arrowleft", "tabs.moveLeft", "threadTabs"),
     ("mod+alt+shift+arrowright", "tabs.moveRight", "threadTabs"),
     ("mod+alt+p", "tabs.pin", "threadTabs && !terminalFocus"),
-    ("mod+1", "tabs.jump.1", "threadTabs && !sidebarJumpHints && !modelPickerOpen"),
-    ("mod+2", "tabs.jump.2", "threadTabs && !sidebarJumpHints && !modelPickerOpen"),
-    ("mod+3", "tabs.jump.3", "threadTabs && !sidebarJumpHints && !modelPickerOpen"),
-    ("mod+4", "tabs.jump.4", "threadTabs && !sidebarJumpHints && !modelPickerOpen"),
-    ("mod+5", "tabs.jump.5", "threadTabs && !sidebarJumpHints && !modelPickerOpen"),
-    ("mod+6", "tabs.jump.6", "threadTabs && !sidebarJumpHints && !modelPickerOpen"),
-    ("mod+7", "tabs.jump.7", "threadTabs && !sidebarJumpHints && !modelPickerOpen"),
-    ("mod+8", "tabs.jump.8", "threadTabs && !sidebarJumpHints && !modelPickerOpen"),
-    ("mod+9", "tabs.jump.9", "threadTabs && !sidebarJumpHints && !modelPickerOpen"),
+    ("mod+1", "tabs.jump.1", "threadTabs && !modelPickerOpen && (isMac || !terminalFocus)"),
+    ("mod+2", "tabs.jump.2", "threadTabs && !modelPickerOpen && (isMac || !terminalFocus)"),
+    ("mod+3", "tabs.jump.3", "threadTabs && !modelPickerOpen && (isMac || !terminalFocus)"),
+    ("mod+4", "tabs.jump.4", "threadTabs && !modelPickerOpen && (isMac || !terminalFocus)"),
+    ("mod+5", "tabs.jump.5", "threadTabs && !modelPickerOpen && (isMac || !terminalFocus)"),
+    ("mod+6", "tabs.jump.6", "threadTabs && !modelPickerOpen && (isMac || !terminalFocus)"),
+    ("mod+7", "tabs.jump.7", "threadTabs && !modelPickerOpen && (isMac || !terminalFocus)"),
+    ("mod+8", "tabs.jump.8", "threadTabs && !modelPickerOpen && (isMac || !terminalFocus)"),
+    ("mod+9", "tabs.jump.9", "threadTabs && !modelPickerOpen && (isMac || !terminalFocus)"),
 ];

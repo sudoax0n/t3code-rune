@@ -119,16 +119,18 @@ impl Source {
             }
             Place::Url(_) => url,
         };
-        let mut text = String::new();
-        response
-            .into_body()
-            .into_reader()
-            .take(MAX_TEXT)
-            .read_to_string(&mut text)
-            .map_err(|error| error.to_string())?;
-        let manifest = parse_electron_yaml(&text).map_err(|error| error.to_string())?;
+        let manifest = read_manifest(response)?;
         Ok(Release { url, manifest })
     }
+}
+
+fn read_manifest(
+    response: ureq::http::Response<ureq::Body>,
+) -> Result<ElectronYamlManifest, String> {
+    let mut text = String::new();
+    let body = response.into_body().into_reader();
+    body.take(MAX_TEXT).read_to_string(&mut text).map_err(|error| error.to_string())?;
+    parse_electron_yaml(&text).map_err(|error| error.to_string())
 }
 
 fn github_body(reader: impl Read, tag: &str) -> Option<String> {
@@ -188,6 +190,23 @@ pub(super) struct Release {
 impl Release {
     pub fn is_newer_than(&self, current: &str) -> bool {
         compare(&self.manifest.version, current) == Ordering::Greater
+    }
+
+    /// The file that turns the installed `current` into this version. Releases get one for each of
+    /// the few versions before them, listed apart because they are made once a release is out.
+    pub fn patch(&self, kind: Kind, current: &str) -> Option<ElectronFileEntry> {
+        if !matches!(kind, Kind::Mac | Kind::Deb) {
+            return None;
+        }
+        let package = self.file(kind)?;
+        let (name, _) = package.url.rsplit_once('.')?;
+        let list = format!("{}-patches.yml", self.url.strip_suffix(".yml")?);
+        let list = request(&list, Duration::from_secs(30)).and_then(read_manifest).ok()?;
+        let wanted = format!("{name}.from-{current}.patch");
+        if list.version != self.manifest.version || list.sha512.as_ref() != Some(&package.sha512) {
+            return None;
+        }
+        list.files.into_iter().find(|file| file.url == wanted)
     }
 
     /// The file for this kind of install and this processor.
