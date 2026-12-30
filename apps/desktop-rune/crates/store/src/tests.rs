@@ -128,6 +128,73 @@ fn patches_change_only_what_they_name() {
 }
 
 #[test]
+fn a_held_list_asks_only_for_what_changed() {
+    let mut shell = Shell::default();
+    let after = |shell: &mut Shell, build| shell.subscribe_payload(build)["afterSequence"].clone();
+    assert!(after(&mut shell, Some("1 5")).is_null());
+    for event in [empty_snapshot(), project_updated(), thread_updated()] {
+        apply(&mut shell, event);
+    }
+    shell.set_stale();
+    let ask = shell.subscribe_payload(Some("1 5"));
+    assert_eq!(
+        (&ask["afterSequence"], &ask["eventLogId"]),
+        (&json!(2), &json!("f4d8f026e9de7a41"))
+    );
+    apply(&mut shell, patched(4, json!({"title":"Renamed"})));
+    assert!(shell.is_stale(), "more may be on its way");
+    apply(&mut shell, json!({"kind":"synchronized","throughSequence":9}));
+    assert!(shell.synchronized && !shell.is_stale());
+    assert_eq!((shell.sequence(), &*shell.thread("t1").unwrap().title), (9, "Renamed"));
+
+    // Another build may have changed rows without a word, and an unknown one may have too.
+    assert!(after(&mut shell, Some("1 6")).is_null());
+    assert!(after(&mut shell, None).is_null());
+    assert_eq!(after(&mut shell, Some("1 5")), 9);
+    shell.forget_origin();
+    assert!(after(&mut shell, Some("1 5")).is_null());
+}
+
+#[test]
+fn replacing_a_live_subscription_waits_for_the_new_marker() {
+    let mut shell = Shell::default();
+    shell.subscribe_payload(Some("1 5"));
+    apply(&mut shell, empty_snapshot());
+    apply(&mut shell, json!({"kind":"synchronized"}));
+    assert!(shell.is_synchronized());
+
+    // A second connection to the same machine can replace the first without a disconnect.
+    shell.subscribe_payload(Some("1 5"));
+    apply(&mut shell, thread_updated());
+    assert!(shell.is_stale());
+    apply(&mut shell, json!({"kind":"synchronized","throughSequence":2}));
+    assert!(shell.is_synchronized() && !shell.is_stale());
+}
+
+#[test]
+fn a_resumed_list_preserves_server_discovered_folders() {
+    let mut shell = Shell::default();
+    shell.subscribe_payload(Some("1 5"));
+    apply(&mut shell, empty_snapshot());
+    let mut project = project_updated();
+    project["project"]["trackedFolders"] = json!([{
+        "path":"/work/demo/lib", "name":"lib", "discovered":true
+    }]);
+    apply(&mut shell, project);
+    let bytes = serde_json::to_vec(&shell.to_saved()).unwrap();
+    let saved: crate::shell::SavedShell = serde_json::from_slice(&bytes).unwrap();
+    let mut restored = Shell::default();
+    let origin = saved.origin();
+    restored.restore(saved.into_event(), origin);
+    assert_eq!(restored.subscribe_payload(Some("1 5"))["afterSequence"], 1);
+    apply(&mut restored, json!({"kind":"synchronized"}));
+    let folders = &restored.project("p1").unwrap().tracked_folders;
+    assert!(folders[0].discovered);
+    let change = ProjectChange { tracked_folders: Some(folders.clone()), ..Default::default() };
+    assert!(json!(change)["trackedFolders"][0].get("discovered").is_none());
+}
+
+#[test]
 fn a_repository_found_late_survives_the_next_update() {
     let mut shell = demo();
     let mut found = project_updated()["project"].clone();
