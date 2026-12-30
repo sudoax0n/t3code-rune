@@ -10,7 +10,7 @@ use rune_kit::diff::{
     Annotation, DiffMode, DiffState, EXPAND_STEP, Expand, FileDiff, FileStatus, LineRange, LineRef,
     Side,
 };
-use t3_core::{App, ThreadRef};
+use t3_core::{App, ThreadRef, WindowKey};
 use t3_prefs::{client, client::DiffLayout, ui_state};
 
 use crate::find::Find;
@@ -30,6 +30,8 @@ const KEPT: usize = 3;
 #[derive(Default)]
 pub struct Diffs {
     panels: HashMap<ThreadRef, Panel>,
+    /// A window can show another chat's diff, even while that chat has its own window.
+    shown: HashMap<Option<WindowKey>, ThreadRef>,
     closings: u64,
     /// Until the app closes, these win over the settings of the same name.
     pub wrap: Option<bool>,
@@ -45,12 +47,24 @@ impl Diffs {
         self.panels.entry(thread.clone()).or_default()
     }
 
-    /// Nobody looks at the panel any more. Only the last few closed ones keep their lines.
-    pub fn close(&mut self, thread: &ThreadRef) {
+    pub fn show(&mut self, window: Option<WindowKey>, thread: ThreadRef) {
+        self.panel_mut(&thread).closed_at = 0;
+        self.shown.insert(window, thread);
+    }
+
+    pub fn is_shown(&self, thread: &ThreadRef) -> bool {
+        self.shown.values().any(|owner| owner == thread)
+    }
+
+    pub fn close(&mut self, window: Option<WindowKey>) {
+        let Some(thread) = self.shown.remove(&window) else { return };
+        if self.is_shown(&thread) {
+            return;
+        }
         self.closings += 1;
         let closings = self.closings;
-        let panel = self.panel_mut(thread);
-        (panel.on_screen, panel.closed_at) = (false, closings);
+        let panel = self.panel_mut(&thread);
+        panel.closed_at = closings;
         panel.find.close();
         let mut closed: Vec<&mut Panel> =
             self.panels.values_mut().filter(|panel| panel.can_let_go()).collect();
@@ -60,7 +74,7 @@ impl Diffs {
 
     /// The threads whose panel someone is looking at.
     pub fn on_screen(&self) -> impl Iterator<Item = &ThreadRef> {
-        self.panels.iter().filter(|(_, panel)| panel.on_screen).map(|(thread, _)| thread)
+        self.panels.keys().filter(|thread| self.is_shown(thread))
     }
 
     pub fn ignore_whitespace(&self, app: &App) -> bool {
@@ -262,7 +276,6 @@ pub enum Phase {
 #[derive(Default)]
 pub struct Panel {
     pub id: DiffId,
-    pub on_screen: bool,
     closed_at: u64,
     /// `None` until the person picks one.
     pub scope: Option<Scope>,
@@ -387,12 +400,13 @@ impl Panel {
 
     /// Closed, with lines in it. A comment being written belongs to them, so it keeps them.
     fn can_let_go(&self) -> bool {
-        !self.on_screen && !self.entries.is_empty() && self.draft.is_none()
+        self.closed_at != 0 && !self.entries.is_empty() && self.draft.is_none()
     }
 
     /// Drops the lines and keeps what the person set. Opening the panel reads the lines again.
     fn let_go(&mut self) {
         self.clear();
+        self.closed_at = 0;
         self.diff = DiffState::default();
         (self.layout, self.asked, self.epoch) = (None, None, None);
         (self.phase, self.busy) = (Phase::Idle, false);
@@ -614,9 +628,9 @@ mod tests {
             |id: usize| ThreadRef { environment: "local".into(), thread: id.to_string().into() };
         for id in 0..KEPT + 3 {
             let panel = diffs.panel_mut(&thread(id));
-            panel.on_screen = true;
             panel.replace(LAYOUT, vec![Entry::whole(patch("a.rs"))]);
             panel.set_folded(0, true);
+            diffs.show(Some(thread(id).thread), thread(id));
         }
         let line = LineRef::new(Side::New, 100);
         diffs.panel_mut(&thread(1)).draft = Some(Draft {
@@ -627,7 +641,7 @@ mod tests {
             edit: TextEdit::new("Half a comment"),
         });
         for id in 0..KEPT + 2 {
-            diffs.close(&thread(id));
+            diffs.close(Some(thread(id).thread));
         }
         let held: Vec<usize> =
             (0..KEPT + 3).filter(|&id| !diffs.panels[&thread(id)].entries.is_empty()).collect();
@@ -638,6 +652,23 @@ mod tests {
         assert!(panel.asked.is_none() && panel.diff.files().is_empty());
         panel.replace(LAYOUT, vec![Entry::whole(patch("a.rs"))]);
         assert!(panel.diff.collapsed(0), "folds are the person's");
+    }
+
+    #[test]
+    fn a_shared_diff_stays_open_until_its_last_window_closes() {
+        let mut app = App::default();
+        crate::register(&mut app);
+        let thread = ThreadRef { environment: "local".into(), thread: "shared".into() };
+        let route = t3_core::Route::Thread(thread.clone());
+        app.add_window(&mut rune::Tx::default(), "popout".into(), route);
+        let diffs = app.get_mut::<Diffs>();
+        diffs.show(None, thread.clone());
+        diffs.show(Some("popout".into()), thread.clone());
+        diffs.close(None);
+        assert!(diffs.is_shown(&thread));
+
+        app.remove_window(&mut rune::Tx::default(), "popout");
+        assert!(!app.get::<Diffs>().is_shown(&thread));
     }
 
     #[test]
