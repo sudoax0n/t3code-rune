@@ -35,7 +35,7 @@ pub fn panel(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
             load::ensure(app, &owner);
         },
     );
-    let (owner, left) = (thread.clone(), thread.clone());
+    let owner = thread.clone();
     let presence = el()
         .key(format!(
             "diff-shown-{}:{}:{}",
@@ -45,14 +45,14 @@ pub fn panel(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
         ))
         .on_mount(move |app: &mut App, tx: &mut Tx| {
             load::open(app, &owner);
-            app.get_mut::<Diffs>().panel_mut(&owner).on_screen = true;
+            let window = app.window().cloned();
+            app.get_mut::<Diffs>().show(window, owner.clone());
             load::repositories(app, &owner);
             tx.live_only();
         })
-        .on_unmount(move |app: &mut App, tx: &mut Tx| {
-            let panel = app.get_mut::<Diffs>().panel_mut(&left);
-            panel.on_screen = false;
-            panel.find.close();
+        .on_unmount(|app: &mut App, tx: &mut Tx| {
+            let window = app.window().cloned();
+            app.get_mut::<Diffs>().close(window);
             tx.live_only();
         });
     let fallback = Panel::default();

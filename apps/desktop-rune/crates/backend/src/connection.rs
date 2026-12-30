@@ -30,6 +30,8 @@ pub type OnClose = Box<dyn FnOnce(String) + Send>;
 pub struct Link {
     pub id: EnvironmentId,
     pub environment: Environment,
+    /// The server's version and its stored rows'.
+    pub build: String,
 }
 
 /// How one kind of environment is reached. Runs on the connection's own thread and may block.

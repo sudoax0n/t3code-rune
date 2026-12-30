@@ -10,7 +10,7 @@ use rune_kit::diff::{
     Annotation, DiffMode, DiffState, EXPAND_STEP, Expand, FileDiff, FileStatus, LineRange, LineRef,
     Side,
 };
-use t3_core::{App, ThreadRef};
+use t3_core::{App, ThreadRef, WindowKey};
 use t3_prefs::{client, client::DiffLayout, ui_state};
 
 use crate::find::Find;
@@ -24,10 +24,15 @@ pub const HIDE_TESTS: &str = "diff.hideTestFiles";
 /// What the diff's inserted rows are: a comment being written, or the end of a file cut short.
 pub const DRAFT: &str = "draft";
 const CUT: &str = "cut";
+/// Closed panels that keep their lines, so going back to one is instant.
+const KEPT: usize = 3;
 
 #[derive(Default)]
 pub struct Diffs {
     panels: HashMap<ThreadRef, Panel>,
+    /// A window can show another chat's diff, even while that chat has its own window.
+    shown: HashMap<Option<WindowKey>, ThreadRef>,
+    closings: u64,
     /// Until the app closes, these win over the settings of the same name.
     pub wrap: Option<bool>,
     pub show_whitespace: Option<bool>,
@@ -42,9 +47,34 @@ impl Diffs {
         self.panels.entry(thread.clone()).or_default()
     }
 
+    pub fn show(&mut self, window: Option<WindowKey>, thread: ThreadRef) {
+        self.panel_mut(&thread).closed_at = 0;
+        self.shown.insert(window, thread);
+    }
+
+    pub fn is_shown(&self, thread: &ThreadRef) -> bool {
+        self.shown.values().any(|owner| owner == thread)
+    }
+
+    pub fn close(&mut self, window: Option<WindowKey>) {
+        let Some(thread) = self.shown.remove(&window) else { return };
+        if self.is_shown(&thread) {
+            return;
+        }
+        self.closings += 1;
+        let closings = self.closings;
+        let panel = self.panel_mut(&thread);
+        panel.closed_at = closings;
+        panel.find.close();
+        let mut closed: Vec<&mut Panel> =
+            self.panels.values_mut().filter(|panel| panel.can_let_go()).collect();
+        closed.sort_unstable_by_key(|panel| std::cmp::Reverse(panel.closed_at));
+        closed.into_iter().skip(KEPT).for_each(Panel::let_go);
+    }
+
     /// The threads whose panel someone is looking at.
     pub fn on_screen(&self) -> impl Iterator<Item = &ThreadRef> {
-        self.panels.iter().filter(|(_, panel)| panel.on_screen).map(|(thread, _)| thread)
+        self.panels.keys().filter(|thread| self.is_shown(thread))
     }
 
     pub fn ignore_whitespace(&self, app: &App) -> bool {
@@ -246,7 +276,7 @@ pub enum Phase {
 #[derive(Default)]
 pub struct Panel {
     pub id: DiffId,
-    pub on_screen: bool,
+    closed_at: u64,
     /// `None` until the person picks one.
     pub scope: Option<Scope>,
     pub base: Option<String>,
@@ -268,6 +298,7 @@ pub struct Panel {
     /// The entry behind each file of `diff`.
     pub shown: Vec<usize>,
     pub diff: DiffState,
+    saved_selection: Option<(Query, String, LineRange)>,
     pub find: Find,
     layout: Option<Layout>,
     folds: HashMap<Scope, Folds>,
@@ -368,6 +399,31 @@ impl Panel {
         self.ends = Ends::default();
     }
 
+    /// Lines already here or still on their way. A draft belongs to them, so it keeps them.
+    fn can_let_go(&self) -> bool {
+        self.closed_at != 0 && (self.busy || !self.entries.is_empty()) && self.draft.is_none()
+    }
+
+    /// Drops the lines and keeps what the person set. Opening the panel reads the lines again.
+    fn let_go(&mut self) {
+        if let Some(range) = self.diff.selection()
+            && let Some(entry) = self.entry(range.file)
+            && let Some(query) = &self.asked
+        {
+            self.saved_selection = Some((query.clone(), entry.path.clone(), range));
+        }
+        self.clear();
+        self.closed_at = 0;
+        // Rune caches rows by diff id and revision. The new state starts at revision zero.
+        self.id = DiffId::default();
+        self.diff = DiffState::default();
+        self.reading = 0;
+        (self.layout, self.asked, self.epoch) = (None, None, None);
+        (self.phase, self.busy) = (Phase::Idle, false);
+        // An answer still on its way is for the list that is gone.
+        self.ticket += 1;
+    }
+
     /// Installs a fresh list. Files whose content did not change keep their lines.
     pub fn replace(&mut self, layout: Layout, mut entries: Vec<Entry>) {
         entries.sort_by(|a, b| paths::natural_cmp(&a.path, &b.path));
@@ -409,7 +465,11 @@ impl Panel {
         let selected = self
             .diff
             .selection()
-            .and_then(|range| Some((self.entry(range.file)?.path.clone(), range)));
+            .and_then(|range| Some((self.entry(range.file)?.path.clone(), range)))
+            .or_else(|| {
+                let (query, path, range) = self.saved_selection.take()?;
+                (self.asked.as_ref() == Some(&query)).then_some((path, range))
+            });
         for (&entry, file) in self.shown.iter().zip(self.diff.take_files()) {
             let entry = &mut self.entries[entry];
             entry.file = (entry.patch == Patch::Ready).then_some(file);
@@ -573,6 +633,131 @@ mod tests {
         assert_eq!(panel.diff.files()[0].hunks.len(), 1);
         assert_eq!((panel.diff.hidden(1, 0), panel.diff.hidden(1, 1)), (above, below));
         assert!(panel.diff.collapsed(2) && !panel.diff.collapsed(1));
+    }
+
+    #[test]
+    fn only_the_last_closed_panels_keep_their_lines() {
+        let mut diffs = Diffs::default();
+        let thread =
+            |id: usize| ThreadRef { environment: "local".into(), thread: id.to_string().into() };
+        for id in 0..KEPT + 3 {
+            let panel = diffs.panel_mut(&thread(id));
+            panel.replace(LAYOUT, vec![Entry::whole(patch("a.rs"))]);
+            panel.set_folded(0, true);
+            diffs.show(Some(thread(id).thread), thread(id));
+        }
+        diffs.panel_mut(&thread(0)).reading = 4;
+        let line = LineRef::new(Side::New, 100);
+        diffs.panel_mut(&thread(1)).draft = Some(Draft {
+            recording: "r".into(),
+            path: "a.rs".into(),
+            start: line,
+            end: line,
+            edit: TextEdit::new("Half a comment"),
+        });
+        for id in 0..KEPT + 2 {
+            diffs.close(Some(thread(id).thread));
+        }
+        let held: Vec<usize> =
+            (0..KEPT + 3).filter(|&id| !diffs.panels[&thread(id)].entries.is_empty()).collect();
+        // Not the first closed, but the one with a comment, the last few and the one on screen.
+        assert_eq!(held, (1..KEPT + 3).collect::<Vec<_>>());
+
+        let panel = diffs.panel_mut(&thread(0));
+        assert!(panel.asked.is_none() && panel.diff.files().is_empty());
+        assert_eq!(panel.reading, 0, "old requests block reads after reopening");
+        panel.replace(LAYOUT, vec![Entry::whole(patch("a.rs"))]);
+        assert!(panel.diff.collapsed(0), "folds are the person's");
+    }
+
+    #[test]
+    fn a_shared_diff_stays_open_until_its_last_window_closes() {
+        let mut app = App::default();
+        crate::register(&mut app);
+        let thread = ThreadRef { environment: "local".into(), thread: "shared".into() };
+        let route = t3_core::Route::Thread(thread.clone());
+        app.add_window(&mut rune::Tx::default(), "popout".into(), route);
+        let diffs = app.get_mut::<Diffs>();
+        diffs.show(None, thread.clone());
+        diffs.show(Some("popout".into()), thread.clone());
+        diffs.close(None);
+        assert!(diffs.is_shown(&thread));
+
+        app.remove_window(&mut rune::Tx::default(), "popout");
+        assert!(!app.get::<Diffs>().is_shown(&thread));
+    }
+
+    #[test]
+    fn a_first_load_can_be_evicted_before_its_reply() {
+        let mut diffs = Diffs::default();
+        let thread =
+            |id: usize| ThreadRef { environment: "local".into(), thread: id.to_string().into() };
+        let query = Query::Turns { from: 0, to: 1, ignore_whitespace: false };
+        for id in 0..=KEPT {
+            let panel = diffs.panel_mut(&thread(id));
+            panel.asked = Some(query.clone());
+            panel.busy = true;
+            panel.phase = Phase::Loading;
+            panel.ticket = 1;
+            diffs.show(None, thread(id));
+            diffs.close(None);
+        }
+        let oldest = &diffs.panels[&thread(0)];
+        assert_ne!(oldest.ticket, 1, "a late reply would put the lines back");
+        assert!(oldest.asked.is_none() && !oldest.busy);
+        assert_eq!(diffs.panels[&thread(1)].ticket, 1);
+    }
+
+    #[test]
+    fn reloading_keeps_the_line_selection_with_its_file() {
+        let query = Query::Turns { from: 0, to: 1, ignore_whitespace: false };
+        let mut panel = Panel { asked: Some(query.clone()), ..Panel::default() };
+        panel.replace(LAYOUT, vec![Entry::whole(patch("b.rs"))]);
+        let line = LineRef::new(Side::New, 100);
+        let range = LineRange { file: 0, start: line, end: line };
+        panel.diff.set_selection(Some(range));
+        panel.let_go();
+        panel.clear();
+        panel.asked = Some(query);
+        panel.replace(LAYOUT, vec![Entry::whole(patch("a.rs")), Entry::whole(patch("b.rs"))]);
+        assert_eq!(panel.diff.selection(), Some(LineRange { file: 1, ..range }));
+    }
+
+    #[test]
+    fn reloading_a_diff_draws_the_new_text_at_the_same_line() {
+        let mut app = App::default();
+        app.insert(Panel::default());
+        let view = |app: &App, _: &mut rune::Cx<App>| {
+            let panel = app.get::<Panel>();
+            if panel.entries.is_empty() {
+                return rune::el();
+            }
+            crate::look::view(
+                app,
+                panel.id,
+                |app| &app.get::<Panel>().diff,
+                |app| &mut app.get_mut::<Panel>().diff,
+            )
+            .key("diff-code")
+            .build(app, &app.kit)
+            .h_full()
+        };
+        let mut rt = rune::Runtime::new(app, view, (700.0, 500.0), rune::Env::default());
+        for word in ["first", "second"] {
+            rt.update(|app, _| {
+                let panel = app.get_mut::<Panel>();
+                panel.clear();
+                let file = FileDiff::from_texts("a.txt", "before\n", &format!("{word}\n"));
+                panel.replace(LAYOUT, vec![Entry::whole(file)]);
+            });
+            for _ in 0..4 {
+                let _ = rt.frame(0.016);
+            }
+            let words: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+            assert!(words.iter().any(|line| line.contains(word)), "{word} missing from {words:?}");
+            rt.update(|app, _| app.get_mut::<Panel>().let_go());
+            let _ = rt.frame(0.016);
+        }
     }
 
     #[test]

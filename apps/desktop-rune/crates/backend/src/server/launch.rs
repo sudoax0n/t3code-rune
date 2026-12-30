@@ -187,6 +187,8 @@ impl Local {
             command.env("T3CODE_DESKTOP_HOST_SCOPE", scope);
         }
         command.env("T3CODE_TELEMETRY_ENABLED", "false");
+        #[cfg(unix)]
+        let shell = super::shell_env::prepare(&home, &command);
 
         let readiness_secret = crate::random::hex::<32>();
         let settings = &self.settings;
@@ -203,6 +205,12 @@ impl Local {
             "tailscaleServeEnabled": settings.tailscale_serve_enabled,
             "tailscaleServePort": settings.tailscale_serve_port,
         });
+        // Only then does the server skip the login shell.
+        #[cfg(unix)]
+        if let Some(shell) = shell {
+            shell.apply(&mut command);
+            bootstrap["shellEnvironmentPrepared"] = json!(true);
+        }
         if let Some(monitor) = &self.bundle.resource_monitor {
             bootstrap["resourceMonitorPath"] = json!(monitor);
         }

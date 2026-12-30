@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use rune_update::feed::electron_yaml::decode_base64_sha512;
+use rune_update::feed::electron_yaml::{ElectronFileEntry, decode_base64_sha512};
 use rune_update::feed::resolve_asset_url;
 use rune_update::model::Checksum;
 use rune_update::transport::copy_verified;
@@ -14,6 +14,8 @@ use rune_update::transport::copy_verified;
 #[cfg(target_os = "macos")]
 use super::bundle::Bundle;
 use super::feed::{self, Release};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::patch;
 
 /// How this copy was installed. Only a package that can replace itself does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,18 +64,46 @@ pub(crate) fn app_image() -> Option<PathBuf> {
 
 #[derive(Clone, Debug)]
 pub(super) struct Download {
-    pub path: PathBuf,
     pub version: String,
-    size: u64,
-    checksum: Checksum,
+    payload: Payload,
+}
+
+#[derive(Clone, Debug)]
+enum Payload {
+    File(PathBuf, u64, Checksum),
+    #[cfg(target_os = "macos")]
+    Bundle(PathBuf, std::sync::Arc<rune_update::delta::PatchManifest>),
+    #[cfg(target_os = "linux")]
+    Deb(std::sync::Arc<File>, u64, Checksum),
 }
 
 impl Download {
+    fn path(&self) -> PathBuf {
+        match &self.payload {
+            Payload::File(path, ..) => path.clone(),
+            #[cfg(target_os = "macos")]
+            Payload::Bundle(path, _) => path.clone(),
+            #[cfg(target_os = "linux")]
+            Payload::Deb(file, ..) => patch::deb_path(file),
+        }
+    }
+
     /// The file can be deleted or changed between the download and the press on Restart.
     pub fn is_intact(&self) -> bool {
-        let Ok(file) = File::open(&self.path) else { return false };
-        let read = copy_verified(file, &mut io::sink(), self.size, self.checksum, |_, _| {});
-        read.is_ok()
+        let (size, checksum) = match &self.payload {
+            Payload::File(path, size, sum) => {
+                if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                    return false;
+                }
+                (*size, *sum)
+            }
+            #[cfg(target_os = "macos")]
+            Payload::Bundle(path, manifest) => return patch::intact(path, manifest),
+            #[cfg(target_os = "linux")]
+            Payload::Deb(_, size, sum) => (*size, *sum),
+        };
+        let Ok(file) = File::open(self.path()) else { return false };
+        copy_verified(file, &mut io::sink(), size, checksum, |_, _| {}).is_ok()
     }
 }
 
@@ -93,24 +123,80 @@ fn staging(kind: Kind) -> Result<PathBuf, String> {
     Ok(dir.join(format!("update{}", kind.extension().unwrap_or_default())))
 }
 
-/// Downloads and verifies. Nothing is left behind unless every byte matched the manifest.
+/// Downloads what changed since `current`, or the whole package when that does not work out.
+/// Nothing is left behind unless every byte matched the manifest.
 pub(super) fn download(
     release: &Release,
     kind: Kind,
-    progress: impl FnMut(u64, u64),
+    current: &str,
+    mut progress: impl FnMut(u64, u64),
 ) -> Result<Download, String> {
+    if let Some(file) = release.patch(kind, current) {
+        match patched(release, &file, kind, &mut progress) {
+            Ok(download) => return Ok(download),
+            Err(error) => eprintln!("downloading the whole update, as its patch failed: {error}"),
+        }
+    }
     let file = release.file(kind).ok_or("The release has no file for this computer.")?;
-    let size = file.size.ok_or("The release does not say how large its file is.")?;
-    let checksum = decode_base64_sha512(&file.sha512).map_err(|error| error.to_string())?;
-    let url = resolve_asset_url(&release.url, &file.url, true).map_err(|e| e.to_string())?;
     let path = staging(kind)?;
-    let body = feed::get(&url, Duration::from_secs(60 * 60))?;
+    let (size, checksum, body) = fetch(release, file)?;
     let saved = save(body, &path, size, checksum, progress).and_then(|()| check(&path, kind));
     if let Err(error) = saved {
         let _ = fs::remove_file(&path);
         return Err(error);
     }
-    Ok(Download { path, version: release.manifest.version.clone(), size, checksum })
+    Ok(Download {
+        version: release.manifest.version.clone(),
+        payload: Payload::File(path, size, checksum),
+    })
+}
+
+fn patched(
+    release: &Release,
+    file: &ElectronFileEntry,
+    kind: Kind,
+    progress: impl FnMut(u64, u64),
+) -> Result<Download, String> {
+    // Apply exactly the bytes we verified, without reopening a replaceable file.
+    if file.size.is_none_or(|size| size > 64 * 1024 * 1024) {
+        return Err("The patch is too large.".into());
+    }
+    let (size, checksum, body) = fetch(release, file)?;
+    let mut bytes = Vec::with_capacity(size as usize);
+    copy_verified(body, &mut bytes, size, checksum, progress).map_err(|error| error.to_string())?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let version = release.manifest.version.clone();
+    match kind {
+        #[cfg(target_os = "macos")]
+        Kind::Mac => {
+            let bundle = Bundle::own().ok_or("T3 Code Rune no longer runs from its app.")?;
+            let path = bundle.staging()?.with_file_name("patched.app");
+            patch::rebuild(&bundle.app, &bytes, &path)?;
+            bundle.verify(&path, &version)?;
+            let manifest = rune_update::delta::format::read_header(&mut bytes.as_slice())?;
+            Ok(Download { version, payload: Payload::Bundle(path, manifest.into()) })
+        }
+        #[cfg(target_os = "linux")]
+        Kind::Deb => {
+            let package = patch::deb(Path::new("/"), &bytes, &staging(kind)?, &version)?;
+            let path = patch::deb_path(&package);
+            let (size, sum) = rune_update::delta::format::sha256_file(&path)?;
+            let checksum = Checksum::from_hex_sha256(&sum).map_err(|error| error.to_string())?;
+            Ok(Download { version, payload: Payload::Deb(package.into(), size, checksum) })
+        }
+        _ => Err("This kind of install takes whole packages only.".into()),
+    }
+}
+
+fn fetch(
+    release: &Release,
+    file: &ElectronFileEntry,
+) -> Result<(u64, Checksum, impl Read + use<>), String> {
+    let size = file.size.ok_or("The release does not say how large its file is.")?;
+    let checksum = decode_base64_sha512(&file.sha512).map_err(|error| error.to_string())?;
+    let url = resolve_asset_url(&release.url, &file.url, true).map_err(|e| e.to_string())?;
+    let body = feed::get(&url, Duration::from_secs(60 * 60))?;
+    Ok((size, checksum, body))
 }
 
 fn save(
@@ -151,7 +237,7 @@ pub(super) enum Next {
 
 /// Runs off the UI thread: a deb asks for a password first.
 pub(super) fn install(download: &Download, kind: Kind) -> Result<Next, String> {
-    let path = &download.path;
+    let path = &download.path();
     match kind {
         Kind::AppImage => {
             let image = app_image().ok_or("T3 Code Rune no longer runs from its AppImage.")?;
@@ -165,7 +251,9 @@ pub(super) fn install(download: &Download, kind: Kind) -> Result<Next, String> {
                 let reason = String::from_utf8_lossy(&done.stderr);
                 return Err(reason.lines().last().unwrap_or("The install was cancelled.").into());
             }
-            let _ = fs::remove_file(path);
+            if matches!(download.payload, Payload::File(..)) {
+                let _ = fs::remove_file(path);
+            }
             Ok(Next::Relaunch)
         }
         Kind::Windows => {
@@ -175,7 +263,9 @@ pub(super) fn install(download: &Download, kind: Kind) -> Result<Next, String> {
         #[cfg(target_os = "macos")]
         Kind::Mac => {
             let bundle = Bundle::own().ok_or("T3 Code Rune no longer runs from its app.")?;
-            bundle.install(path, &download.version).map(|()| Next::Relaunch)
+            bundle
+                .install(path, &download.version, matches!(download.payload, Payload::Bundle(..)))
+                .map(|()| Next::Relaunch)
         }
         #[cfg(not(target_os = "macos"))]
         Kind::Mac => Err("This copy can\u{2019}t install updates.".into()),
@@ -194,8 +284,10 @@ mod tests {
     const SHA512: &str =
         "78xSwAGBIa/ZythBv0r4OLewd103ZRv8CoMljuNMXTsbbiw6tqdrq59XCv013ehTIvJRt1O7Ju6edxTjcgfyow==";
 
-    /// Serves a manifest and `file` on this computer, and returns the address.
-    fn serve(file: &'static str) -> String {
+    const ARCH: &str = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
+
+    /// Answers each path on this computer, and returns the address.
+    fn serve(answer: impl Fn(&str) -> String + Send + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -203,15 +295,7 @@ mod tests {
                 let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
                 let first = lines.next().unwrap().unwrap();
                 let _ = lines.map_while(Result::ok).find(String::is_empty);
-                let body = if first.contains(".yml") {
-                    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
-                    format!(
-                        "version: 9.0.0\nfiles:\n  - url: app-{arch}.deb\n    sha512: {SHA512}\n    size: {}\n",
-                        FILE.len()
-                    )
-                } else {
-                    file.to_owned()
-                };
+                let body = answer(first.split(' ').nth(1).unwrap());
                 let head = format!(
                     "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
@@ -222,20 +306,78 @@ mod tests {
         url
     }
 
+    fn manifest(version: &str, files: &[String]) -> String {
+        let size = FILE.len();
+        let entry = |url| format!("  - url: {url}\n    sha512: {SHA512}\n    size: {size}\n");
+        let files: String = files.iter().map(entry).collect();
+        format!("version: {version}\nfiles:\n{files}")
+    }
+
+    fn newest(url: &str) -> Release {
+        Source::parse(&format!("provider: generic\nurl: {url}")).unwrap().newest().unwrap()
+    }
+
+    #[test]
+    fn a_patch_is_for_one_installed_version_of_the_same_release() {
+        let release = |listed: &'static str, target: &'static str| {
+            newest(&serve(move |path| {
+                let patch = |from| format!("app-{ARCH}.from-{from}.patch");
+                match path.ends_with("-patches.yml") {
+                    true => manifest(listed, &[patch("8.0.0"), patch("8.0.1")])
+                        .replace("files:", &format!("sha512: {target}\nfiles:")),
+                    false => manifest("9.0.0", &[format!("app-{ARCH}.deb")]),
+                }
+            }))
+        };
+        let repacked = release("9.0.0", "another-checksum");
+        assert!(repacked.patch(Kind::Deb, "8.0.1").is_none());
+        let patch = |listed, kind, current| Some(release(listed, SHA512).patch(kind, current)?.url);
+        let found = patch("9.0.0", Kind::Deb, "8.0.1");
+        assert_eq!(found, Some(format!("app-{ARCH}.from-8.0.1.patch")));
+        assert_eq!(patch("9.0.0", Kind::Deb, "7.0.0"), None);
+        assert_eq!(patch("9.0.0", Kind::Mac, "8.0.1"), None);
+        assert_eq!(patch("9.0.1", Kind::Deb, "8.0.1"), None);
+    }
+
     #[test]
     fn only_the_file_the_manifest_names_is_kept() {
-        let get = |file| {
-            let source = Source::parse(&format!("provider: generic\nurl: {}", serve(file)));
-            let release = source.unwrap().newest().unwrap();
-            assert_eq!(release.manifest.version, "9.0.0");
-            download(&release, Kind::Deb, |_, _| {})
+        let get = |file: &'static str| {
+            let release = newest(&serve(move |path| {
+                if path.ends_with("-patches.yml") {
+                    manifest("9.0.0", &[format!("app-{ARCH}.from-8.0.0.patch")])
+                        .replace("files:", &format!("sha512: {SHA512}\nfiles:"))
+                } else if path.ends_with(".yml") {
+                    manifest("9.0.0", &[format!("app-{ARCH}.deb")])
+                } else if path.ends_with(".patch") {
+                    // Correct checksum, invalid patch. The full package must follow.
+                    FILE.to_owned()
+                } else {
+                    file.to_owned()
+                }
+            }));
+            let mut transfers = 0;
+            let result = download(&release, Kind::Deb, "8.0.0", |done, size| {
+                if done == size {
+                    transfers += 1;
+                }
+            });
+            if file == FILE {
+                assert_eq!(transfers, 2);
+            }
+            result
         };
         let good = get(FILE).unwrap();
         assert!(good.is_intact());
-        fs::write(&good.path, "A new version").unwrap();
+        fs::write(good.path(), "A new version").unwrap();
         assert!(!good.is_intact());
 
+        fs::remove_file(good.path()).unwrap();
+        fs::create_dir(good.path()).unwrap();
+        let intact = good.is_intact();
+        fs::remove_dir(good.path()).unwrap();
+        assert!(!intact, "a directory cannot replace a verified package");
+
         assert!(get("a bad version").is_err());
-        assert!(!good.path.exists());
+        assert!(!good.path().exists());
     }
 }
