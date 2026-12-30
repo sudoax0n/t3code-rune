@@ -115,7 +115,12 @@ pub(super) fn download(
     }
     let file = release.file(kind).ok_or("The release has no file for this computer.")?;
     let path = staging(kind)?;
-    let (size, checksum) = fetch(release, file, &path, kind, progress)?;
+    let (size, checksum, body) = fetch(release, file)?;
+    let saved = save(body, &path, size, checksum, progress).and_then(|()| check(&path, kind));
+    if let Err(error) = saved {
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
     Ok(Download { path, version: release.manifest.version.clone(), size, checksum })
 }
 
@@ -125,11 +130,14 @@ fn patched(
     kind: Kind,
     progress: impl FnMut(u64, u64),
 ) -> Result<Download, String> {
-    let patch = staging(kind)?.with_extension("patch");
-    let (size, checksum) = fetch(release, file, &patch, kind, progress)?;
-    let made = patch::apply(&patch, kind);
-    let _ = fs::remove_file(&patch);
-    let path = made?;
+    // Apply exactly the bytes we verified, without reopening a replaceable file.
+    if file.size.is_none_or(|size| size > 64 * 1024 * 1024) {
+        return Err("The patch is too large.".into());
+    }
+    let (size, checksum, body) = fetch(release, file)?;
+    let mut bytes = Vec::with_capacity(size as usize);
+    copy_verified(body, &mut bytes, size, checksum, progress).map_err(|error| error.to_string())?;
+    let path = patch::apply(&bytes, &staging(kind)?, kind)?;
     // The package made here is what must not change from here on.
     let (size, checksum) = match path.is_file() {
         true => {
@@ -144,20 +152,12 @@ fn patched(
 fn fetch(
     release: &Release,
     file: &ElectronFileEntry,
-    path: &Path,
-    kind: Kind,
-    progress: impl FnMut(u64, u64),
-) -> Result<(u64, Checksum), String> {
+) -> Result<(u64, Checksum, impl Read + use<>), String> {
     let size = file.size.ok_or("The release does not say how large its file is.")?;
     let checksum = decode_base64_sha512(&file.sha512).map_err(|error| error.to_string())?;
     let url = resolve_asset_url(&release.url, &file.url, true).map_err(|e| e.to_string())?;
     let body = feed::get(&url, Duration::from_secs(60 * 60))?;
-    let saved = save(body, path, size, checksum, progress).and_then(|()| check(path, kind));
-    if let Err(error) = saved {
-        let _ = fs::remove_file(path);
-        return Err(error);
-    }
-    Ok((size, checksum))
+    Ok((size, checksum, body))
 }
 
 fn save(
@@ -299,12 +299,29 @@ mod tests {
     #[test]
     fn only_the_file_the_manifest_names_is_kept() {
         let get = |file: &'static str| {
-            let release = newest(&serve(move |path| match path.ends_with(".yml") {
-                true => manifest("9.0.0", &[format!("app-{ARCH}.deb")]),
-                false => str::to_owned(file),
+            let release = newest(&serve(move |path| {
+                if path.ends_with("-patches.yml") {
+                    manifest("9.0.0", &[format!("app-{ARCH}.from-8.0.0.patch")])
+                        .replace("files:", &format!("sha512: {SHA512}\nfiles:"))
+                } else if path.ends_with(".yml") {
+                    manifest("9.0.0", &[format!("app-{ARCH}.deb")])
+                } else if path.ends_with(".patch") {
+                    // Correct checksum, invalid patch. The full package must follow.
+                    FILE.to_owned()
+                } else {
+                    file.to_owned()
+                }
             }));
-            assert_eq!(release.manifest.version, "9.0.0");
-            download(&release, Kind::Deb, "8.0.0", |_, _| {})
+            let mut transfers = 0;
+            let result = download(&release, Kind::Deb, "8.0.0", |done, size| {
+                if done == size {
+                    transfers += 1;
+                }
+            });
+            if file == FILE {
+                assert_eq!(transfers, 2);
+            }
+            result
         };
         let good = get(FILE).unwrap();
         assert!(good.is_intact());
