@@ -6,16 +6,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::sync::FairMutex;
 use rune::{AppHandle, Tx};
 use serde_json::{Value, json};
 use t3_core::{App, RpcError, StreamEvent, Subscription, ThreadRef};
 use t3_prefs::t;
 use t3_ui::after;
 
-use crate::emulator::{Effects, Engine, Size};
+use crate::emulator::{Effects, Engine, FairMutex, Size};
 use crate::palette::Theme;
-use crate::pane::PaneState;
+use crate::pane::{PaneState, Pictures};
 use crate::rows::RowCache;
 use crate::state::Terminals;
 use crate::writer::{self, Writer};
@@ -31,9 +30,8 @@ const RESIZE_QUIET: Duration = Duration::from_millis(150);
 const DETACH_DELAY: Duration = Duration::from_millis(200);
 /// Hidden terminals that keep their screen, so coming back to one is instant.
 const KEPT: usize = 8;
-/// What the lines of all but the last one hidden may take together. The rest are read from the
-/// server again.
-const KEPT_BYTES: usize = 32 << 20;
+/// A shell that is slow to draw its prompt after a program ended has done so by then.
+const PROMPT_DELAY: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
@@ -85,6 +83,7 @@ impl Shared {
 pub struct Session {
     pub shared: Arc<Shared>,
     pub rows: RefCell<RowCache>,
+    pub pictures: RefCell<Pictures>,
     pub pane: PaneState,
     pub writer: Writer,
     stream: Option<Subscription>,
@@ -108,6 +107,7 @@ impl Session {
         Self {
             shared: Arc::new(Shared { engine, dirty: AtomicBool::new(false) }),
             rows: RefCell::default(),
+            pictures: RefCell::default(),
             pane: PaneState::default(),
             writer: Writer::default(),
             stream: None,
@@ -140,6 +140,7 @@ pub fn theme(app: &App) -> Theme {
         selection: c.terminal_selection,
         found: c.accent,
         link: c.link,
+        dark: c.is_dark(),
     }
 }
 
@@ -168,46 +169,51 @@ pub fn unmount(app: &mut App, key: &Key) {
         session.stream = None;
         session.sent = None;
         session.epoch += 1;
+        compress(&session.shared);
         let terminals = app.get_mut::<Terminals>();
-        let mut hidden: Vec<(u64, usize, Key)> = terminals
+        let mut hidden: Vec<(u64, Key)> = terminals
             .sessions
             .iter()
             .filter(|(_, session)| !session.mounted)
-            .map(|(key, it)| (it.used, it.shared.engine.lock().bytes(), key.clone()))
+            .map(|(key, session)| (session.used, key.clone()))
             .collect();
-        hidden.sort_by_key(|(used, ..)| std::cmp::Reverse(*used));
-        for key in over_budget(hidden) {
+        hidden.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
+        for (_, key) in hidden.into_iter().skip(KEPT) {
             terminals.sessions.remove(&key);
         }
     });
 }
 
-/// The ones to let go of, given the last used first with what each takes. The first is not counted,
-/// so a long log hidden last leaves room for the small ones before it.
-fn over_budget<K>(hidden: Vec<(u64, usize, K)>) -> Vec<K> {
-    let (mut kept, mut taken) = (1, 0);
-    let mut over = Vec::new();
-    for (_, bytes, key) in hidden.into_iter().skip(1) {
-        if kept < KEPT && taken + bytes <= KEPT_BYTES {
-            kept += 1;
-            taken += bytes;
-        } else {
-            over.push(key);
+/// Nobody looks at it now, and its history takes a tenth of the memory this way.
+fn compress(shared: &Arc<Shared>) {
+    let shared = Arc::clone(shared);
+    std::thread::spawn(move || while shared.engine.lock().compress() {});
+}
+
+/// The server says nothing runs in the shell any more.
+pub fn program_ended(app: &mut App, key: &Key) {
+    let tidy = |app: &App, key: &Key| {
+        if let Some(session) = get(app, key)
+            && crate::state::is_idle(app, key)
+        {
+            session.shared.engine.lock().tidy();
         }
-    }
-    over
+    };
+    tidy(app, key);
+    let key = key.clone();
+    after(app, PROMPT_DELAY, move |app, _| tidy(app, &key));
 }
 
 /// The pane has room for this many cells. The first call attaches.
 pub fn fit(app: &mut App, key: &Key, size: Size, cell: (u16, u16)) {
     let Some(session) = get_mut(app, key) else { return };
-    {
+    let reply = {
         let mut engine = session.shared.engine.lock();
-        engine.cell = cell;
-        if engine.room() != size {
-            engine.fit(size);
-        }
-    }
+        let same = engine.room() == size && engine.cell() == cell;
+        if same { String::new() } else { engine.fit(size, cell) }
+    };
+    answer(app, key, &reply);
+    let Some(session) = get_mut(app, key) else { return };
     if session.stream.is_none() {
         if !session.refused {
             attach(app, key);
@@ -240,6 +246,22 @@ pub fn fit(app: &mut App, key: &Key, size: Size, cell: (u16, u16)) {
             }
         });
     });
+}
+
+/// Something the emulator tells the program by itself. It does not count as typing.
+pub fn answer(app: &App, key: &Key, data: &str) {
+    if let Some(environment) = app.environments.get(&key.thread.environment)
+        && !data.is_empty()
+    {
+        environment.client.call("terminal.write", reply(key, data), |_| {});
+    }
+}
+
+fn reply(key: &Key, data: &str) -> Value {
+    let mut payload = key.payload();
+    payload["data"] = json!(data);
+    payload["reply"] = json!(true);
+    payload
 }
 
 /// The folder a thread's shells start in and the variables they get.
@@ -275,7 +297,7 @@ pub fn attach(app: &mut App, key: &Key) {
     let theme = theme(app);
     let Some(session) = get_mut(app, key).filter(|session| session.mounted) else { return };
     let mut engine = session.shared.engine.lock();
-    engine.theme = theme;
+    engine.set_theme(theme);
     let room = engine.room();
     payload["cols"] = json!(room.cols);
     payload["rows"] = json!(room.rows);
@@ -424,10 +446,7 @@ impl Link {
 
     fn act(&self, effects: Effects) {
         if !effects.reply.is_empty() {
-            let mut payload = self.key.payload();
-            payload["data"] = json!(effects.reply);
-            payload["reply"] = json!(true);
-            self.client.call("terminal.write", payload, |_| {});
+            self.client.call("terminal.write", reply(&self.key, &effects.reply), |_| {});
         }
         if effects.bell {
             self.notify(Notice::Bell);
@@ -497,17 +516,6 @@ fn changed(app: &mut App, _tx: &mut Tx, key: &Key) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn long_hidden_logs_make_room_for_small_ones() {
-        let mb = |mb: usize| mb << 20;
-        let sizes = [mb(48), mb(1), mb(30), mb(2), mb(1)];
-        let hidden =
-            |sizes: &[usize]| sizes.iter().enumerate().map(|(k, it)| (0, *it, k)).collect();
-        assert_eq!(over_budget(hidden(&sizes)), [3]);
-        assert_eq!(over_budget(hidden(&[mb(1); KEPT + 2])), [KEPT, KEPT + 1]);
-        assert!(over_budget::<usize>(Vec::new()).is_empty());
-    }
 
     #[test]
     fn an_unsent_thread_uses_the_project_until_a_worktree_exists() {

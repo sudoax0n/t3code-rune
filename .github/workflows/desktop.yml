@@ -49,12 +49,18 @@ jobs:
           workspaces: apps/desktop-rune
           cache-bin: false
           save-if: ${{ github.ref_type == 'branch' && github.event_name != 'pull_request' }}
+      # Ghostty's terminal library takes minutes to build and changes only with these files.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/t3-code-rune
+          key: ghostty-vt-linux-x64-${{ hashFiles('apps/desktop-rune/crates/ghostty/build.rs', 'apps/desktop-rune/crates/ghostty/zig/*') }}
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets --no-deps
       - name: Test in a fresh home
         run: |
           # The backend checks that a symlink to the data folder resolves on a new install.
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export T3_BUILD_CACHE="$HOME/.cache/t3-code-rune"
           export HOME="$RUNNER_TEMP/test-home"
           export T3CODE_RUNE_STATE_DIR="$HOME/desktop"
           mkdir -p "$HOME/.t3-code-rune" "$T3CODE_RUNE_STATE_DIR/openh264"
@@ -132,6 +138,11 @@ jobs:
           key: ${{ matrix.target }}${{ matrix.platform == 'win32' && hashFiles('scripts/windows-sdk.py') || '' }}
           cache-bin: false
           save-if: ${{ github.ref_type == 'branch' }}
+      # Ghostty's terminal library takes minutes to build and changes only with these files.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/t3-code-rune
+          key: ghostty-vt-${{ matrix.target }}-${{ hashFiles('apps/desktop-rune/crates/ghostty/build.rs', 'apps/desktop-rune/crates/ghostty/zig/*') }}
       # The SDK is independent of both Cargo.lock and the Rust toolchain.
       - name: Restore Windows SDK
         if: matrix.target == 'windows-x64'

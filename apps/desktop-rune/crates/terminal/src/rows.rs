@@ -2,20 +2,16 @@
 //! and only moves it when the screen scrolls.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::selection::SelectionRange;
-use alacritty_terminal::term::TermMode;
-use alacritty_terminal::term::cell::{Cell, Flags};
-use alacritty_terminal::vte::ansi::{Color as Ansi, CursorShape, NamedColor};
 use rune::{Color, GridRow, LineCap, Path, Shape, Span, TextStyle};
+use t3_ghostty::{Cell, CursorStyle, Match, RowId, Underline, Wide};
 
 use crate::boxes;
 use crate::emulator::Engine;
-use crate::palette::Theme;
+use crate::palette::Shades;
 
 /// A cell in points. Both sides are whole device pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,14 +23,13 @@ pub struct Metrics {
     pub style: TextStyle,
 }
 
-/// What lies over the cells.
+/// What lies over the cells. Rows count from the oldest one kept.
 #[derive(Default)]
 pub struct Marks<'a> {
     pub focused: bool,
-    pub found: &'a [(Point, Point)],
-    pub current: Option<(Point, Point)>,
-    /// The link under the pointer, one range of columns per buffer line.
-    pub link: &'a [(Line, Range<usize>)],
+    pub found: &'a [Match],
+    /// The link under the pointer, one range of columns per row.
+    pub link: &'a [(usize, Range<usize>)],
 }
 
 pub struct Frame {
@@ -42,138 +37,133 @@ pub struct Frame {
     pub rows: Vec<Rc<GridRow>>,
     /// The cursor's column and row, when it is on screen.
     pub caret: Option<(u16, u16)>,
-    pub offset: usize,
-    pub history: usize,
+    /// What a program may have changed the theme's to.
+    pub background: Color,
+}
+
+struct Kept {
+    id: RowId,
+    /// What lay over its cells, and that with the cells.
+    over: u64,
+    hash: u64,
+    row: Rc<GridRow>,
 }
 
 #[derive(Default)]
 pub struct RowCache {
-    rows: Vec<(u64, Rc<GridRow>)>,
-    look: Option<(Metrics, Theme)>,
+    kept: Vec<Kept>,
+    look: Option<(Metrics, Shades, u64)>,
+    cells: Vec<Cell>,
     /// How many rows were built anew, for measuring.
     pub built: u64,
 }
 
 impl RowCache {
-    pub fn frame(&mut self, engine: &Engine, metrics: Metrics, marks: &Marks) -> Frame {
-        let theme = engine.theme;
-        if self.look != Some((metrics, theme)) {
-            self.rows.clear();
-            self.look = Some((metrics, theme));
+    pub fn frame(&mut self, engine: &mut Engine, metrics: Metrics, marks: &Marks) -> Frame {
+        let (first, life, theme) = (engine.scrollbar().offset, engine.life, *engine.theme());
+        let picture = engine.picture();
+        let look = (metrics, theme.with(&picture.colors()), life);
+        if self.look.as_ref() != Some(&look) {
+            self.kept.clear();
         }
-        let term = &engine.term;
-        let (cols, offset) = (term.columns(), engine.offset());
-        let selection = term.selection.as_ref().and_then(|selection| selection.to_range(term));
-        let cursor = cursor(engine, marks.focused);
-        let mut caret = None;
+        let (_, shades, _) = self.look.insert(look);
+        let cols = picture.columns();
+        let cursor = picture.cursor();
+        let shape = |style| if marks.focused { style } else { CursorStyle::Hollow };
 
-        let previous = std::mem::take(&mut self.rows);
-        let mut spare: Vec<Option<(u64, Rc<GridRow>)>> = previous.into_iter().map(Some).collect();
-        let mut moved: Option<HashMap<u64, Vec<usize>>> = None;
-        for row in 0..term.screen_lines() {
-            let line = Line(row as i32 - offset as i32);
-            let cells = &term.grid()[line];
-            let cells = &cells[Column(0)..Column(cols)];
-            let look = Look {
-                cells,
-                theme: &theme,
-                engine,
+        let mut spare: Vec<Option<Kept>> =
+            std::mem::take(&mut self.kept).into_iter().map(Some).collect();
+        let mut by_id: Option<HashMap<RowId, usize>> = None;
+        let mut by_hash: Option<HashMap<u64, Vec<usize>>> = None;
+        picture.rows(|at, view| {
+            let (id, row) = (view.id(), first + at);
+            let mut look = Look {
+                cells: &[],
+                shades,
                 metrics,
-                selected: selection.and_then(|range| columns(&range, line, cols)),
-                found: marks
-                    .found
-                    .iter()
-                    .filter_map(|found| spans_line(found, line, cols))
-                    .map(|cols| (cols, false))
-                    .chain(
-                        marks
-                            .current
-                            .and_then(|found| spans_line(&found, line, cols))
-                            .map(|cols| (cols, true)),
-                    )
+                selected: view.selected(),
+                found: (marks.found.iter())
+                    .filter_map(|found| Some((spans(found, row, cols.into())?, found.current)))
                     .collect(),
-                link: marks.link.iter().find(|(at, _)| *at == line).map(|(_, cols)| cols.clone()),
-                cursor: cursor.filter(|(_, point)| point.line == line).map(|(shape, point)| {
-                    caret = Some((point.column.0 as u16, row as u16));
-                    (shape, point.column.0)
-                }),
+                link: marks.link.iter().find(|(at, _)| *at == row).map(|(_, cols)| cols.clone()),
+                cursor: cursor
+                    .filter(|cursor| usize::from(cursor.row) == at)
+                    .map(|cursor| (shape(cursor.style), cursor.column.into())),
+                wraps: false,
             };
-            let hash = look.hash();
-            let same =
-                spare.get(row).is_some_and(|kept| matches!(kept, Some((h, _)) if *h == hash));
-            let at = if same {
-                Some(row)
+            let over = look.over();
+            // Most rows are where they were.
+            let here = |kept: &Option<Kept>| kept.as_ref().is_some_and(|kept| kept.id == id);
+            let before = if spare.get(at).is_some_and(here) {
+                Some(at)
             } else {
-                // Rows further down are still to be matched in place, so take the earliest twin
-                // that is not one of them.
-                let moved = moved.get_or_insert_with(|| {
-                    let mut moved: HashMap<u64, Vec<usize>> = HashMap::new();
+                let by_id = by_id.get_or_insert_with(|| {
+                    let ids = spare.iter().enumerate();
+                    ids.filter_map(|(at, kept)| Some((kept.as_ref()?.id, at))).collect()
+                });
+                by_id.get(&id).copied()
+            };
+            if !view.changed()
+                && let Some(before) = before
+                && let Some(kept) = spare[before].take_if(|kept| kept.over == over)
+            {
+                return self.kept.push(kept);
+            }
+
+            view.read(&mut self.cells);
+            look.cells = &self.cells;
+            look.wraps = view.wraps();
+            let hash = look.hash(over);
+            // A row may count as changed and look the same, and a full screen program scrolls by
+            // drawing every row again one line up.
+            let same = |kept: &mut Kept| kept.hash == hash;
+            let twin = before.and_then(|before| spare[before].take_if(same)).or_else(|| {
+                let by_hash = by_hash.get_or_insert_with(|| {
+                    let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
                     for (at, kept) in spare.iter().enumerate() {
-                        if let Some((hash, _)) = kept {
-                            moved.entry(*hash).or_default().push(at);
+                        if let Some(kept) = kept {
+                            by_hash.entry(kept.hash).or_default().push(at);
                         }
                     }
-                    moved
+                    by_hash
                 });
-                moved
-                    .get(&hash)
-                    .and_then(|places| places.iter().copied().find(|at| spare[*at].is_some()))
-            };
-            let drawn = match at.and_then(|at| spare[at].take()) {
-                Some((_, drawn)) => drawn,
-                None => {
-                    self.built += 1;
-                    Rc::new(look.draw())
-                }
-            };
-            self.rows.push((hash, drawn));
-        }
+                by_hash.get(&hash)?.iter().find_map(|at| spare[*at].take())
+            });
+            let row = twin.map(|kept| kept.row).unwrap_or_else(|| {
+                self.built += 1;
+                Rc::new(look.draw())
+            });
+            self.kept.push(Kept { id, over, hash, row });
+        });
         Frame {
-            cols: cols as u16,
-            rows: self.rows.iter().map(|(_, row)| Rc::clone(row)).collect(),
-            caret,
-            offset,
-            history: term.history_size(),
+            cols,
+            rows: self.kept.iter().map(|kept| Rc::clone(&kept.row)).collect(),
+            caret: cursor.map(|cursor| (cursor.column, cursor.row)),
+            background: shades.theme.background,
         }
     }
 }
 
-fn cursor(engine: &Engine, focused: bool) -> Option<(CursorShape, Point)> {
-    let term = &engine.term;
-    let shape = term.cursor_style().shape;
-    if !term.mode().contains(TermMode::SHOW_CURSOR) || shape == CursorShape::Hidden {
-        return None;
-    }
-    let mut point = term.grid().cursor.point;
-    if term.grid()[point].flags.contains(Flags::WIDE_CHAR_SPACER) && point.column.0 > 0 {
-        point.column -= 1;
-    }
-    Some((if focused { shape } else { CursorShape::HollowBlock }, point))
-}
-
-fn columns(range: &SelectionRange, line: Line, cols: usize) -> Option<Range<usize>> {
-    if line < range.start.line || line > range.end.line {
-        return None;
-    }
-    let first = if range.is_block || line == range.start.line { range.start.column.0 } else { 0 };
-    let last = if range.is_block || line == range.end.line { range.end.column.0 } else { cols - 1 };
-    Some(first..last.min(cols - 1) + 1)
-}
-
-fn spans_line(&(start, end): &(Point, Point), line: Line, cols: usize) -> Option<Range<usize>> {
-    columns(&SelectionRange::new(start, end, false), line, cols)
+/// The columns of a row that a match covers.
+fn spans(found: &Match, row: usize, cols: usize) -> Option<Range<usize>> {
+    let ((first, start), (last, end)) = (found.start, found.end);
+    (first..=last).contains(&row).then(|| {
+        let start = if row == first { start } else { 0 };
+        let end = if row == last { end } else { cols - 1 };
+        start..end.min(cols - 1) + 1
+    })
 }
 
 struct Look<'a> {
     cells: &'a [Cell],
-    theme: &'a Theme,
-    engine: &'a Engine,
+    shades: &'a Shades,
     metrics: Metrics,
     selected: Option<Range<usize>>,
     /// The bool marks the match the find bar is on.
     found: Vec<(Range<usize>, bool)>,
     link: Option<Range<usize>>,
-    cursor: Option<(CursorShape, usize)>,
+    cursor: Option<(CursorStyle, usize)>,
+    wraps: bool,
 }
 
 struct Mix(u64);
@@ -189,11 +179,28 @@ impl Mix {
     }
 }
 
-fn color_bits(color: Ansi) -> u64 {
-    match color {
-        Ansi::Named(name) => name as u64,
-        Ansi::Indexed(index) => 1 << 24 | u64::from(index),
-        Ansi::Spec(c) => 2 << 24 | u64::from(c.r) << 16 | u64::from(c.g) << 8 | u64::from(c.b),
+/// Lets the cells say themselves what tells them apart.
+struct Hashed(Mix);
+
+impl Hasher for Hashed {
+    fn finish(&self) -> u64 {
+        self.0.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(8) {
+            let mut wide = [0; 8];
+            wide[..part.len()].copy_from_slice(part);
+            self.0.add(u64::from_le_bytes(wide));
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.0.add(value.into());
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.0.add(value as u64);
     }
 }
 
@@ -206,16 +213,9 @@ struct Ink {
 }
 
 impl Look<'_> {
-    fn hash(&self) -> u64 {
-        let mut mix = Mix(self.cells.len() as u64);
-        for cell in self.cells {
-            mix.add(u64::from(u32::from(cell.c)) << 16 | u64::from(cell.flags.bits()));
-            mix.add(color_bits(cell.fg) << 32 | color_bits(cell.bg));
-            if cell.extra.is_some() {
-                cell.zerowidth().unwrap_or_default().iter().for_each(|c| mix.add(u64::from(*c)));
-                mix.add(cell.underline_color().map_or(1 << 40, color_bits));
-            }
-        }
+    /// What lies over the cells, as a number.
+    fn over(&self) -> u64 {
+        let mut mix = Mix(0);
         if let Some(range) = &self.selected {
             mix.add(1);
             mix.range(range);
@@ -235,35 +235,42 @@ impl Look<'_> {
         mix.0
     }
 
+    fn hash(&self, over: u64) -> u64 {
+        let mut hasher = Hashed(Mix(over));
+        self.cells.hash(&mut hasher);
+        self.wraps.hash(&mut hasher);
+        hasher.finish()
+    }
+
     fn colors(&self, col: usize, cell: &Cell) -> (Color, Option<Color>) {
-        let overrides = self.engine.term.colors();
-        let resolve = |color| self.theme.resolve(color, overrides);
-        let mut text = resolve(cell.fg);
-        let mut back = (cell.bg != Ansi::Named(NamedColor::Background)).then(|| resolve(cell.bg));
-        if cell.flags.contains(Flags::INVERSE) {
-            let under = back.unwrap_or_else(|| resolve(cell.bg));
+        let theme = &self.shades.theme;
+        let style = cell.style;
+        let mut text = style.text.map_or(theme.text, |ink| self.shades.resolve(ink));
+        let mut back = style.back.map(|ink| self.shades.resolve(ink));
+        if style.inverse() {
+            let under = back.unwrap_or(theme.background);
             back = Some(text);
             text = under;
         }
-        if cell.flags.contains(Flags::DIM) {
-            text = Theme::dim(text);
+        if style.dim() {
+            text = Shades::dim(text);
         }
         if self.link.as_ref().is_some_and(|range| range.contains(&col)) {
-            text = self.theme.link;
+            text = theme.link;
         }
         if self.selected.as_ref().is_some_and(|range| range.contains(&col)) {
-            back = Some(self.theme.selection);
+            back = Some(theme.selection);
         }
         for (range, current) in &self.found {
             if range.contains(&col) {
-                back = Some(self.theme.found.alpha(if *current { 0.7 } else { 0.28 }));
+                back = Some(theme.found.alpha(if *current { 0.7 } else { 0.28 }));
             }
         }
-        if let Some((CursorShape::Block, at)) = self.cursor
-            && (at == col || (at + 1 == col && cell.flags.contains(Flags::WIDE_CHAR_SPACER)))
+        if let Some((CursorStyle::Block, at)) = self.cursor
+            && (at == col || (at + 1 == col && cell.wide == Wide::Spacer))
         {
-            text = self.theme.background;
-            back = Some(self.theme.cursor);
+            text = theme.background;
+            back = Some(theme.cursor);
         }
         (text, back)
     }
@@ -293,16 +300,9 @@ impl Look<'_> {
                     _ => fills.push((col as u16, col as u16 + 1, back)),
                 }
             }
-            let hidden = cell.flags.intersects(
-                Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
-            );
-            let ink = Ink {
-                color,
-                bold: cell.flags.contains(Flags::BOLD),
-                italic: cell.flags.contains(Flags::ITALIC),
-            };
-            let marks = cell.zerowidth().unwrap_or_default();
-            let wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let hidden = cell.style.hidden() || cell.wide == Wide::Spacer;
+            let ink = Ink { color, bold: cell.style.bold(), italic: cell.style.italic() };
+            let wide = cell.wide == Wide::Yes;
             if hidden || cell.c <= ' ' {
                 text.push(' ');
             } else if boxes::draws(cell.c) {
@@ -310,9 +310,9 @@ impl Look<'_> {
                 shape = boxes::draw(shape, cell.c, at, color);
                 drawn = true;
                 text.push(' ');
-            } else if wide || !marks.is_empty() || cell.c > '\u{24f}' {
+            } else if wide || !cell.more.is_empty() || cell.c > '\u{24f}' {
                 // Fallback fonts have their own widths, so these keep to their column alone.
-                let glyph = std::iter::once(cell.c).chain(marks.iter().copied()).collect();
+                let glyph = std::iter::once(cell.c).chain(cell.more.iter().copied()).collect();
                 pinned.push((col as u16, if wide { 2 } else { 1 }, glyph, ink));
                 text.push(' ');
             } else {
@@ -322,7 +322,10 @@ impl Look<'_> {
                 }
                 text.push(cell.c);
             }
-            if cell.flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+            let style = cell.style;
+            if style.underline().is_some()
+                || style.struck()
+                || style.overlined()
                 || self.link.as_ref().is_some_and(|range| range.contains(&col))
             {
                 shape = self.lines(shape, col, cell, color);
@@ -337,20 +340,20 @@ impl Look<'_> {
         });
 
         if let Some((cursor, col)) = self.cursor {
-            let color = self.theme.cursor;
-            let wide = self.cells[col].flags.contains(Flags::WIDE_CHAR);
+            let color = self.shades.theme.cursor;
+            let wide = self.cells.get(col).is_some_and(|cell| cell.wide == Wide::Yes);
             let (x, width) = (col as f32 * w, if wide { 2.0 * w } else { w });
             let line = (2.0 * px).max((1.5 / px).round() * px);
             let rects: &[[f32; 4]] = match cursor {
-                CursorShape::Beam => &[[x, 0.0, line, h]],
-                CursorShape::Underline => &[[x, h - line, width, line]],
-                CursorShape::HollowBlock => &[
+                CursorStyle::Bar => &[[x, 0.0, line, h]],
+                CursorStyle::Underline => &[[x, h - line, width, line]],
+                CursorStyle::Hollow => &[
                     [x, 0.0, width, px],
                     [x, h - px, width, px],
                     [x, px, px, h - 2.0 * px],
                     [x + width - px, px, px, h - 2.0 * px],
                 ],
-                CursorShape::Block | CursorShape::Hidden => &[],
+                CursorStyle::Block => &[],
             };
             for rect in rects {
                 shape = shape.rect(*rect, color);
@@ -358,8 +361,8 @@ impl Look<'_> {
             }
         }
 
-        let wraps = self.cells.last().is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE));
-        let mut row = GridRow::new(text, spans, style).color(self.theme.text).wraps(wraps);
+        let color = self.shades.theme.text;
+        let mut row = GridRow::new(text, spans, style).color(color).wraps(self.wraps);
         for (start, end, color) in fills {
             row = row.fill(start, end, color);
         }
@@ -379,42 +382,48 @@ impl Look<'_> {
         let x = col as f32 * w;
         let thick = (h / 16.0 / px).round().max(1.0) * px;
         let mut shape = shape;
-        if cell.flags.contains(Flags::STRIKEOUT) {
+        if cell.style.struck() {
             let y = (h * 0.55 / px).round() * px;
             shape = shape.rect([x, y, w, thick], color);
         }
-        let overrides = self.engine.term.colors();
-        let under = cell.underline_color().map_or(color, |c| self.theme.resolve(c, overrides));
+        if cell.style.overlined() {
+            shape = shape.rect([x, 0.0, w, thick], color);
+        }
+        let under = cell.style.line.map_or(color, |ink| self.shades.resolve(ink));
         let y = h - 2.0 * thick;
-        if cell.flags.contains(Flags::UNDERCURL) {
-            let (low, high) = (h - thick, h - 4.0 * thick);
-            let path = Path::new().move_to([x, low]).cubic_to(
-                [x + w * 0.4, low],
-                [x + w * 0.1, high],
-                [x + w * 0.5, high],
-            );
-            let path = path.cubic_to([x + w * 0.9, high], [x + w * 0.6, low], [x + w, low]);
-            shape.stroke_path(&path, thick, LineCap::Butt, under)
-        } else if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
-            shape.rect([x, y - 2.0 * thick, w, thick], under).rect([x, y, w, thick], under)
-        } else if cell.flags.contains(Flags::DOTTED_UNDERLINE) {
-            let step = 2.0 * thick;
-            let count = (w / step).ceil() as usize;
-            // Whole steps from the row's start, so dots stay even across cells.
-            let first = (x / step).ceil() * step;
-            (0..count)
-                .map(|n| first + n as f32 * step)
-                .filter(|at| *at < x + w)
-                .fold(shape, |shape, at| shape.rect([at, y, thick, thick], under))
-        } else if cell.flags.contains(Flags::DASHED_UNDERLINE) {
-            let dash = (w * 0.6 / px).round() * px;
-            shape.rect([x, y, dash, thick], under)
-        } else if cell.flags.contains(Flags::UNDERLINE)
-            || self.link.as_ref().is_some_and(|range| range.contains(&col))
-        {
-            shape.rect([x, y, w, thick], under)
-        } else {
-            shape
+        let linked = self.link.as_ref().is_some_and(|range| range.contains(&col));
+        let Some(underline) = cell.style.underline().or(linked.then_some(Underline::Single)) else {
+            return shape;
+        };
+        match underline {
+            Underline::Single => shape.rect([x, y, w, thick], under),
+            Underline::Double => {
+                shape.rect([x, y - 2.0 * thick, w, thick], under).rect([x, y, w, thick], under)
+            }
+            Underline::Curly => {
+                let (low, high) = (h - thick, h - 4.0 * thick);
+                let path = Path::new().move_to([x, low]).cubic_to(
+                    [x + w * 0.4, low],
+                    [x + w * 0.1, high],
+                    [x + w * 0.5, high],
+                );
+                let path = path.cubic_to([x + w * 0.9, high], [x + w * 0.6, low], [x + w, low]);
+                shape.stroke_path(&path, thick, LineCap::Butt, under)
+            }
+            Underline::Dotted => {
+                let step = 2.0 * thick;
+                let count = (w / step).ceil() as usize;
+                // Whole steps from the row's start, so dots stay even across cells.
+                let first = (x / step).ceil() * step;
+                (0..count)
+                    .map(|n| first + n as f32 * step)
+                    .filter(|at| *at < x + w)
+                    .fold(shape, |shape, at| shape.rect([at, y, thick, thick], under))
+            }
+            Underline::Dashed => {
+                let dash = (w * 0.6 / px).round() * px;
+                shape.rect([x, y, dash, thick], under)
+            }
         }
     }
 }

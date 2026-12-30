@@ -1,0 +1,12 @@
+[package]
+name = "t3-ghostty"
+version = "0.1.0"
+edition = "2024"
+publish = false
+links = "ghostty-vt"
+
+[dependencies]
+png = "0.18"
+
+[build-dependencies]
+sha2 = "0.11"

@@ -97,11 +97,11 @@ fn body(app: &App, cx: &mut Cx<App>, place: &Place, layout: &Layout) -> El {
         let hide = hide_button(app, place).map(|button| bar().child(el().grow(1.0)).child(button));
         return col().w_full().grow(1.0).min_h(0.0).children(hide).child(content);
     };
-    let content = content.child(panes(app, cx, place, group));
+    let content = content.child(panes(app, cx, place, group, layout.active.as_deref()));
     col().w_full().grow(1.0).min_h(0.0).child(strip(app, place, layout)).child(content)
 }
 
-fn panes(app: &App, cx: &mut Cx<App>, place: &Place, group: &Group) -> El {
+fn panes(app: &App, cx: &mut Cx<App>, place: &Place, group: &Group, active: Option<&str>) -> El {
     let across = group.direction == Direction::Horizontal;
     let mut panes = if across { row() } else { col() }
         .key(format!("panes:{}", group.terminals[0]))
@@ -109,11 +109,12 @@ fn panes(app: &App, cx: &mut Cx<App>, place: &Place, group: &Group) -> El {
         .min_w(0.0)
         .h_full();
     for (index, id) in group.terminals.iter().enumerate() {
+        let aside = group.terminals.len() > 1 && active != Some(id);
         if index > 0 {
             let line = el().fill(app.colors.hairline);
             panes = panes.child(if across { line.w(1.0).h_full() } else { line.h(1.0).w_full() });
         }
-        panes = panes.child(pane::view(app, cx, &state::key(place, id)));
+        panes = panes.child(pane::view(app, cx, &state::key(place, id), aside));
     }
     panes
 }

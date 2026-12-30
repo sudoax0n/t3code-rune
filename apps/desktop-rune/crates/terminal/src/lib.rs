@@ -10,7 +10,6 @@ mod input;
 mod keys;
 mod layout;
 mod links;
-mod mouse;
 mod palette;
 mod pane;
 mod pointer;

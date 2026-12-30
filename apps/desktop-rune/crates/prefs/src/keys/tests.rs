@@ -58,8 +58,36 @@ fn conditions_pick_between_rules_on_the_same_keys() {
     let new = ctrl(Key::Command('n'), false);
     assert_eq!(command(&app, &new).as_deref(), Some("chat.new"));
     when(&mut app, "terminalFocus", |_, _| true);
-    assert_eq!(command(&app, &new).as_deref(), Some("terminal.new"));
-    assert_eq!(command(&app, &ctrl(Key::Command('b'), false)), None);
+    assert_eq!(command(&app, &ctrl(Key::Command('n'), true)).as_deref(), Some("terminal.new"));
+}
+
+/// Control+J stays with the app, or nothing on the keyboard would hide the terminal.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn a_shell_gets_every_control_key_but_the_one_that_hides_it() {
+    let mut app = app();
+    for name in ["terminalFocus", "terminalOpen", "threadTabs", "rightPanelOpen", "isDesktop"] {
+        when(&mut app, name, |_, _| true);
+    }
+    for key in ('a'..='z').chain("0123456789[]\\/-=;',.`".chars()).filter(|key| *key != 'j') {
+        let found = command(&app, &ctrl(Key::Command(key), false));
+        assert_eq!(found, None, "Control+{key}");
+    }
+    for (key, does) in [('o', "split"), ('d', "splitVertical"), ('n', "new"), ('w', "close")] {
+        let found = command(&app, &ctrl(Key::Command(key), true));
+        assert_eq!(found, Some(format!("terminal.{does}")), "Control+Shift+{key}");
+    }
+}
+
+#[test]
+fn a_shortcut_someone_chose_stays_even_where_a_shell_wants_the_key() {
+    let own = parsed(&[("ctrl+d", "terminal.split", "terminalFocus")]).remove(0);
+    assert_eq!(beside_shells(&own), [own]);
+    let label = |platform| {
+        chord_in(&defaults(), "terminal.close", platform).map(|chord| chord.label_on(platform))
+    };
+    assert_eq!(label(KeyPlatform::Mac).as_deref(), Some("⌘W"));
+    assert_eq!(label(KeyPlatform::Linux).as_deref(), Some("Ctrl+Shift+W"));
 }
 
 #[test]

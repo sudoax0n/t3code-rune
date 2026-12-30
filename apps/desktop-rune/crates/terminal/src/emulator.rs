@@ -1,23 +1,29 @@
 //! One terminal's screen and history. Output is parsed off the UI thread, which only reads the
 //! cells it is about to draw.
 
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::ops::Range;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use alacritty_terminal::Term;
-use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point, Side};
-use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::cell::Cell;
-use alacritty_terminal::term::{Config, TermMode};
-use alacritty_terminal::vte::ansi::Processor;
 use serde_json::Value;
+use t3_ghostty::{
+    Bitmap, Grain, Heard, Image, KeyPress, Match, Mode, MouseAction, MouseButton, MousePlace,
+    Picture, Pointer, Scroll, Scrollbar, Terminal,
+};
 
 use crate::palette::Theme;
 use crate::sequence::Cut;
 
 const SCROLLBACK: usize = 10_000;
+/// A program that holds back drawing for longer than this has likely forgotten to end it.
+const HOLD: Duration = Duration::from_secs(1);
+/// The server looks once a second for what runs in a shell, and takes a while on a busy machine.
+const NOTICED: Duration = Duration::from_secs(3);
+/// A shell's line editor turns this on (bracketed paste) as it starts to read a command.
+const PROMPT: &[u8] = b"\x1b[?2004h";
+/// Turns off what only a running program can want: the Kitty keyboard protocol, xterm's
+/// `modifyOtherKeys`, and reports of the mouse and focus. Shows the cursor.
+const TIDY: &[u8] = b"\x1b[=0u\x1b[>4m\x1b[?9;1000;1002;1003;1004l\x1b[?25h";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Size {
@@ -34,26 +40,21 @@ impl Size {
     }
 }
 
-impl Dimensions for Size {
-    fn total_lines(&self) -> usize {
-        self.rows
-    }
-
-    fn screen_lines(&self) -> usize {
-        self.rows
-    }
-
-    fn columns(&self) -> usize {
-        self.cols
-    }
+/// A lock whose holders take turns. The thread that parses takes it again and again, and without
+/// this the UI could wait for as long as output keeps coming.
+pub struct FairMutex<T> {
+    value: Mutex<T>,
+    next: Mutex<()>,
 }
 
-#[derive(Clone, Default)]
-pub struct Outbox(Arc<Mutex<Vec<Event>>>);
+impl<T> FairMutex<T> {
+    pub fn new(value: T) -> Self {
+        Self { value: Mutex::new(value), next: Mutex::new(()) }
+    }
 
-impl EventListener for Outbox {
-    fn send_event(&self, event: Event) {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(event);
+    pub fn lock(&self) -> MutexGuard<'_, T> {
+        let _next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+        self.value.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -67,13 +68,11 @@ pub struct Effects {
 }
 
 pub struct Engine {
-    pub term: Term<Outbox>,
-    pub theme: Theme,
+    term: Terminal,
+    theme: Theme,
     /// Device pixels per cell, for programs that ask.
-    pub cell: (u16, u16),
+    cell: (u16, u16),
     pub title: Option<String>,
-    parser: Processor,
-    outbox: Outbox,
     cut: Cut,
     /// What this window has room for, and the smallest grid of everyone watching.
     room: Size,
@@ -81,52 +80,77 @@ pub struct Engine {
     /// Where to resume after a lost connection.
     generation: Option<String>,
     sequence: Option<u64>,
-    /// Lines of the main screen. A full-screen program hides that screen but keeps all of it.
-    main_lines: usize,
+    /// Counts new screens, whose rows have nothing to do with those of the last one.
+    pub life: u64,
+    /// When the last prompt began, if it did with modes on that a program had set and not turned
+    /// off. It may also be a program that is starting.
+    untidy: Option<Instant>,
 }
 
-fn new_term(size: Size, outbox: &Outbox) -> Term<Outbox> {
-    let config =
-        Config { scrolling_history: SCROLLBACK, kitty_keyboard: true, ..Config::default() };
-    Term::new(config, &size, outbox.clone())
+fn new_term(size: Size, cell: (u16, u16), theme: &Theme) -> Terminal {
+    let mut term = Terminal::new(size.cols as u16, size.rows as u16, SCROLLBACK);
+    term.resize(size.cols as u16, size.rows as u16, (cell.0.into(), cell.1.into()));
+    term.set_colors(&theme.colors(), theme.dark);
+    term
 }
 
 impl Engine {
     pub fn new(theme: Theme) -> Self {
-        let outbox = Outbox::default();
+        let cell = (8, 16);
         Self {
-            term: new_term(Size::DEFAULT, &outbox),
+            term: new_term(Size::DEFAULT, cell, &theme),
             theme,
-            cell: (8, 16),
+            cell,
             title: None,
-            parser: Processor::new(),
-            outbox,
             cut: Cut::Ground,
             room: Size::DEFAULT,
             shared: None,
             generation: None,
             sequence: None,
-            main_lines: 0,
+            life: 0,
+            untidy: None,
         }
     }
 
     pub fn size(&self) -> Size {
-        Size { cols: self.term.columns(), rows: self.term.screen_lines() }
+        Size { cols: self.term.columns().into(), rows: self.term.rows().into() }
     }
 
     pub fn room(&self) -> Size {
         self.room
     }
 
-    /// About what the lines take in memory. Each one is as wide as the grid, however short its text.
-    pub fn bytes(&self) -> usize {
-        let hidden = if self.mode().contains(TermMode::ALT_SCREEN) { self.main_lines } else { 0 };
-        (self.term.total_lines() + hidden) * self.term.columns() * size_of::<Cell>()
+    pub fn cell(&self) -> (u16, u16) {
+        self.cell
     }
 
-    pub fn fit(&mut self, room: Size) {
+    /// What the program is to hear of it, if it asked to.
+    pub fn fit(&mut self, room: Size, cell: (u16, u16)) -> String {
+        self.cell = cell;
         self.room = Size { cols: room.cols.clamp(2, 1000), rows: room.rows.clamp(1, 500) };
-        self.term.resize(self.room.smaller(self.shared));
+        self.resize()
+    }
+
+    fn resize(&mut self) -> String {
+        let Size { cols, rows } = self.room.smaller(self.shared);
+        let cell = (self.cell.0.into(), self.cell.1.into());
+        text(self.term.resize(cols as u16, rows as u16, cell).reply)
+    }
+
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// What the program is to hear of it, if it asked to.
+    pub fn set_theme(&mut self, theme: Theme) -> Option<&'static str> {
+        if theme == self.theme {
+            return None;
+        }
+        let turned = theme.dark != self.theme.dark;
+        self.theme = theme;
+        self.term.set_colors(&self.theme.colors(), self.theme.dark);
+        let tells = turned && self.term.mode(Mode::ReportColorScheme);
+        tells.then_some(if self.theme.dark { "\x1b[?997;1n" } else { "\x1b[?997;2n" })
     }
 
     /// Follows the grid the server settled on, from a snapshot or an activity event.
@@ -134,7 +158,7 @@ impl Engine {
         let side = |key: &str| event.get(key).and_then(Value::as_u64).map(|n| n as usize);
         if let (Some(cols @ 2..), Some(rows @ 1..)) = (side("cols"), side("rows")) {
             self.shared = Some(Size { cols, rows });
-            self.term.resize(self.room.smaller(self.shared));
+            self.resize();
         }
     }
 
@@ -166,8 +190,9 @@ impl Engine {
     }
 
     pub fn reset(&mut self) {
-        self.term = new_term(self.room.smaller(self.shared), &self.outbox);
-        self.parser = Processor::new();
+        self.term = new_term(self.room.smaller(self.shared), self.cell, &self.theme);
+        self.life += 1;
+        self.untidy = None;
         self.cut = Cut::Ground;
         self.generation = None;
         self.sequence = None;
@@ -189,150 +214,258 @@ impl Engine {
     }
 
     pub fn advance(&mut self, bytes: &[u8]) -> Effects {
-        let selected = self.selected_tail();
-        self.parser.advance(&mut self.term, bytes);
-        if !self.mode().contains(TermMode::ALT_SCREEN) {
-            self.main_lines = self.term.total_lines();
-        }
-        self.settle(selected)
-    }
-
-    /// When a program holds back drawing (a synchronized update) and never says it is done.
-    pub fn held_until(&self) -> Option<Instant> {
-        self.parser.sync_timeout().sync_timeout()
-    }
-
-    pub fn release(&mut self) -> Effects {
-        let selected = self.selected_tail();
-        self.parser.stop_sync(&mut self.term);
-        self.settle(selected)
-    }
-
-    fn settle(&mut self, selected: Option<String>) -> Effects {
-        if selected.is_some() && selected != self.selected_tail() {
-            self.term.selection = None;
-        }
-        let events = {
-            let mut outbox = self.outbox.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if outbox.is_empty() {
-                return Effects::default();
-            }
-            std::mem::take(&mut *outbox)
-        };
+        let selected = self.selected_end();
         let mut effects = Effects::default();
-        for event in events {
-            match event {
-                Event::PtyWrite(text) => effects.reply += &text,
-                Event::ColorRequest(index, answer) => {
-                    effects.reply += &answer(self.theme.answer(index, self.term.colors()));
-                }
-                Event::TextAreaSizeRequest(answer) => {
-                    let Size { cols, rows } = self.size();
-                    effects.reply += &answer(WindowSize {
-                        num_lines: rows as u16,
-                        num_cols: cols as u16,
-                        cell_width: self.cell.0,
-                        cell_height: self.cell.1,
-                    });
-                }
-                Event::Title(title) => self.title = Some(title).filter(|t| !t.trim().is_empty()),
-                Event::ResetTitle => self.title = None,
-                Event::Bell => effects.bell = true,
-                Event::ClipboardStore(_, text) => effects.copy = Some(text),
-                _ => {}
+        let mut rest = bytes;
+        while let Some(at) = rest.windows(PROMPT.len()).position(|part| part == PROMPT) {
+            let (before, prompt) = rest.split_at(at);
+            self.read(before, &mut effects);
+            self.untidy = self.in_use().then(Instant::now);
+            // Programs turn it on once and off as they end, and so do shells around each command.
+            // On already, it was left so by a program that did neither.
+            if self.bracketed_paste() && !self.full_screen() {
+                self.clean_up();
             }
+            self.read(PROMPT, &mut effects);
+            rest = &prompt[PROMPT.len()..];
+        }
+        self.read(rest, &mut effects);
+        if selected.is_some() && selected != self.selected_end() {
+            self.term.clear_selection();
         }
         effects
     }
 
-    /// The end of the selected text, enough to notice output overwriting it.
-    fn selected_tail(&self) -> Option<String> {
-        let range = self.term.selection.as_ref()?.to_range(&self.term)?;
-        let first = Line(range.end.line.0 - self.term.screen_lines() as i32);
-        let start =
-            if range.start.line < first { Point::new(first, Column(0)) } else { range.start };
-        Some(self.term.bounds_to_string(start, range.end))
-    }
-
-    pub fn mode(&self) -> TermMode {
-        *self.term.mode()
-    }
-
-    pub fn offset(&self) -> usize {
-        self.term.grid().display_offset()
-    }
-
-    pub fn scroll(&mut self, scroll: Scroll) {
-        self.term.scroll_display(scroll);
-    }
-
-    /// The buffer's place for a visible cell.
-    pub fn point(&self, col: usize, row: usize) -> Point {
-        let Size { cols, rows } = self.size();
-        let line = row.min(rows - 1) as i32 - self.offset() as i32;
-        Point::new(Line(line), Column(col.min(cols - 1)))
-    }
-
-    pub fn select(&mut self, kind: SelectionType, point: Point, side: Side) {
-        self.term.selection = Some(Selection::new(kind, point, side));
-    }
-
-    pub fn select_to(&mut self, point: Point, side: Side) {
-        if let Some(selection) = &mut self.term.selection {
-            selection.update(point, side);
+    fn read(&mut self, bytes: &[u8], effects: &mut Effects) {
+        let Heard { reply, bell, copy, title } = self.term.write(bytes);
+        effects.reply += &text(reply);
+        effects.bell |= bell;
+        effects.copy = copy.or(effects.copy.take());
+        if title {
+            self.title = Some(self.term.title()).filter(|title| !title.trim().is_empty());
         }
     }
 
+    /// Whether modes are on that only a running program uses.
+    fn in_use(&self) -> bool {
+        self.term.kitty_keyboard()
+            || self.term.mouse()
+            || self.term.mode(Mode::FocusEvents)
+            || !self.term.mode(Mode::CursorVisible)
+    }
+
+    /// Whether a program would have been noticed by now, had it been the one to start that prompt.
+    pub fn needs_tidying(&self) -> bool {
+        self.untidy.is_some_and(|since| since.elapsed() > NOTICED)
+    }
+
+    /// Nothing but the shell runs. A program that ended without cleaning up has left it a terminal
+    /// in which Control+L types `8;5u` and the mouse types coordinates.
+    pub fn tidy(&mut self) {
+        // Half a sequence may have arrived, whose rest would be printed after this. It can wait.
+        if self.term.between_sequences() {
+            self.clean_up();
+        }
+    }
+
+    fn clean_up(&mut self) {
+        if self.untidy.take().is_some() && self.in_use() {
+            self.term.write(TIDY);
+        }
+    }
+
+    /// When a program holds back drawing (a synchronized update) and never says it is done.
+    pub fn held_until(&self) -> Option<Instant> {
+        self.term.held().map(|since| since + HOLD)
+    }
+
+    pub fn release(&mut self) {
+        self.term.release();
+    }
+
+    pub fn picture(&mut self) -> Picture<'_> {
+        self.term.picture()
+    }
+
+    pub fn images(&self) -> Vec<Image> {
+        self.term.images()
+    }
+
+    pub fn bitmap(&self, id: u32) -> Option<Bitmap> {
+        self.term.bitmap(id)
+    }
+
+    /// Whether a full screen program is up.
+    pub fn full_screen(&self) -> bool {
+        self.term.alternate()
+    }
+
+    /// Whether the program takes the mouse.
+    pub fn mouse(&self) -> bool {
+        self.term.mouse()
+    }
+
+    /// Whether it hears of the pointer moving with nothing held.
+    pub fn hover(&self) -> bool {
+        self.term.mode(Mode::MouseAny)
+    }
+
+    /// Whether scrolling presses the arrow keys, as pagers expect.
+    pub fn wheel_presses_keys(&self) -> bool {
+        self.full_screen() && self.term.mode(Mode::AlternateScroll)
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.term.mode(Mode::BracketedPaste)
+    }
+
+    pub fn focus_events(&self) -> bool {
+        self.term.mode(Mode::FocusEvents)
+    }
+
+    pub fn scrollbar(&self) -> Scrollbar {
+        self.term.scrollbar()
+    }
+
+    pub fn scroll(&mut self, scroll: Scroll) {
+        self.term.scroll(scroll);
+    }
+
+    pub fn scroll_page(&mut self, up: bool) {
+        let rows = self.size().rows as isize;
+        self.scroll(Scroll::By(if up { -rows } else { rows }));
+    }
+
+    /// The row of the buffer a visible one shows.
+    pub fn row_at(&self, visible: usize) -> usize {
+        self.scrollbar().offset + visible
+    }
+
+    pub fn press(&mut self, at: Pointer, grain: Grain) {
+        self.term.press(at, grain);
+    }
+
+    pub fn drag(&mut self, to: Pointer, block: bool) -> bool {
+        self.term.drag(to, block)
+    }
+
     pub fn select_all(&mut self) {
-        let (first, last) = (self.term.topmost_line(), self.term.bottommost_line());
-        self.select(SelectionType::Simple, Point::new(first, Column(0)), Side::Left);
-        self.select_to(Point::new(last, self.term.last_column()), Side::Right);
+        self.term.select_all();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.term.clear_selection();
     }
 
     pub fn has_selection(&self) -> bool {
-        self.term.selection.as_ref().is_some_and(|selection| !selection.is_empty())
+        self.term.has_selection()
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        self.term.selection_to_string().filter(|text| !text.is_empty())
+        self.term.selected_text().filter(|text| !text.is_empty())
+    }
+
+    /// The end of the selected text, enough to notice output overwriting it.
+    fn selected_end(&self) -> Option<String> {
+        self.term.selected_end(self.size().rows)
     }
 
     /// The selected rows, counted from the top of the history as people count them.
     pub fn selected_lines(&self) -> Option<(usize, usize)> {
-        let range = self.term.selection.as_ref()?.to_range(&self.term)?;
-        let top = self.term.topmost_line().0;
-        let number = |line: Line| (line.0 - top + 1) as usize;
-        Some((number(range.start.line), number(range.end.line)))
+        let Range { start, end } = self.term.selected_rows()?;
+        Some((start + 1, end))
+    }
+
+    /// Looks for text in the screen and history, from the newest line up. Doing so again takes in
+    /// new output, and no text ends it.
+    pub fn find(&mut self, text: &str) {
+        self.term.find(text);
+        if !text.is_empty() && self.term.found().1.is_none() {
+            self.term.find_next(true);
+        }
+    }
+
+    pub fn find_next(&mut self, older: bool) {
+        self.term.find_next(older);
+    }
+
+    /// How many matches there are, and which one is current, counted from the oldest.
+    pub fn found(&self) -> (usize, Option<usize>) {
+        self.term.found()
+    }
+
+    pub fn matches(&mut self) -> Vec<Match> {
+        self.term.matches()
+    }
+
+    /// A row's characters, and whether its line goes on in the next row.
+    pub fn row(&self, row: usize) -> Option<(Vec<t3_ghostty::Cell>, bool)> {
+        self.term.row(row)
+    }
+
+    pub fn link(&self, row: usize, column: usize) -> Option<String> {
+        self.term.link(row, column)
+    }
+
+    pub fn key(&mut self, press: &KeyPress) -> String {
+        text(self.term.key(press))
+    }
+
+    /// The flag says the report holds raw bytes, not text.
+    pub fn mouse_input(
+        &mut self,
+        action: MouseAction,
+        button: Option<MouseButton>,
+        place: MousePlace,
+        mods: t3_ghostty::Mods,
+        held: bool,
+    ) -> (String, bool) {
+        let bytes = self.term.mouse_input(action, button, place, mods, held);
+        if bytes.is_ascii() || self.term.mode(Mode::MouseUtf8) {
+            return (text(bytes), false);
+        }
+        (bytes.into_iter().map(char::from).collect(), true)
+    }
+
+    /// Makes the history smaller in memory. Says whether there is more to do.
+    pub fn compress(&mut self) -> bool {
+        self.term.compress()
+    }
+
+    #[cfg(test)]
+    pub fn all_text(&self) -> String {
+        self.term.all_text()
     }
 }
 
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into())
+}
+
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use rune::Color;
     use serde_json::json;
 
-    fn engine() -> Engine {
+    pub fn engine() -> Engine {
         let c = Color::srgb(0xffffff);
-        let theme = Theme { text: c, background: c, cursor: c, selection: c, found: c, link: c };
-        Engine::new(theme)
+        Engine::new(Theme {
+            text: c,
+            background: Color::srgb(0),
+            cursor: c,
+            selection: c,
+            found: c,
+            link: c,
+            dark: true,
+        })
     }
 
-    fn text(engine: &Engine) -> String {
-        let (first, last) = (engine.term.topmost_line(), engine.term.bottommost_line());
-        let end = Point::new(last, engine.term.last_column());
-        engine.term.bounds_to_string(Point::new(first, Column(0)), end).trim_end().to_owned()
-    }
-
-    #[test]
-    fn counts_the_lines_behind_a_full_screen_program() {
-        let mut engine = engine();
-        engine.advance("line\r\n".repeat(2_000).as_bytes());
-        let log = engine.bytes();
-        engine.advance(b"\x1b[?1049h");
-        assert!(engine.bytes() > log);
-        engine.advance(b"\x1b[?1049l");
-        assert_eq!(engine.bytes(), log);
+    /// `x` counts columns, and its fraction is the place in one.
+    fn pointer(x: f64, row: u16) -> Pointer {
+        let y = f64::from(row) * 16.0 + 8.0;
+        Pointer { column: x as u16, row, x: x * 8.0, y, cell_width: 8, height: 384 }
     }
 
     #[test]
@@ -351,30 +484,49 @@ mod tests {
         });
         let history = engine.begin(&more).to_owned();
         engine.advance(history.as_bytes());
-        assert_eq!(text(&engine), "one two three");
+        assert_eq!(engine.all_text(), "one two three");
         assert_eq!(engine.begin(&more), "");
 
         let restarted = json!({ "history": "new", "sequence": 1, "sessionGeneration": "h" });
         let history = engine.begin(&restarted).to_owned();
         engine.advance(history.as_bytes());
-        assert_eq!(text(&engine), "new");
+        assert_eq!(engine.all_text(), "new");
     }
 
     #[test]
     fn output_clears_a_selection_only_when_it_changes_the_selected_text() {
         let mut engine = engine();
         engine.advance(b"hello\r\n");
-        engine.select(SelectionType::Lines, Point::new(Line(0), Column(1)), Side::Left);
+        engine.press(pointer(1.1, 0), Grain::Line);
+        assert_eq!(engine.selected_text().as_deref(), Some("hello"));
         engine.advance(b"more\r\n");
-        assert_eq!(engine.selected_text().as_deref(), Some("hello\n"));
+        assert_eq!(engine.selected_text().as_deref(), Some("hello"));
         engine.advance(b"\x1b[Hjelly");
         assert!(!engine.has_selection());
+    }
+
+    #[test]
+    fn a_word_grows_by_words_and_a_block_stays_square() {
+        let mut engine = engine();
+        engine.advance(b"one two three\r\nfour five six\r\n");
+        engine.press(pointer(5.1, 0), Grain::Word);
+        assert_eq!(engine.selected_text().as_deref(), Some("two"));
+        engine.drag(pointer(9.9, 0), false);
+        assert_eq!(engine.selected_text().as_deref(), Some("two three"));
+        engine.press(pointer(0.1, 0), Grain::Cell);
+        assert!(!engine.has_selection());
+        engine.drag(pointer(3.9, 1), true);
+        assert_eq!(engine.selected_text().as_deref(), Some("one\nfour"));
+        assert_eq!(engine.selected_lines(), Some((1, 2)));
     }
 
     #[test]
     fn answers_and_asks() {
         let mut engine = engine();
         assert_eq!(engine.advance(b"\x1b[6n").reply, "\x1b[1;1R");
+        assert!(engine.advance(b"\x1b[c").reply.starts_with("\x1b[?62;"));
+        assert_eq!(engine.advance(b"\x1b]11;?\x07").reply, "\x1b]11;rgb:0000/0000/0000\x07");
+        assert_eq!(engine.advance(b"\x1b[14t").reply, "\x1b[4;384;640t");
         assert!(engine.advance(b"\x07").bell);
         engine.advance(b"\x1b]2;build\x07");
         assert_eq!(engine.title.as_deref(), Some("build"));
@@ -383,10 +535,94 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_asked_hears_when_the_theme_turns_light() {
+        let mut engine = engine();
+        let light = Theme { dark: false, ..*engine.theme() };
+        let dark = *engine.theme();
+        assert_eq!(engine.set_theme(light), None);
+        engine.advance(b"\x1b[?2031h");
+        assert_eq!(engine.set_theme(dark), Some("\x1b[?997;1n"));
+        assert_eq!(engine.advance(b"\x1b[?996n").reply, "\x1b[?997;1n");
+    }
+
+    #[test]
     fn the_smallest_window_sets_the_grid() {
         let mut engine = engine();
-        engine.fit(Size { cols: 120, rows: 40 });
+        engine.fit(Size { cols: 120, rows: 40 }, (8, 16));
         engine.share(&json!({ "cols": 90, "rows": 50 }));
         assert_eq!(engine.size(), Size { cols: 90, rows: 40 });
+    }
+
+    #[test]
+    fn a_shell_gets_a_clean_terminal_back_from_a_program_that_died() {
+        const RUN: &[u8] = b"\x1b[?2004h$ \x1b[?2004l";
+        let mut engine = engine();
+        engine.advance(RUN);
+        engine.advance(b"\x1b[?2004h\x1b[>1u\x1b[?1003h\x1b[?25l");
+        engine.tidy();
+        assert!(engine.in_use(), "it still runs");
+        engine.advance(b"Killed\r\n\x1b[?2004h$ ");
+        assert!(!engine.in_use());
+
+        // This looks the same until the server says that nothing runs.
+        engine.advance(RUN);
+        engine.advance(b"\x1b[>1u\x1b[?2004h");
+        assert!(engine.in_use());
+        engine.tidy();
+        assert!(!engine.in_use());
+
+        // A shell that turns the protocol on for itself keeps it.
+        engine.advance(RUN);
+        engine.advance(b"\x1b[?2004h$ \x1b[=5u");
+        engine.tidy();
+        assert!(engine.in_use());
+    }
+
+    #[test]
+    fn cleaning_up_waits_for_the_rest_of_a_sequence() {
+        let mut engine = engine();
+        engine.advance(b"\x1b[?2004h$ \x1b[?2004l\x1b[>1u\x1b[?2004h");
+        // What `clear` prints, in two pieces.
+        engine.advance(b"\x1b[H\x1b[2J\x1b[3");
+        engine.tidy();
+        engine.advance(b"Jdone");
+        assert_eq!(engine.all_text().trim(), "done");
+        engine.tidy();
+        assert!(!engine.in_use());
+    }
+
+    #[test]
+    fn programs_show_pictures() {
+        let mut engine = engine();
+        // Two pixels, red and half see-through blue, over four columns and two rows.
+        engine.advance(b"\r\n\x1b_Ga=T,f=32,s=2,v=1,c=4,r=2;/wAA/wAA/4A=\x1b\\");
+        engine.picture();
+        let images = engine.images();
+        assert_eq!((images.len(), images[0].place), (1, [0, 16, 32, 32]));
+        assert_eq!(images[0].part, [0, 0, 2, 1]);
+        let bitmap = engine.bitmap(images[0].id).unwrap();
+        assert_eq!((bitmap.width, bitmap.height), (2, 1));
+        assert_eq!(bitmap.rgba, [255, 0, 0, 255, 0, 0, 255, 128]);
+        // A program that asks whether it can.
+        let asked = engine.advance(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+        assert_eq!(asked.reply, "\x1b_Gi=31;OK\x1b\\");
+    }
+
+    #[test]
+    fn finds_from_the_newest_line_up() {
+        let mut engine = engine();
+        let lines: String = (0..100).map(|n| format!("Line {n}\r\n")).collect();
+        engine.advance(lines.as_bytes());
+        engine.find("line 9");
+        assert_eq!(engine.found(), (11, Some(10)));
+        engine.find_next(true);
+        assert_eq!(engine.found(), (11, Some(9)));
+        let current: Vec<_> = engine.matches().into_iter().filter(|it| it.current).collect();
+        assert_eq!((current[0].start, current[0].end), ((98, 0), (98, 5)));
+        engine.advance(b"line 99\r\n");
+        engine.find("line 9");
+        assert_eq!(engine.found(), (12, Some(9)));
+        engine.find("");
+        assert_eq!(engine.found(), (0, None));
     }
 }
