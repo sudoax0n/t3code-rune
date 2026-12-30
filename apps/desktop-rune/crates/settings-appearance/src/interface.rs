@@ -12,7 +12,7 @@ use t3_settings_general::advanced;
 use t3_ui::{CONTROL_WIDTH, Select, SelectOption, SettingsRow, SettingsSection, Toggle, font};
 
 use crate::page::Page;
-use crate::{details, row_layout};
+use crate::{background, details, row_layout};
 
 /// A setting's row, with a reset while it is not at its default.
 pub(crate) fn setting(
@@ -220,6 +220,7 @@ pub(crate) fn section(app: &App) -> El {
     }));
     let folded = std::iter::once(panel_animations(app)).chain(identification(app)).collect();
     SettingsSection::new(t(app, "Interface", &[]))
+        .row(background::setting(app))
         .row(contrast.build(app))
         .row(shared.build(app))
         .row(chat.build(app))

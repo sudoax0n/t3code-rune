@@ -3,7 +3,6 @@
 // Without this, Windows opens a console window next to the app.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod planet;
 mod resume;
 mod stats;
 mod web_links;
@@ -56,7 +55,6 @@ fn register(app: &mut App) {
     t3_markdown::register(app);
     t3_sidebar_row::register(app);
     t3_sidebar_chrome::register(app);
-    planet::register(app);
     stats::register(app);
     // Before the sidebar, whose next thread is only wanted when no tab is left.
     t3_thread_tabs::register(app);
@@ -232,7 +230,7 @@ fn thread(app: &App, cx: &mut Cx<App>) -> El {
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .children(planet::backdrop(app, app.route != Route::Home))
+        .children(t3_settings_appearance::background::layer(app))
         .children(t3_thread_tabs::header(app, cx))
         .child(chat)
         .child(slot(Slot::Terminal, cx));

@@ -1,5 +1,6 @@
 //! Appearance: themes, editor, import, fonts, motion.
 
+pub mod background;
 mod cards;
 pub mod color;
 mod details;
@@ -27,6 +28,7 @@ use t3_core::App;
 
 pub fn register(app: &mut App) {
     library::register(app);
+    background::register(app);
     editor::register(app);
     fonts::register(app);
     row_layout::register(app);

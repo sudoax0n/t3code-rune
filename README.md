@@ -1,7 +1,7 @@
 # T3 Code Rune
 
 > [!NOTE]
-> This is an unofficial personal fork of [T3 Code Rune](https://github.com/vkpdeveloper/t3code-rune), not affiliated with T3 Tools, Inc. or Rune's maintainers. The `planet` branch adds the Planet theme and a line with speed, cache and context under the composer.
+> This is an unofficial personal fork of [T3 Code Rune](https://github.com/vkpdeveloper/t3code-rune), not affiliated with T3 Tools, Inc. or Rune's maintainers. The `planet` branch adds a background picture of your choice, the Planet colors and a line with speed, cache and context under the composer.
 
 A native desktop client for coding agents. It comes with a local T3 Code server.
 **This is an unofficial fork. T3 Tools, Inc. does not make, maintain or endorse it.**
