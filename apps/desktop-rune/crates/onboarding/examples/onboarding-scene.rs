@@ -151,7 +151,7 @@ impl Connector for Stub {
                     access_token: String::new(),
                     client,
                 };
-                Ok(Link { id: HOME.into(), environment })
+                Ok(Link { id: HOME.into(), environment, build: String::new() })
             }
         }
     }
