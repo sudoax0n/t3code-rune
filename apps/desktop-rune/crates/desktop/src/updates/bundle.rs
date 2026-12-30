@@ -211,11 +211,11 @@ impl Bundle {
         fs::create_dir_all(&unpacked).map_err(|error| explain(&error.to_string()))?;
         unpack_zip(zip, &unpacked)?;
         let new = find_app_bundle(&unpacked)?;
-        let new = compressed(&new).unwrap_or(new);
         // An app signed by a known developer is only replaced by one from the same developer.
         // Without that, the checksum in the release is all there is to go by.
         let own = bundle_info(&self.app)?;
         let team = own.team.map_or(MacTeamPolicy::Disabled, MacTeamPolicy::TeamId);
+        let new = compressed(&new).unwrap_or(new);
         verify_bundle(&new, &own.id, &team, false)?;
         if bundle_info(&new)?.version != version {
             return Err("The download is another version than the release says.".into());
