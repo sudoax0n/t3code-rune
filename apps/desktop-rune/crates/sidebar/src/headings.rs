@@ -73,24 +73,30 @@ pub fn shelf(app: &App, section: Section, threads: usize, open: bool, target: bo
     el().w_full().pt(8.0).pb(2.0).child(line)
 }
 
-/// The most pressing thing among threads a closed folder hides.
+/// Over the threads that need the person. It has nothing to press, as they are always on show.
+pub fn needs_you(app: &App, key: &str, threads: usize) -> El {
+    let name = t(app, "Needs you", &[]);
+    let words = text(name.clone()).font(font::SMALL_MEDIUM).color(app.colors.text_muted);
+    let line = row().w_full().h(28.0).px(8.0).gap(6.0).items_center().role("heading").label(name);
+    el().w_full().pt(8.0).pb(2.0).child(line.child(words).child(count(app, key, threads)))
+}
+
+/// The most pressing thing among threads a closed folder hides. Those that need the person are
+/// never in one.
 fn folder_dot(app: &App, folder: &Folder) -> Option<El> {
     let store = app.get::<Store>();
     let c = &app.colors;
     let rank = folder.hidden.iter().filter_map(|thread| {
-        let status = store.status(thread);
         let unread = store.thread(thread).is_some_and(|it| it.is_unread());
-        if status.needs_user() {
+        if store.status(thread) == ThreadStatus::Failed {
             Some(0)
-        } else if status == ThreadStatus::Failed {
-            Some(1)
         } else if store.thread(thread).is_some_and(|it| it.is_working()) {
-            Some(2)
+            Some(1)
         } else {
-            unread.then_some(3)
+            unread.then_some(2)
         }
     });
-    let color = [c.attention, c.error, c.link, c.success][rank.min()?];
+    let color = [c.error, c.link, c.success][rank.min()?];
     Some(status_dot(color, 8.0))
 }
 

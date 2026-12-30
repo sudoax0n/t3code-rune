@@ -227,7 +227,10 @@ pub fn place_at(list: &List, lift: &Lift, key: &str, below: bool) -> Option<Plac
     let place = match &list.row(key)?.kind {
         Kind::Thread { thread, .. } if lift.threads.contains(thread) => return None,
         Kind::Thread { section: Section::Settled, .. } => top(Section::Settled),
-        Kind::Thread { section: Section::Working | Section::Snoozed, .. } => return None,
+        Kind::Thread {
+            section: Section::NeedsYou | Section::Working | Section::Snoozed, ..
+        } => return None,
+        Kind::NeedsYou(_) => return None,
         Kind::Thread { section: Section::Active, .. } if list.in_folders => top(Section::Active),
         Kind::Thread { thread, section, group } => {
             let group = group.clone().filter(|_| lift.group.is_none());
@@ -236,7 +239,7 @@ pub fn place_at(list: &List, lift: &Lift, key: &str, below: bool) -> Option<Plac
         Kind::Group(group) if lift.group.as_ref() == Some(&group.id) => return None,
         Kind::Group(group) => match group.section {
             Section::Settled => top(Section::Settled),
-            Section::Working | Section::Snoozed => return None,
+            Section::NeedsYou | Section::Working | Section::Snoozed => return None,
             section if below && group.open && lift.group.is_none() => {
                 Place { section, group: Some(group.id.clone()), beside: None }
             }
@@ -246,7 +249,7 @@ pub fn place_at(list: &List, lift: &Lift, key: &str, below: bool) -> Option<Plac
             }
         },
         Kind::Marker(section) | Kind::Shelf { section, .. } => match section {
-            Section::Working | Section::Snoozed => return None,
+            Section::NeedsYou | Section::Working | Section::Snoozed => return None,
             section => top(*section),
         },
         Kind::MoreSettled(_) => top(Section::Settled),
@@ -255,6 +258,8 @@ pub fn place_at(list: &List, lift: &Lift, key: &str, below: bool) -> Option<Plac
     // A group is dragged by its heading, and only within its own section.
     let allowed = match (&lift.group, lift.from) {
         (Some(_), from) => place.section == from,
+        // It stays on top until it has its answer, unless the person puts it away.
+        (None, Section::NeedsYou) => place.section == Section::Settled,
         // It would go straight back to the shelf while it works.
         (None, Section::Working) => place.section != Section::Active,
         (None, Section::Active) => place.section != Section::Active || !list.in_folders,
@@ -358,7 +363,7 @@ fn leave(app: &mut App, tx: &mut Tx, lift: &Lift, to: Section) {
             Section::Snoozed => {
                 store::unsnooze(app, tx, thread, or_toast("Failed to wake thread"));
             }
-            Section::Active | Section::Working => {}
+            Section::NeedsYou | Section::Active | Section::Working => {}
         }
     }
 }
