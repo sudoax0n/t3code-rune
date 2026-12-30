@@ -3,14 +3,11 @@
 
 use std::time::Duration;
 
-use alacritty_terminal::grid::Scroll;
-use alacritty_terminal::index::Side;
-use alacritty_terminal::selection::SelectionType;
-use alacritty_terminal::term::TermMode;
-use rune::{Drag, Mods, Phase, PointerButton, PointerEvent, Tx, WheelEvent};
+use rune::{Drag, Key as Press, Mods, Phase, PointerButton, PointerEvent, Tx, WheelEvent};
 use t3_core::App;
+use t3_ghostty::{Grain, KeyAction, MouseAction, MouseButton, Scroll};
 
-use crate::mouse::{self, Action, NO_BUTTON, WHEEL_DOWN, WHEEL_UP};
+use crate::keys::Stroke;
 use crate::session::{self, Key};
 use crate::{actions, hover, state, writer};
 
@@ -21,74 +18,84 @@ const MAX_WHEEL_ROWS: i32 = 40;
 /// `Drag::data` while a press is selecting.
 const SELECTING: f32 = 1.0;
 
-fn report(app: &mut App, key: &Key, button: u32, action: Action, cell: (usize, usize), mods: Mods) {
-    let Some(session) = session::get_mut(app, key) else { return };
-    let moved = session.pane.reported != Some(cell);
-    session.pane.reported = Some(cell);
-    if action == Action::Move && !moved {
-        return;
-    }
-    let mode = session.shared.engine.lock().mode();
-    if let Some((data, binary)) = mouse::report(button, action, cell, mods, mode) {
-        writer::write(app, key, &data, binary);
-    }
+fn button(button: PointerButton) -> Option<MouseButton> {
+    Some(match button {
+        PointerButton::Primary => MouseButton::Left,
+        PointerButton::Middle => MouseButton::Middle,
+        PointerButton::Secondary => MouseButton::Right,
+        PointerButton::Back => MouseButton::Back,
+        PointerButton::Forward => MouseButton::Forward,
+        _ => return None,
+    })
+}
+
+/// Tells the program, if it wants to hear of this. `button` is the one that did it or is held.
+fn report(
+    app: &mut App,
+    key: &Key,
+    action: MouseAction,
+    button: Option<MouseButton>,
+    (x, y): (f32, f32),
+    mods: Mods,
+    times: usize,
+) {
+    let Some(session) = session::get(app, key) else { return };
+    let (data, binary) = {
+        let mut engine = session.shared.engine.lock();
+        let place = session.pane.mouse_place(x, y, &engine);
+        let mods = t3_ghostty::Mods {
+            shift: mods.shift,
+            ctrl: mods.ctrl,
+            alt: mods.alt,
+            ..Default::default()
+        };
+        let held = action != MouseAction::Release && button.is_some();
+        engine.mouse_input(action, button, place, mods, held)
+    };
+    writer::write(app, key, &data.repeat(times), binary);
 }
 
 pub fn drag(app: &mut App, tx: &mut Tx, key: &Key, drag: &mut Drag) {
     let Some(session) = session::get(app, key) else { return };
-    let (size, mode) = {
-        let engine = session.shared.engine.lock();
-        (engine.size(), engine.mode())
-    };
-    let (cell, right) = session.pane.cell_at(drag.x, drag.y, size);
     match drag.phase {
-        Phase::Down => press(app, tx, key, drag, mode, cell, right),
+        Phase::Down => press(app, tx, key, drag),
         Phase::Move => {
             if let Some(button) = session.pane.held {
-                if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
-                    report(app, key, button, Action::Move, cell, tx.mods());
-                }
+                let at = (drag.x, drag.y);
+                report(app, key, MouseAction::Move, Some(button), at, tx.mods(), 1);
             } else if drag.data == SELECTING {
-                extend(app, tx, key, drag.y, cell, right);
+                extend(app, tx, key, drag);
             }
         }
-        Phase::Up => release(app, tx, key, drag, cell),
+        Phase::Up => release(app, tx, key, drag),
     }
 }
 
-fn press(
-    app: &mut App,
-    tx: &mut Tx,
-    key: &Key,
-    drag: &mut Drag,
-    mode: TermMode,
-    cell: (usize, usize),
-    right: bool,
-) {
-    let (button, mods) = (tx.button(), tx.mods());
+fn press(app: &mut App, tx: &mut Tx, key: &Key, drag: &mut Drag) {
+    let (pressed, mods) = (tx.button(), tx.mods());
     let place = state::place_of(app, key);
     if state::layout(app, &place).active.as_deref() != Some(&*key.id) {
         state::change(app, &place, |layout| layout.activate(&key.id));
     }
     tx.focus(key.element(), false);
-    if button == PointerButton::Primary && mods.cmd {
-        hover::update(app, key, Some(cell));
+    if pressed == PointerButton::Primary && mods.cmd {
+        hover::update(app, key, Some((drag.x, drag.y)));
     }
     let Some(session) = session::get_mut(app, key) else { return };
     let pane = &mut session.pane;
     pane.rang = false;
-    if button == PointerButton::Primary && mods.cmd && pane.link.is_some() {
+    if pressed == PointerButton::Primary && mods.cmd && pane.link.is_some() {
         pane.pressed = pane.link.as_ref().map(|(_, target)| target.clone());
         return;
     }
-    if mode.intersects(TermMode::MOUSE_MODE) && !mods.shift {
-        if let Some(code) = mouse::button_code(button) {
-            pane.held = Some(code);
-            report(app, key, code, Action::Press, cell, mods);
+    if session.shared.engine.lock().mouse() && !mods.shift {
+        if let Some(button) = button(pressed) {
+            pane.held = Some(button);
+            report(app, key, MouseAction::Press, Some(button), (drag.x, drag.y), mods, 1);
         }
         return;
     }
-    match button {
+    match pressed {
         PointerButton::Primary => {}
         PointerButton::Middle => {
             let key = key.clone();
@@ -99,38 +106,36 @@ fn press(
         }
         _ => return,
     }
-    let kind = match (drag.clicks.saturating_sub(1)) % 3 {
-        1 => SelectionType::Semantic,
-        2 => SelectionType::Lines,
-        _ if mods.alt => SelectionType::Block,
-        _ => SelectionType::Simple,
+    let grain = match (drag.clicks.saturating_sub(1)) % 3 {
+        1 => Grain::Word,
+        2 => Grain::Line,
+        _ => Grain::Cell,
     };
-    let side = if right { Side::Right } else { Side::Left };
     let mut engine = session.shared.engine.lock();
-    let point = engine.point(cell.0, cell.1);
-    if mods.shift && drag.clicks == 1 && engine.has_selection() {
-        engine.select_to(point, side);
-    } else {
-        engine.select(kind, point, side);
+    let at = session.pane.pointer(drag.x, drag.y, &engine);
+    // Shift takes the selection there is to the pointer.
+    let extends = mods.shift && drag.clicks == 1 && engine.has_selection();
+    if !(extends && engine.drag(at, mods.alt)) {
+        engine.press(at, grain);
     }
     drag.data = SELECTING;
 }
 
-fn extend(app: &mut App, tx: &mut Tx, key: &Key, y: f32, cell: (usize, usize), right: bool) {
+fn extend(app: &mut App, tx: &mut Tx, key: &Key, drag: &Drag) {
     let Some(session) = session::get(app, key) else { return };
-    let outside = session.pane.rows_outside(y);
+    let outside = session.pane.rows_outside(drag.y);
     let mut engine = session.shared.engine.lock();
     if outside != 0 {
         if tx.drag_repeat() {
-            engine.scroll(Scroll::Delta(-outside.clamp(-6, 6)));
+            engine.scroll(Scroll::By(outside.clamp(-6, 6) as isize));
         }
         tx.drag_repeat_after(EDGE_SCROLL);
     }
-    let point = engine.point(cell.0, cell.1);
-    engine.select_to(point, if right { Side::Right } else { Side::Left });
+    let at = session.pane.pointer(drag.x, drag.y, &engine);
+    engine.drag(at, tx.mods().alt);
 }
 
-fn release(app: &mut App, tx: &mut Tx, key: &Key, drag: &Drag, cell: (usize, usize)) {
+fn release(app: &mut App, tx: &mut Tx, key: &Key, drag: &Drag) {
     let Some(session) = session::get_mut(app, key) else { return };
     let pane = &mut session.pane;
     if let Some(target) = pane.pressed.take() {
@@ -142,36 +147,34 @@ fn release(app: &mut App, tx: &mut Tx, key: &Key, drag: &Drag, cell: (usize, usi
         return;
     }
     if let Some(button) = pane.held.take() {
-        return report(app, key, button, Action::Release, cell, tx.mods());
+        let at = (drag.x, drag.y);
+        return report(app, key, MouseAction::Release, Some(button), at, tx.mods(), 1);
     }
-    if drag.data != SELECTING {
-        return;
-    }
-    let mut engine = session.shared.engine.lock();
-    if engine.has_selection() {
-        drop(engine);
+    if drag.data == SELECTING && session.shared.engine.lock().has_selection() {
         let key = key.clone();
         tx.offer_primary_selection(move |app: &App| {
             let text = session::get(app, &key).and_then(|s| s.shared.engine.lock().selected_text());
             text.unwrap_or_default()
         });
-    } else {
-        engine.term.selection = None;
     }
 }
 
 pub fn moved(app: &mut App, tx: &mut Tx, key: &Key, event: PointerEvent) {
     let Some(session) = session::get(app, key).filter(|_| !event.pressing) else { return };
-    let (size, mode) = {
+    let at = (event.x, event.y);
+    let (cell, hears) = {
         let engine = session.shared.engine.lock();
-        (engine.size(), engine.mode())
+        (session.pane.cell_at(at.0, at.1, engine.size()), engine.hover())
     };
-    let (cell, _) = session.pane.cell_at(event.x, event.y, size);
-    if session.pane.over != Some(cell) || session.pane.link.is_none() {
-        hover::update(app, key, Some(cell));
+    let before = session
+        .pane
+        .over
+        .map(|(x, y)| session.pane.cell_at(x, y, session.shared.engine.lock().size()));
+    if before != Some(cell) || session.pane.link.is_none() {
+        hover::update(app, key, Some(at));
     }
-    if mode.contains(TermMode::MOUSE_MOTION) && !tx.mods().shift {
-        report(app, key, NO_BUTTON, Action::Move, cell, tx.mods());
+    if hears && !tx.mods().shift {
+        report(app, key, MouseAction::Move, None, at, tx.mods(), 1);
     }
 }
 
@@ -196,11 +199,9 @@ pub fn wheel(app: &mut App, key: &Key, event: &WheelEvent) -> bool {
     let row = session.pane.cell[1];
     let rows = rows(&mut session.pane.wheel, points, row);
     let mut engine = session.shared.engine.lock();
-    let (size, mode) = (engine.size(), engine.mode());
-    let program = mode.intersects(TermMode::MOUSE_MODE) && !event.mods.shift;
-    let keys = mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL);
-    if !program && !keys {
-        engine.scroll(Scroll::Delta(rows));
+    let program = engine.mouse() && !event.mods.shift;
+    if !program && !engine.wheel_presses_keys() {
+        engine.scroll(Scroll::By(-rows as isize));
         drop(engine);
         if rows != 0 {
             let over = session.pane.over;
@@ -208,20 +209,27 @@ pub fn wheel(app: &mut App, key: &Key, event: &WheelEvent) -> bool {
         }
         return true;
     }
-    drop(engine);
     let count = rows.clamp(-MAX_WHEEL_ROWS, MAX_WHEEL_ROWS).unsigned_abs() as usize;
-    let data = if program {
-        let (cell, _) = session.pane.cell_at(event.x, event.y, size);
-        let button = if rows > 0 { WHEEL_UP } else { WHEEL_DOWN };
-        mouse::report(button, Action::Press, cell, event.mods, mode)
-    } else {
-        let end = if rows > 0 { 'A' } else { 'B' };
-        let start = if mode.contains(TermMode::APP_CURSOR) { 'O' } else { '[' };
-        Some((format!("\x1b{start}{end}"), false))
-    };
-    if let Some((data, binary)) = data.filter(|_| count > 0) {
-        writer::write(app, key, &data.repeat(count), binary);
+    if program {
+        drop(engine);
+        let button = if rows > 0 { MouseButton::WheelUp } else { MouseButton::WheelDown };
+        let at = (event.x, event.y);
+        report(app, key, MouseAction::Press, Some(button), at, event.mods, count);
+        return true;
     }
+    let arrow = if rows > 0 { Press::Up } else { Press::Down };
+    let stroke = Stroke {
+        key: &arrow,
+        mods: Mods::NONE,
+        base: None,
+        physical: None,
+        action: KeyAction::Press,
+        mac: false,
+        num_lock: false,
+    };
+    let data = stroke.send(|press| engine.key(press)).unwrap_or_default();
+    drop(engine);
+    writer::write(app, key, &data.repeat(count), false);
     true
 }
 

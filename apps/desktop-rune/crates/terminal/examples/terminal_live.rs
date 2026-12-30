@@ -118,7 +118,7 @@ impl Person {
     fn at(&self, col: f32, row: f32) -> (f32, f32) {
         let [x, y, ..] = DRAWER.with_borrow(|at| *at);
         // The tabs above the text are 36 high.
-        (x + 6.0 + col * 7.0, y + 42.0 + row * 16.0)
+        (x + 14.0 + col * 7.0, y + 42.0 + row * 16.0)
     }
 
     fn picture(&mut self, name: &str) -> Result<(), Error> {
@@ -332,9 +332,25 @@ fn basics(me: &mut Person) -> Result<(), Error> {
     me.window.runtime_mut().ime(Ime::Commit("日本 é".into()));
     me.write("\n")?;
     me.pause(0.2)?;
-    // Control+D splits by default, so end the file as a menu would.
-    me.press(Key::Command('c'), CTRL)?;
+    me.press(Key::Command('d'), CTRL)?;
+    me.write("echo $? > end.txt\n")?;
+    me.file("Control+D ends a program's input", "end.txt", "0\n")?;
     me.file("an input method's text arrives", "ime.txt", "日本 é\n")?;
+
+    // As a full screen program does that is then killed.
+    let modes = "\\033[?2004h\\033[>1u\\033[?1003h\\033[?25l";
+    me.write(&format!("seq 1 30; printf '{modes}'; echo > died.txt\n"))?;
+    me.file("a program dies with the terminal in its modes", "died.txt", "\n")?;
+    me.pause(0.2)?;
+    me.picture("before-clear")?;
+    me.press(Key::Command('l'), CTRL)?;
+    me.pause(0.4)?;
+    me.picture("cleared")?;
+    // As a Mac tells it.
+    me.write("echo gone")?;
+    me.press(Key::Text("u".into()), Mods { ctrl: true, ..NONE })?;
+    me.write("echo kept > mac.txt\n")?;
+    me.file("Control+U takes back the line, told the way a Mac does", "mac.txt", "kept\n")?;
 
     me.write("cat -v > keys.txt\n")?;
     me.pause(0.3)?;
@@ -511,12 +527,12 @@ fn panes(me: &mut Person) -> Result<(), Error> {
     me.wait("dragging the edge makes the drawer taller", 3, taller)?;
     me.pause(0.5)?;
     me.write("printf '\\a'; stty size > tall.txt\n")?;
-    me.file("the shell hears the new size", "tall.txt", "19 155\n")?;
-    me.press(Key::Command('d'), CTRL)?;
+    me.file("the shell hears the new size", "tall.txt", "19 153\n")?;
+    me.press(Key::Command('o'), CTRL_SHIFT)?;
     me.pause(0.8)?;
     me.write("echo $((6*7)) > split.txt; tty\n")?;
     me.file("a split has its own shell and the keyboard", "split.txt", "42\n")?;
-    me.press(Key::Command('n'), CTRL)?;
+    me.press(Key::Command('n'), CTRL_SHIFT)?;
     me.pause(0.8)?;
     me.write("sleep 30\n")?;
     me.pause(1.5)?;
@@ -525,7 +541,7 @@ fn panes(me: &mut Person) -> Result<(), Error> {
     me.press(Key::Command('['), Mods { alt: true, ..CTRL })?;
     me.pause(0.6)?;
     me.picture("split")?;
-    me.press(Key::Command('w'), CTRL)?;
+    me.press(Key::Command('w'), CTRL_SHIFT)?;
     me.pause(0.5)?;
     me.picture("closing")?;
     me.press(Key::Enter, NONE)?;

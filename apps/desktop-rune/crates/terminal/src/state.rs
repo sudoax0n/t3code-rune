@@ -251,7 +251,11 @@ fn heard(app: &mut App, environment: &EnvironmentId, event: &Value) {
             let Some((key, summary)) = found else { return };
             // A prompt or busy-state change does not alter the layout.
             if let Some(current) = feed.terminals.get_mut(&key) {
+                let ended = current.busy && !summary.busy;
                 *current = summary;
+                if ended {
+                    crate::session::program_ended(app, &key);
+                }
                 return;
             }
             before = feed.terminals.keys().cloned().collect();
@@ -323,6 +327,12 @@ pub fn running_count(app: &App, thread: &ThreadRef) -> usize {
         counts
     });
     counts.get(&thread.thread).copied().unwrap_or_default()
+}
+
+/// Whether the server says that a shell has nothing running, which not knowing is not.
+pub fn is_idle(app: &App, key: &Key) -> bool {
+    let feed = current_feed(app, &key.thread);
+    feed.and_then(|feed| feed.terminals.get(key)).is_some_and(|summary| !summary.busy)
 }
 
 /// Whether a terminal is running a subprocess according to the latest metadata.

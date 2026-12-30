@@ -4,18 +4,15 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::Term;
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::term::cell::Flags;
 use rune::Tx;
 use serde_json::{Value, json};
 use t3_core::App;
 use t3_core::intent::{OpenPanel, Panel};
+use t3_ghostty::Wide;
 use t3_port_forward::open_link;
 use t3_prefs::client::{BrowserLinkTarget, settings};
 
-use crate::emulator::Outbox;
+use crate::emulator::Engine;
 use crate::links;
 use crate::session::{self, Key};
 use crate::state::{self, Terminals};
@@ -23,7 +20,7 @@ use crate::state::{self, Terminals};
 /// A build can create or delete a file, so an answer about one is good for this long.
 const FRESH: Duration = Duration::from_secs(10);
 /// A program can print one endless line.
-const MAX_WRAPPED: i32 = 32;
+const MAX_WRAPPED: usize = 32;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
@@ -39,69 +36,64 @@ pub struct Checked {
     folder: Option<bool>,
 }
 
-type Cells = Vec<(Line, Range<usize>)>;
+/// Ranges of columns, each in a row of the buffer.
+pub type Cells = Vec<(usize, Range<usize>)>;
 
 /// A line of output joined over the rows it wraps, with the cell each byte came from.
-fn joined(term: &Term<Outbox>, at: Line) -> (String, Vec<(Line, usize)>) {
-    let last = term.last_column();
-    let wraps = |line: Line| term.grid()[line][last].flags.contains(Flags::WRAPLINE);
-    let mut first = at;
-    while first > term.topmost_line() && at.0 - first.0 < MAX_WRAPPED && wraps(first - 1) {
-        first -= 1;
+fn joined(engine: &Engine, at: usize) -> (String, Vec<(usize, usize)>) {
+    let wraps = |row: usize| engine.row(row).is_some_and(|(_, wraps)| wraps);
+    let mut row = at;
+    while row > 0 && at - row < MAX_WRAPPED && wraps(row - 1) {
+        row -= 1;
     }
     let (mut text, mut cells) = (String::new(), Vec::new());
-    let mut line = first;
-    loop {
-        for (col, cell) in term.grid()[line].into_iter().enumerate() {
-            let spacer = Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
-            if !cell.flags.intersects(spacer) {
-                text.push(cell.c);
-                cells.resize(text.len(), (line, col));
-            }
+    while let Some((line, wraps)) = engine.row(row) {
+        for (col, cell) in line.iter().enumerate().filter(|(_, cell)| cell.wide != Wide::Spacer) {
+            text.push(if cell.c == '\0' { ' ' } else { cell.c });
+            cells.resize(text.len(), (row, col));
         }
-        if line >= term.bottommost_line() || line.0 - at.0 >= MAX_WRAPPED || !wraps(line) {
-            return (text, cells);
+        if !wraps || row >= at + MAX_WRAPPED {
+            break;
         }
-        line += 1;
+        row += 1;
     }
+    (text, cells)
 }
 
-fn spans(cells: &[(Line, usize)]) -> Cells {
+fn spans(cells: &[(usize, usize)]) -> Cells {
     let mut spans = Cells::new();
-    for (line, col) in cells {
+    for (row, col) in cells {
         match spans.last_mut() {
-            Some((last, range)) if last == line => range.end = col + 1,
-            _ => spans.push((*line, *col..col + 1)),
+            Some((last, range)) if last == row => range.end = col + 1,
+            _ => spans.push((*row, *col..col + 1)),
         }
     }
     spans
 }
 
 /// The link at a cell, as written. A link the program marked itself wins over one we recognise.
-fn at(term: &Term<Outbox>, point: Point) -> Vec<(links::Kind, String, Cells)> {
-    if let Some(link) = term.grid()[point].hyperlink() {
-        let row = &term.grid()[point.line];
-        let same = |col: &usize| row[Column(*col)].hyperlink().as_ref() == Some(&link);
-        let start = (0..=point.column.0).rev().take_while(same).last().unwrap_or(point.column.0);
-        let end = (point.column.0..term.columns()).take_while(same).last().unwrap_or(start);
-        let uri = link.uri().to_owned();
+fn at(engine: &Engine, row: usize, column: usize) -> Vec<(links::Kind, String, Cells)> {
+    if let Some(uri) = engine.link(row, column) {
+        let same = |col: &usize| engine.link(row, *col).as_ref() == Some(&uri);
+        let start = (0..=column).rev().take_while(same).last().unwrap_or(column);
+        let end = (column..engine.size().cols).take_while(same).last().unwrap_or(start);
         let file = uri.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
         let kind = if file { links::Kind::Path } else { links::Kind::Url };
-        return vec![(kind, uri, vec![(point.line, start..end + 1)])];
+        return vec![(kind, uri, vec![(row, start..end + 1)])];
     }
-    let (text, cells) = joined(term, point.line);
-    let under =
-        |link: &links::Link| cells[link.range.clone()].contains(&(point.line, point.column.0));
+    let (text, cells) = joined(engine, row);
+    let under = |link: &links::Link| cells[link.range.clone()].contains(&(row, column));
     let found = links::find(&text).into_iter().filter(under);
     found.map(|link| (link.kind, link.text, spans(&cells[link.range]))).collect()
 }
 
-/// Marks the link at a visible cell. Paths count only once the server has found them.
-pub fn update(app: &mut App, key: &Key, cell: Option<(usize, usize)>) {
+/// Marks the link under a point of the pane. Paths count only once the server has found them.
+pub fn update(app: &mut App, key: &Key, point: Option<(f32, f32)>) {
     let Some(session) = session::get(app, key) else { return };
-    let found = cell.map(|(col, row)| {
+    let found = point.map(|(x, y)| {
         let engine = session.shared.engine.lock();
-        at(&engine.term, engine.point(col, row))
+        let (column, row) = session.pane.cell_at(x, y, engine.size());
+        at(&engine, engine.row_at(row), column)
     });
     let mut link = None;
     let mut unknown = Vec::new();
@@ -124,7 +116,7 @@ pub fn update(app: &mut App, key: &Key, cell: Option<(usize, usize)>) {
         }
     }
     if let Some(session) = session::get_mut(app, key) {
-        session.pane.over = cell;
+        session.pane.over = point;
         session.pane.link = link;
     }
     if !unknown.is_empty() {
@@ -191,25 +183,22 @@ pub fn open(app: &mut App, tx: &mut Tx, key: &Key, target: Target) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::emulator::{Engine, Size};
-    use crate::palette::Theme;
+    use crate::emulator::{Size, tests::engine};
 
     #[test]
     fn a_wrapped_link_is_one_link() {
-        let c = rune::Color::srgb(0xffffff);
-        let theme = Theme { text: c, background: c, cursor: c, selection: c, found: c, link: c };
-        let mut engine = Engine::new(theme);
-        engine.fit(Size { cols: 20, rows: 5 });
+        let mut engine = engine();
+        engine.fit(Size { cols: 20, rows: 5 }, (8, 16));
         engine.advance("see 漢 https://example.com/a/long/path ok\r\n".as_bytes());
-        let found = at(&engine.term, Point::new(Line(1), Column(3)));
+        let found = at(&engine, 1, 3);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].1, "https://example.com/a/long/path");
-        assert_eq!(found[0].2, vec![(Line(0), 7..20), (Line(1), 0..18)]);
-        assert!(at(&engine.term, Point::new(Line(0), Column(1))).is_empty());
+        assert_eq!(found[0].2, vec![(0, 7..20), (1, 0..18)]);
+        assert!(at(&engine, 0, 1).is_empty());
 
         engine.advance(b"\x1b]8;;https://t3.gg\x1b\\docs\x1b]8;;\x1b\\");
-        let found = at(&engine.term, Point::new(Line(3), Column(2)));
+        let found = at(&engine, 3, 2);
         assert_eq!(found[0].1, "https://t3.gg");
-        assert_eq!(found[0].2, vec![(Line(3), 0..4)]);
+        assert_eq!(found[0].2, vec![(3, 0..4)]);
     }
 }
