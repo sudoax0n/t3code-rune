@@ -1,7 +1,7 @@
 use rune::{Env, Mods, PhysicalInput, PointerButton, Runtime, Tx};
 use t3_core::{
     App, ThreadRef,
-    intent::{OpenPanel, Panel},
+    intent::{OpenPanel, OpenVideo, Panel, PictureSource},
 };
 
 #[test]
@@ -82,4 +82,61 @@ fn words_without_a_space_after_a_link_stay_out_of_it() {
     let links = elements.iter().filter(|el| el.role == "link");
     let links: Vec<_> = links.filter_map(|el| el.label.clone()).collect();
     assert_eq!(links, ["https://a.dev/b", "https://a.dev/c"]);
+}
+
+#[test]
+fn a_video_plays_over_the_window_and_everything_else_opens_as_before() {
+    let mut app = App::default();
+    t3_markdown::register(&mut app);
+    let dir = std::env::temp_dir().join(format!("video-link-{}", std::process::id()));
+    t3_prefs::register_in(&mut app, &dir);
+    t3_store::register(&mut app);
+    let thread = t3_store::fixtures::fill(&mut app).long;
+    let root = "/home/dev/.worktrees/atlas/search";
+    app.insert(Vec::<OpenVideo>::new());
+    app.on::<OpenVideo>(|app, _, video| app.get_mut::<Vec<OpenVideo>>().push(video.clone()));
+    app.insert(Vec::<Panel>::new());
+    app.on::<OpenPanel>(|app, _, open| app.get_mut::<Vec<Panel>>().push(open.panel.clone()));
+    let clip = "https://a.dev/clip.mp4?v=2";
+    let page = "https://github.com/acme/atlas/blob/main/clip.mp4";
+    let body = format!(
+        "[relative](docs/a%20clip.mp4)\n\n![outside](/tmp/clip.webm)\n\n[web]({clip})\n\n[page]({page})"
+    );
+    app.insert((body, thread.clone()));
+    let mut rt = Runtime::new(
+        app,
+        |app, cx| {
+            let (body, thread) = app.get::<(String, ThreadRef)>();
+            t3_markdown::markdown(app, cx, "message", body, false, Some(thread))
+        },
+        (500.0, 300.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    let mut click = |label: &str, mods| {
+        let elements = rt.elements();
+        let is_link =
+            |el: &&rune::ElementInfo| el.role == "link" && el.label.as_deref() == Some(label);
+        let [x, y, w, h] = elements.iter().find(is_link).expect("the link is drawn").rect;
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        rt.physical_input(PhysicalInput::Modifiers(mods));
+        rt.pointer_move(x, y);
+        rt.button_down(x, y, PointerButton::Primary);
+        rt.button_up(x, y, PointerButton::Primary);
+        rt.frame(1.0);
+        let videos = std::mem::take(rt.state.get_mut::<Vec<OpenVideo>>());
+        let panels = std::mem::take(rt.state.get_mut::<Vec<Panel>>());
+        (videos, panels.len(), rt.take_url_requests())
+    };
+    let plays = |from| (vec![OpenVideo { thread: Some(thread.clone()), from }], 0, vec![]);
+    let relative = PictureSource::Host { path: format!("{root}/docs/a clip.mp4"), relative: true };
+    let outside = PictureSource::Host { path: "/tmp/clip.webm".into(), relative: false };
+    assert_eq!(click("relative", Mods::NONE), plays(relative));
+    assert_eq!(click("outside", Mods::NONE), plays(outside));
+    assert_eq!(click("web", Mods::NONE), plays(PictureSource::Direct(clip.into())));
+    assert_eq!(click("web", Mods::CTRL), (vec![], 0, vec![clip.to_owned()]));
+    let (videos, ..) = click("page", Mods::NONE);
+    assert!(videos.is_empty(), "a code host's page about a video is a page");
+    t3_prefs::flush(&rt.state);
+    let _ = std::fs::remove_dir_all(dir);
 }

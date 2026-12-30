@@ -16,6 +16,9 @@ struct Dialog(Option<OpenFileLink>);
 pub fn register(app: &mut App) {
     app.insert_per_window::<Dialog>();
     app.on::<OpenFileLink>(|app, tx, file| {
+        if t3_markdown::open_video(app, tx, &file.thread, &file.path) {
+            return;
+        }
         if settings(app).file_link_open_target == FileLinkTarget::Panel
             || file.path == "."
             || file.path.ends_with(['/', '\\'])
@@ -102,7 +105,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use t3_core::ThreadRef;
+    use t3_core::{ThreadRef, intent::OpenVideo};
 
     #[test]
     fn chat_links_use_the_current_preference_and_keep_the_thread_and_line_on_handoff() {
@@ -137,6 +140,29 @@ mod tests {
                 Panel::File { path: "src/main.rs".into(), line: Some(19) },
             ]
         );
+        t3_prefs::flush(&app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_link_to_a_video_plays_it_whatever_the_preference() {
+        let mut app = App::default();
+        let dir = std::env::temp_dir().join(format!("video-link-{}", t3_store::new_id()));
+        t3_prefs::register_in(&mut app, &dir);
+        t3_store::register(&mut app);
+        let thread = t3_store::fixtures::fill(&mut app).long;
+        register(&mut app);
+        app.insert(0);
+        app.on::<OpenVideo>(|app, _, _| *app.get_mut::<i32>() += 1);
+        let mut tx = Tx::default();
+        let link = OpenFileLink { thread, path: "docs/clip.mp4".into(), line: None };
+        app.emit(&mut tx, link.clone());
+        t3_prefs::client::update(&mut app, &mut tx, |s| {
+            s.file_link_open_target = FileLinkTarget::Panel
+        });
+        app.emit(&mut tx, link);
+        assert_eq!(*app.get::<i32>(), 2);
+        assert!(app.get::<Dialog>().0.is_none());
         t3_prefs::flush(&app);
         let _ = std::fs::remove_dir_all(dir);
     }

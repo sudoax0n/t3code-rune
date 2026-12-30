@@ -204,11 +204,16 @@ impl App {
         !news.is_empty()
     }
 
-    /// Where an overlay is drawn: the thread's own parts, then the rest, then `t3_ui`'s toasts.
+    /// Where an overlay is drawn: the thread's own parts, then the rest, then a picture or video,
+    /// which a file in a dialog can open, then `t3_ui`'s toasts.
     pub(crate) fn overlay_layer(name: &str) -> usize {
         let last = THREAD_OVERLAYS.len();
         let part = THREAD_OVERLAYS.iter().position(|part| *part == name);
-        part.unwrap_or(if name == "ui" { last + 1 } else { last })
+        part.unwrap_or(match name {
+            "ui" => last + 2,
+            "media-viewer" => last + 1,
+            _ => last,
+        })
     }
 
     pub(crate) fn shows_overlay(&self, name: &str) -> bool {
