@@ -354,6 +354,9 @@ pub fn settle(app: &mut App) {
     let page = app.within(window.as_ref(), |app| WebView::new(app, content, hears));
     if let Some(page) = page {
         let mut view = View::new(page, window);
+        if let Some(session) = tab_mut(app) {
+            settle_history(session, &view.last);
+        }
         if remote {
             let started = Instant::now();
             view.opening = Some(started);
@@ -1249,6 +1252,9 @@ mod tests {
             browser(app).web.views.contains_key(&tab)
         };
 
+        let session = tab_mut(&mut app).unwrap();
+        session.can_go_back = true;
+        session.can_go_forward = true;
         let early = show(&mut app, None).unwrap();
         assert_eq!(show(&mut app, Some(&thread)), None);
         let before = asked(&app);
@@ -1271,6 +1277,8 @@ mod tests {
         assert!(!answer(&mut app, &mut tx, current, false));
         assert_eq!(show(&mut app, Some(&thread)), None);
         assert_eq!(shown(&app).unwrap().asked(), ["open http://localhost:3000/"]);
+        let session = browser(&app).tab().unwrap();
+        assert!(!session.can_go_back && !session.can_go_forward);
     }
 
     #[test]
