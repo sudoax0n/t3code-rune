@@ -130,7 +130,7 @@ pub fn prepare(home: &Home, server: &Command) -> Option<ShellEnvironment> {
     ]
     .map(std::env::var_os);
     let inputs = crate::random::sha256_hex(&serde_json::to_string(&(cwd, inherited)).ok()?);
-    let saved = last(home, &shell, &inputs);
+    let (send, receive) = std::sync::mpsc::channel();
     let mut command = Command::new(&shell);
     command.current_dir(cwd);
     for (name, value) in server.get_envs() {
@@ -144,7 +144,9 @@ pub fn prepare(home: &Home, server: &Command) -> Option<ShellEnvironment> {
         };
     }
     let home = home.clone();
+    let cwd = cwd.to_owned();
     std::thread::spawn(move || {
+        let _ = send.send(last(&home, &shell, &inputs));
         std::thread::sleep(READ_AFTER);
         let Some(user) = std::env::home_dir() else { return };
         // Taken first, so a profile that changes meanwhile counts as changed.
@@ -154,16 +156,23 @@ pub fn prepare(home: &Home, server: &Command) -> Option<ShellEnvironment> {
             let _ = std::fs::remove_file(file(&home));
             return;
         };
-        let folders = path.split(':').map(PathBuf::from);
-        let may_go = |it: &PathBuf| it.starts_with(&user) || it.starts_with("/run");
-        let folders = folders.filter(|it| may_go(it) && it.is_dir()).collect();
+        let folders = existing_folders(path, &cwd);
         let saved = ShellEnvironment { shell, inputs, values, profiles, folders };
         let Ok(text) = serde_json::to_vec(&saved) else { return };
         if let Err(error) = write_private(&file(&home), &text) {
             eprintln!("could not keep the shell's environment: {error}");
         }
     });
-    saved
+    // Checking a mounted folder can hang. Let the server proceed with its own probe.
+    receive.recv_timeout(Duration::from_millis(50)).ok().flatten()
+}
+
+fn existing_folders(path: &str, cwd: &Path) -> Vec<PathBuf> {
+    path.split(':')
+        .filter(|it| !it.is_empty())
+        .map(|it| cwd.join(it))
+        .filter(|it| it.is_dir())
+        .collect()
 }
 
 /// Empty when the shell fails or takes too long.
@@ -293,7 +302,30 @@ mod tests {
     }
 
     #[test]
-    fn an_edited_profile_or_a_lost_folder_is_noticed() {
+    fn a_changed_launch_or_a_lost_folder_invalidates_the_cache() {
+        let home =
+            Home::at(std::env::temp_dir().join(format!("cache-{}", crate::random::hex::<8>())));
+        let bin = home.base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = format!("{}:/bin", bin.display());
+        let saved = ShellEnvironment {
+            shell: "/bin/bash".into(),
+            inputs: "original".into(),
+            profiles: profiles(&std::env::home_dir().unwrap()),
+            folders: existing_folders(&path, &home.base),
+            values: BTreeMap::from([("PATH".into(), path)]),
+        };
+        write_private(&file(&home), &serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(last(&home, "/bin/bash", "original").is_some());
+        assert!(last(&home, "/bin/bash", "different").is_none());
+        assert!(last(&home, "/bin/zsh", "original").is_none());
+        std::fs::remove_dir(bin).unwrap();
+        assert!(last(&home, "/bin/bash", "original").is_none());
+        std::fs::remove_dir_all(home.base).unwrap();
+    }
+
+    #[test]
+    fn an_edited_profile_is_noticed() {
         let user = std::env::temp_dir().join(format!("user-{}", crate::random::hex::<8>()));
         let count = || profiles(&user).into_iter().filter(|it| it.0.starts_with(&user)).count();
         std::fs::create_dir_all(&user).unwrap();
