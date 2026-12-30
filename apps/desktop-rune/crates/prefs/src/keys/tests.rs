@@ -22,32 +22,33 @@ fn command(app: &App, event: &KeyEvent) -> Option<String> {
 
 #[test]
 #[cfg(not(target_os = "macos"))]
-fn number_jumps_leave_editors_and_terminals_alone() {
+fn numbers_go_to_tabs_even_while_writing() {
     let mut app = app();
     let jump = ctrl(Key::Command('1'), false);
-    let tx = Tx { text_focused: true, ..Tx::default() };
+    let writing = Tx { text_focused: true, ..Tx::default() };
+    let command = |app: &App| command_for(app, &jump, &writing).map(|it| it.to_string());
+    // A window on one thread has no tabs.
+    assert_eq!(command(&app), None);
     when(&mut app, "threadTabs", |_, _| true);
-    assert_eq!(command_for(&app, &jump, &tx), None);
-    when(&mut app, "sidebarJumpHints", |_, _| true);
-    assert_eq!(command_for(&app, &jump, &tx), None);
-    when(&mut app, "terminalFocus", |_, _| true);
-    assert_eq!(command(&app, &jump), None);
+    assert_eq!(command(&app).as_deref(), Some("tabs.jump.1"));
     when(&mut app, "modelPickerOpen", |_, _| true);
-    assert_eq!(command_for(&app, &jump, &tx).as_deref(), Some("modelPicker.jump.1"));
+    assert_eq!(command(&app).as_deref(), Some("modelPicker.jump.1"));
+    when(&mut app, "modelPickerOpen", |_, _| false);
+    // The shell has uses for Ctrl with a number.
+    when(&mut app, "terminalFocus", |_, _| true);
+    assert_eq!(command(&app), None);
 }
 
 #[test]
-#[cfg(not(target_os = "macos"))]
-fn holding_for_sidebar_hints_yields_to_the_model_picker() {
-    let mut app = app();
-    let jump = ctrl(Key::Command('1'), false);
-    when(&mut app, "threadTabs", |_, _| true);
-    assert_eq!(command(&app, &jump).as_deref(), Some("tabs.jump.1"));
-    when(&mut app, "sidebarJumpHints", |_, _| true);
-    assert_eq!(command(&app, &jump).as_deref(), Some("thread.jump.1"));
-    assert!(label(&app, "thread.jump.1").is_some());
-    when(&mut app, "modelPickerOpen", |_, _| true);
-    assert_eq!(command(&app, &jump).as_deref(), Some("modelPicker.jump.1"));
+fn a_server_cannot_give_the_numbers_to_the_sidebar() {
+    let rule = |command: &str| Binding {
+        command: command.into(),
+        chord: Chord::parse("mod+1").unwrap(),
+        when: None,
+    };
+    let all = with_window_shortcuts(&[rule("thread.jump.1"), rule("thread.settle")]);
+    assert!(all.iter().any(|rule| &*rule.command == "thread.settle"));
+    assert!(!all.iter().any(|rule| rule.command.starts_with("thread.jump.")));
 }
 
 #[test]

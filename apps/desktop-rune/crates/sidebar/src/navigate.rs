@@ -181,10 +181,6 @@ pub fn move_by(app: &mut App, tx: &mut Tx, forward: bool) {
     open_row(app, tx, &drafts, next);
 }
 
-pub fn jump(app: &mut App, tx: &mut Tx, index: usize) {
-    open_row(app, tx, &drafts(app), index);
-}
-
 fn open_row(app: &mut App, tx: &mut Tx, drafts: &[t3_composer::Unsent], index: usize) {
     if let Some(draft) = drafts.get(index) {
         crate::select::clear(app);

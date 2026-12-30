@@ -38,9 +38,6 @@ pub fn register(app: &mut App) {
     }
     app.insert(sidebar);
     app.insert(t3_sidebar_row::SweepAction(sweep::drag));
-    app.insert(view::JumpHints::default());
-    app.on::<rune::Mods>(view::modifiers);
-    t3_prefs::keys::when(app, "sidebarJumpHints", view::jump_active);
     app.insert(t3_sidebar_row::WatchWithBot(t3_bots::watch_item));
     app.fill(Slot::Sidebar, view::sidebar);
     app.on::<Navigate>(|app, tx, Navigate(route)| navigate::on_navigate(app, tx, route));
@@ -68,15 +65,6 @@ pub fn register(app: &mut App) {
     app.command("thread.previous", |app, tx| navigate::move_by(app, tx, false));
     app.command("thread.next", |app, tx| navigate::move_by(app, tx, true));
     app.command("thread.nextWaiting", navigate::go_to_waiting);
-    app.command("thread.jump.1", |app, tx| navigate::jump(app, tx, 0));
-    app.command("thread.jump.2", |app, tx| navigate::jump(app, tx, 1));
-    app.command("thread.jump.3", |app, tx| navigate::jump(app, tx, 2));
-    app.command("thread.jump.4", |app, tx| navigate::jump(app, tx, 3));
-    app.command("thread.jump.5", |app, tx| navigate::jump(app, tx, 4));
-    app.command("thread.jump.6", |app, tx| navigate::jump(app, tx, 5));
-    app.command("thread.jump.7", |app, tx| navigate::jump(app, tx, 6));
-    app.command("thread.jump.8", |app, tx| navigate::jump(app, tx, 7));
-    app.command("thread.jump.9", |app, tx| navigate::jump(app, tx, 8));
 }
 
 /// The last conversation, until the sidebar confirms it or the user goes elsewhere.
