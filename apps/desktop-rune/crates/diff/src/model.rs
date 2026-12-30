@@ -398,9 +398,9 @@ impl Panel {
         self.ends = Ends::default();
     }
 
-    /// Closed, with lines in it. A comment being written belongs to them, so it keeps them.
+    /// Lines already here or still on their way. A draft belongs to them, so it keeps them.
     fn can_let_go(&self) -> bool {
-        self.closed_at != 0 && !self.entries.is_empty() && self.draft.is_none()
+        self.closed_at != 0 && (self.busy || !self.entries.is_empty()) && self.draft.is_none()
     }
 
     /// Drops the lines and keeps what the person set. Opening the panel reads the lines again.
@@ -669,6 +669,27 @@ mod tests {
 
         app.remove_window(&mut rune::Tx::default(), "popout");
         assert!(!app.get::<Diffs>().is_shown(&thread));
+    }
+
+    #[test]
+    fn a_first_load_can_be_evicted_before_its_reply() {
+        let mut diffs = Diffs::default();
+        let thread =
+            |id: usize| ThreadRef { environment: "local".into(), thread: id.to_string().into() };
+        let query = Query::Turns { from: 0, to: 1, ignore_whitespace: false };
+        for id in 0..=KEPT {
+            let panel = diffs.panel_mut(&thread(id));
+            panel.asked = Some(query.clone());
+            panel.busy = true;
+            panel.phase = Phase::Loading;
+            panel.ticket = 1;
+            diffs.show(None, thread(id));
+            diffs.close(None);
+        }
+        let oldest = &diffs.panels[&thread(0)];
+        assert_ne!(oldest.ticket, 1, "a late reply would put the lines back");
+        assert!(oldest.asked.is_none() && !oldest.busy);
+        assert_eq!(diffs.panels[&thread(1)].ticket, 1);
     }
 
     #[test]
