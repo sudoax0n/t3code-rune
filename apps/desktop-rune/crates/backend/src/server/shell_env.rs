@@ -82,10 +82,15 @@ fn last(home: &Home, shell: &str, inputs: &str) -> Option<ShellEnvironment> {
 
 impl ShellEnvironment {
     pub fn apply(&self, command: &mut Command) {
+        // The shell inherits the previous fnm folder and can prepend a new one.
+        let inherited = std::env::var("FNM_MULTISHELL_PATH").ok();
+        let stale = inherited.as_deref().filter(|old| {
+            !old.is_empty() && self.values.get("FNM_MULTISHELL_PATH").is_some_and(|new| new != *old)
+        });
         for (name, value) in &self.values {
             let own = std::env::var(name).unwrap_or_default();
             match name.as_str() {
-                "PATH" => drop(command.env(name, merge(value, &own))),
+                "PATH" => drop(command.env(name, merge(value, &own, stale))),
                 "JAVA_HOME" if !own.is_empty() => {}
                 _ => drop(command.env(name, value)),
             }
@@ -94,9 +99,12 @@ impl ShellEnvironment {
 }
 
 /// The shell's folders first, each one once.
-fn merge(shell: &str, own: &str) -> String {
+fn merge(shell: &str, own: &str, stale: Option<&str>) -> String {
     let mut folders: Vec<&str> = Vec::new();
     for folder in shell.split(':').chain(own.split(':')) {
+        if stale.is_some_and(|old| Path::new(folder).starts_with(old)) {
+            continue;
+        }
         if !folder.is_empty() && !folders.contains(&folder) {
             folders.push(folder);
         }
@@ -238,7 +246,17 @@ mod tests {
         let found = values(output);
         assert_eq!(found.get("PATH").map(String::as_str), Some("/a/bin:/b"));
         assert_eq!(found.len(), 1);
-        assert_eq!(merge("/a/bin:/b", "/usr/bin:/b:"), "/a/bin:/b:/usr/bin");
+        assert_eq!(merge("/a/bin:/b", "/usr/bin:/b:", None), "/a/bin:/b:/usr/bin");
+    }
+
+    #[test]
+    fn both_paths_lose_the_previous_fnm_folder() {
+        let path = merge(
+            "/fnm/new/bin:/fnm/old/bin:/bin",
+            "/fnm/old:/fnm/older/bin:/usr/bin",
+            Some("/fnm/old"),
+        );
+        assert_eq!(path, "/fnm/new/bin:/bin:/fnm/older/bin:/usr/bin");
     }
 
     #[test]
