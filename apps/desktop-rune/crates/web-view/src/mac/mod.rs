@@ -378,6 +378,10 @@ impl Page {
         }
     }
 
+    pub fn is_downloading(&self) -> bool {
+        self.delegate.is_downloading()
+    }
+
     pub fn is_focused(&self) -> bool {
         let first = self.view.window().and_then(|window| window.firstResponder());
         let first = first.and_then(|responder| responder.downcast::<NSView>().ok());

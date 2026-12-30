@@ -123,6 +123,8 @@ struct Shared {
     loading: Cell<bool>,
     /// A load that turned into a download did not fail.
     downloads: Cell<bool>,
+    /// How many files are still on their way.
+    downloading: Cell<usize>,
     /// The page's place in the window, in the window's own pixels, and how many make a point.
     place: Cell<RECT>,
     scale: Cell<f32>,
@@ -160,6 +162,7 @@ impl Shared {
             last_opened: RefCell::default(),
             loading: Cell::new(false),
             downloads: Cell::new(false),
+            downloading: Cell::new(0),
             place: Cell::default(),
             scale: Cell::new(1.0),
             zoom: Cell::new(1.0),
@@ -501,6 +504,10 @@ impl Page {
                 shared.input.focus(&shared);
             }
         });
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        self.shared.downloading.get() > 0
     }
 
     pub fn is_focused(&self) -> bool {

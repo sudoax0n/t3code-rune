@@ -2,7 +2,7 @@
 //! browser partition can reach its localhost through the preview tunnel.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rune::{El, TextEdit, Tx, el, row};
 use serde_json::Value;
@@ -22,6 +22,10 @@ use crate::{annotate, capture, float, history, toolbar};
 
 /// Each page is a process of its own. The others load again when their tab is picked.
 const MOST_RUNNING: usize = 6;
+/// How long a page out of sight goes on. Its tab stays, but what was typed in the page is lost.
+const KEPT: Duration = Duration::from_secs(10 * 60);
+/// Names the question to a page that is about to end.
+const REST: &str = "rest";
 const FIND: &str = "browser-find";
 
 pub struct WebTabs {
@@ -44,6 +48,8 @@ struct View {
     /// Only close the server tab after this page actually loads.
     moving: Option<Session>,
     opening: Option<Instant>,
+    /// Since when it is out of sight.
+    left: Option<Instant>,
 }
 
 impl View {
@@ -55,6 +61,7 @@ impl View {
             last: State::default(),
             moving: None,
             opening: None,
+            left: None,
         }
     }
 }
@@ -282,6 +289,7 @@ pub fn settle(app: &mut App) {
     let tab = browser(app).tab().filter(|tab| tab.is_own());
     let wanted = tab.map(|tab| (tab.tab_id.clone(), tab.url().unwrap_or_default().to_owned()));
     let profile = tab.map(|tab| profile(app, tab.profile_id.as_deref())).unwrap_or_default();
+    let mut hidden = None;
     let state = browser_mut(app);
     let next = wanted.as_ref().map(|(tab, _)| tab);
     if state.web.shown.as_ref() != next {
@@ -291,6 +299,9 @@ pub fn settle(app: &mut App) {
             }
             if let Some(view) = state.web.views.get_mut(&old) {
                 view.screenshots.clear();
+                let left = Instant::now();
+                view.left = Some(left);
+                hidden = Some((old, left));
             }
         }
         state.web.shown = next.cloned();
@@ -298,9 +309,17 @@ pub fn settle(app: &mut App) {
         (state.annotation, state.error_details) = (None, false);
         state.device = Default::default();
     }
-    let (Some((tab, url)), Some(thread)) = (wanted, state.shown.clone()) else {
+    if let Some(view) = next.and_then(|tab| state.web.views.get_mut(tab)) {
+        view.left = None;
+    }
+    let shown = state.shown.clone();
+    if let Some((tab, left)) = hidden {
+        rest_later(app, tab, left);
+    }
+    let (Some((tab, url)), Some(thread)) = (wanted, shown) else {
         return;
     };
+    let state = browser_mut(app);
     if let Room::InPlaceOf(other) = state.web.live.enter(&tab, true) {
         state.web.views.remove(other.as_str());
     }
@@ -330,6 +349,25 @@ pub fn settle(app: &mut App) {
             });
         }
         browser_mut(app).web.views.insert(tab, view);
+    }
+}
+
+/// Ends a page that stays out of sight.
+fn rest_later(app: &App, tab: TabId, left: Instant) {
+    t3_ui::after(app, KEPT, move |app, tx| {
+        rest(app, tab, left);
+        tx.live_only();
+    });
+}
+
+fn rest(app: &App, tab: TabId, left: Instant) {
+    let state = browser(app);
+    let view = state.web.views.get(&tab).filter(|view| view.left == Some(left));
+    let Some(view) = view else { return };
+    if crate::picture::holds(state, &tab) {
+        rest_later(app, tab, left);
+    } else {
+        view.page.ask_busy(REST.into());
     }
 }
 
@@ -640,6 +678,16 @@ fn hear(app: &mut App, tx: &mut Tx, thread: &ThreadRef, tab: &TabId, event: Even
                 mark.request = None;
                 annotate::pictured(app, tx, png);
             }
+        }
+        Event::Picked(request, answer) if &*request == REST => {
+            let Some(left) = view.left else { return };
+            if answer.is_some_and(|answer| answer["busy"] == true) {
+                rest_later(app, tab.clone(), left);
+            } else {
+                browser.web.live.end(tab);
+                browser.web.views.remove(tab);
+            }
+            tx.live_only();
         }
         Event::Picked(request, found) => {
             if browser.shown.as_ref() == Some(thread) && browser.web.shown.as_ref() == Some(tab) {
@@ -1125,6 +1173,51 @@ mod tests {
         hear(&mut app, &mut tx, &thread, &popup.tab_id, Event::Closed);
         assert_eq!(browser(&app).tab().map(|tab| &tab.tab_id), Some(&page));
         assert!(!browser(&app).web.views.contains_key(&popup.tab_id));
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    fn a_page_out_of_sight_ends_unless_it_is_busy_and_its_tab_loads_it_again() {
+        let mut app = App::default();
+        let host =
+            rune::App::new(rune::AppSpec::new("test", (320.0, 240.0), App::default, |_, _| el()));
+        app.handle = Some(host.handle());
+        app.insert(state::Browser::default());
+        t3_web_view::pretend();
+        let thread = ThreadRef { environment: "local".into(), thread: "one".into() };
+        crate::scene::own(&mut app, thread.environment.clone());
+        let (tab, mut tx): (TabId, _) = ("page".into(), Tx::default());
+        let nav_status = Nav::Success { url: "http://localhost:3000/".into(), title: "".into() };
+        let session = Session { tab_id: tab.clone(), nav_status, ..Default::default() };
+        let state = browser_mut(&mut app);
+        state.shown = Some(thread.clone());
+        state.threads.entry(thread.clone()).or_default().tabs.open_own(session);
+        settle(&mut app);
+        let show = |app: &mut App, thread: Option<&ThreadRef>| {
+            browser_mut(app).shown = thread.cloned();
+            settle(app);
+            browser(app).web.views[&tab].left
+        };
+        let asked = |app: &App| page(app, &tab).unwrap().asked().len();
+        let answer = |app: &mut App, tx: &mut Tx, busy: bool| {
+            let answer = Some(serde_json::json!({ "busy": busy }));
+            hear(app, tx, &thread, &tab, Event::Picked(REST.into(), answer));
+            browser(app).web.views.contains_key(&tab)
+        };
+
+        let early = show(&mut app, None).unwrap();
+        assert_eq!(show(&mut app, Some(&thread)), None);
+        let before = asked(&app);
+        rest(&app, tab.clone(), early);
+        assert_eq!(asked(&app), before, "it came back in time");
+
+        let left = show(&mut app, None).unwrap();
+        rest(&app, tab.clone(), left);
+        assert_eq!(asked(&app), before + 1);
+        assert!(answer(&mut app, &mut tx, true), "it plays something");
+        assert!(!answer(&mut app, &mut tx, false));
+        assert_eq!(show(&mut app, Some(&thread)), None);
+        assert_eq!(shown(&app).unwrap().asked(), ["open http://localhost:3000/"]);
     }
 
     #[test]

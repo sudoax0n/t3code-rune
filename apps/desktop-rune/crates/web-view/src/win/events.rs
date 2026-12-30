@@ -239,9 +239,11 @@ unsafe fn downloads(
             let (Some(shared), Some(download)) = (later.upgrade(), download) else { return Ok(()) };
             match value(|out| unsafe { download.State(out) }) {
                 COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => {
+                    shared.downloading.update(|count| count.saturating_sub(1));
                     shared.tell(Event::Downloaded(path.clone()));
                 }
                 COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED => {
+                    shared.downloading.update(|count| count.saturating_sub(1));
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     shared.tell(Event::DownloadFailed(name.into_owned()));
                 }
@@ -254,8 +256,10 @@ unsafe fn downloads(
         args.SetResultFilePath(&HSTRING::from(path.as_os_str()))?;
         // The app tells of it, so the browser's own list stays away.
         args.SetHandled(true)?;
-        args.DownloadOperation()?.add_StateChanged(&changed, &mut 0)
+        args.DownloadOperation()?.add_StateChanged(&changed, &mut 0)?;
     }
+    shared.downloading.update(|count| count + 1);
+    Ok(())
 }
 
 /// A page in the chat has nowhere else to go, so its menu does not offer it.
