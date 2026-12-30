@@ -39,7 +39,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
-use windows::core::{HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Result};
+use windows::core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Result};
 
 use crate::framed::{FramedPage, browser_arguments};
 use crate::{Content, Cookie, CookieSameSite, Emit, Event, Profile, Stored, WantsKey};
@@ -503,6 +503,24 @@ impl Page {
         self.shared.with(move |_| {
             if let Some(shared) = shared.upgrade() {
                 shared.input.focus(&shared);
+            }
+        });
+    }
+
+    pub fn ask_busy(&self, request: std::sync::Arc<str>) {
+        self.shared.now(|view| {
+            // Audio can come from another frame or Web Audio, outside the document's media tags.
+            let Ok(web) = view.web.cast::<ICoreWebView2_8>() else { return };
+            let mut playing = BOOL::default();
+            if unsafe { web.IsDocumentPlayingAudio(&mut playing) }.is_err() {
+                return;
+            }
+            if playing.as_bool() {
+                self.shared.tell(Event::Picked(request, Some(json!({ "busy": true }))));
+            } else {
+                let video =
+                    "[...document.querySelectorAll('audio, video')].some((it) => !it.paused)";
+                self.evaluate(request, &format!("JSON.stringify({{ busy: {video} }})"));
             }
         });
     }

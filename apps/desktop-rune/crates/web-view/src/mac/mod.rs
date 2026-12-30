@@ -29,8 +29,8 @@ use objc2_foundation::{
 };
 use objc2_web_kit::{
     WKContentRuleList, WKContentRuleListStore, WKContentWorld, WKFindConfiguration, WKFindResult,
-    WKSnapshotConfiguration, WKUserScript, WKUserScriptInjectionTime, WKWebView,
-    WKWebViewConfiguration, WKWebsiteDataStore, WKWebsiteDataTypeCookies,
+    WKMediaPlaybackState, WKSnapshotConfiguration, WKUserScript, WKUserScriptInjectionTime,
+    WKWebView, WKWebViewConfiguration, WKWebsiteDataStore, WKWebsiteDataTypeCookies,
     WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeIndexedDBDatabases,
     WKWebsiteDataTypeLocalStorage, WKWebsiteDataTypeMemoryCache,
     WKWebsiteDataTypeOfflineWebApplicationCache, WKWebsiteDataTypeServiceWorkerRegistrations,
@@ -376,6 +376,17 @@ impl Page {
         if let Some(window) = self.view.window() {
             window.makeFirstResponder(Some(&self.view));
         }
+    }
+
+    pub fn ask_busy(&self, request: std::sync::Arc<str>) {
+        let later = Rc::downgrade(&self.shared);
+        let done = RcBlock::new(move |state: WKMediaPlaybackState| {
+            let Some(shared) = later.upgrade() else { return };
+            let busy = state == WKMediaPlaybackState::Playing;
+            shared.tell(Event::Picked(request.clone(), Some(serde_json::json!({ "busy": busy }))));
+        });
+        // SAFETY: plain call on a live web view, on the main thread.
+        unsafe { self.view.requestMediaPlaybackStateWithCompletionHandler(&done) };
     }
 
     pub fn is_downloading(&self) -> bool {

@@ -416,8 +416,7 @@ impl WebView {
     /// Asks whether ending the page would cut off sound or video. Answers with
     /// [`Event::Picked`], whose `busy` tells.
     pub fn ask_busy(&self, request: Arc<str>) {
-        let playing = "[...document.querySelectorAll('audio, video')].some((it) => !it.paused)";
-        self.page.evaluate(request, &format!("JSON.stringify({{ busy: {playing} }})"));
+        self.page.ask_busy(request);
     }
 
     pub fn focus(&self) {
