@@ -28,6 +28,11 @@ pub struct Descriptor {
     pub label: String,
     #[serde(default)]
     orchestration_protocol_version: Option<u32>,
+    #[serde(default)]
+    server_version: String,
+    /// Rises when the server rewrites its stored rows, which it does without telling clients.
+    #[serde(default)]
+    database_migration: Option<i64>,
 }
 
 impl Descriptor {
@@ -123,7 +128,9 @@ pub fn open(
             let failure = failure(&*error);
             if failure.is_sign_in() { rejection(&session).unwrap_or(failure) } else { failure }
         })?;
+        let migration = descriptor.database_migration.unwrap_or_default();
         Ok(Link {
+            build: format!("{} {migration}", descriptor.server_version),
             id: EnvironmentId::from(descriptor.environment_id),
             environment: Environment {
                 label: descriptor.label,
