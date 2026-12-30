@@ -211,6 +211,7 @@ impl Bundle {
         fs::create_dir_all(&unpacked).map_err(|error| explain(&error.to_string()))?;
         unpack_zip(zip, &unpacked)?;
         let new = find_app_bundle(&unpacked)?;
+        let new = compressed(&new).unwrap_or(new);
         // An app signed by a known developer is only replaced by one from the same developer.
         // Without that, the checksum in the release is all there is to go by.
         let own = bundle_info(&self.app)?;
@@ -263,6 +264,15 @@ pub(crate) fn before_launch() {
             .exec();
         std::process::exit(1);
     }
+}
+
+/// A copy that macOS keeps compressed on disk, like the one in the disk image. Unpacking a zip does
+/// not do that.
+#[cfg(target_os = "macos")]
+fn compressed(app: &Path) -> Option<PathBuf> {
+    let copy = app.with_extension("small.app");
+    let done = Command::new("/usr/bin/ditto").arg("--hfsCompression").arg(app).arg(&copy).status();
+    done.is_ok_and(|status| status.success()).then_some(copy)
 }
 
 fn refusal(app: &Path, can_write: bool) -> Option<&'static str> {
