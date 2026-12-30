@@ -227,7 +227,7 @@ fn on_shell(
             }
             if changed {
                 saved::save_later(app, Key::List(environment.clone()));
-            } else if !synchronized {
+            } else if !synchronized && !resync {
                 return;
             }
         }
@@ -237,7 +237,7 @@ fn on_shell(
             return;
         }
         Err(end) => {
-            shell.synchronized = false;
+            shell.set_stale();
             if let Err(error) = end {
                 // What it could not resume, it may still send whole.
                 shell.forget_origin();

@@ -318,7 +318,9 @@ impl Shell {
     pub(crate) fn subscribe_payload(&mut self, build: Option<&str>) -> Value {
         let app = option_env!("T3CODE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
         self.build = build.map(|build| format!("{build} {app}"));
-        self.synchronized = false;
+        if self.loaded && !self.stale {
+            self.set_stale();
+        }
         let mut payload = json!({
             "requestCompletionMarker": true, "compactShell": true, "acceptShellDeltas": true
         });

@@ -156,6 +156,22 @@ fn a_held_list_asks_only_for_what_changed() {
 }
 
 #[test]
+fn replacing_a_live_subscription_waits_for_the_new_marker() {
+    let mut shell = Shell::default();
+    shell.subscribe_payload(Some("1 5"));
+    apply(&mut shell, empty_snapshot());
+    apply(&mut shell, json!({"kind":"synchronized"}));
+    assert!(shell.is_synchronized());
+
+    // A second connection to the same machine can replace the first without a disconnect.
+    shell.subscribe_payload(Some("1 5"));
+    apply(&mut shell, thread_updated());
+    assert!(shell.is_stale());
+    apply(&mut shell, json!({"kind":"synchronized","throughSequence":2}));
+    assert!(shell.is_synchronized() && !shell.is_stale());
+}
+
+#[test]
 fn a_repository_found_late_survives_the_next_update() {
     let mut shell = demo();
     let mut found = project_updated()["project"].clone();
