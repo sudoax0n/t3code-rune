@@ -198,6 +198,7 @@ fn gather(
                 until = Some(until.map_or(wakes, |at| at.min(wakes)));
             }
             entries.push(Entry {
+                needs_user: shell.status(thread).needs_user(),
                 working: is_at_work(shell, thread) || sidebar.returns.is_waiting(&id, now),
                 returned: sidebar.returns.returned(&id, thread.active_order_at),
                 snoozed,

@@ -12,7 +12,14 @@ fn entry(name: &str, created: i64, change: impl FnOnce(&mut Thread)) -> Entry {
     shell.created_at = Timestamp(created);
     change(&mut shell);
     let shell = Arc::new(shell);
-    Entry { thread: id(name), shell, working: false, snoozed: false, returned: None }
+    Entry {
+        thread: id(name),
+        shell,
+        needs_user: false,
+        working: false,
+        snoozed: false,
+        returned: None,
+    }
 }
 
 fn settled(name: &str, at: i64) -> Entry {
@@ -82,6 +89,66 @@ fn sections_come_in_order_with_the_newest_active_thread_first() {
     ];
     let expected = ["first", "second", "unplaced", "new", "old", "shelf:Working", "shelf:Settled"];
     assert_eq!(keys(&Setup::default().list(entries)), expected);
+}
+
+fn waiting(mut entry: Entry, since: i64) -> Entry {
+    Arc::make_mut(&mut entry.shell).updated_at = Timestamp(since);
+    entry.needs_user = true;
+    entry
+}
+
+#[test]
+fn threads_that_need_the_person_come_first_however_they_are_sorted_otherwise() {
+    let folder = FolderInput {
+        key: "app".into(),
+        label: "app".into(),
+        pinned: false,
+        projects: HashSet::from([("home".into(), "app".into())]),
+        keep_empty: false,
+    };
+    let entries = || {
+        // More than a folder previews, and the ones that wait are the oldest.
+        let newer = (10..20).map(|n| entry(&format!("t{n}"), n, |_| {}));
+        newer
+            .chain([
+                waiting(entry("late", 1, |_| {}), 9),
+                waiting(entry("early", 2, |_| {}), 5),
+                waiting(pinned("pin", None), 7),
+            ])
+            .collect::<Vec<_>>()
+    };
+    let first = ["needs-you", "early", "pin", "late"];
+    let folders = Setup { folders: Some(vec![folder]), ..Setup::default() }.list(entries());
+    assert_eq!(keys(&folders)[..5], [&first[..], &["folder:app"]].concat());
+    assert!(matches!(
+        folders.rows.last().unwrap().kind,
+        Kind::MoreInFolder { hidden: Some(4), .. }
+    ));
+    let sections = Setup::default().list(entries());
+    assert_eq!(keys(&sections)[..5], [&first[..], &["t19"]].concat());
+    assert!(sections.section(Section::Pinned).is_empty());
+    assert_eq!(
+        sections.waiting().cloned().collect::<Vec<_>>(),
+        first[1..].iter().map(|it| id(it)).collect::<Vec<_>>()
+    );
+    assert_eq!(sections.others().count(), 10);
+}
+
+#[test]
+fn needs_you_is_gone_with_its_last_thread_and_leaves_put_away_ones_alone() {
+    let mut snoozed = waiting(entry("later", 2, |_| {}), 1);
+    snoozed.snoozed = true;
+    let list = Setup::default().list(vec![snoozed, waiting(settled("over", 3), 1)]);
+    assert_eq!(keys(&list), ["shelf:Snoozed", "shelf:Settled"]);
+    assert_eq!(list.first, 0);
+}
+
+#[test]
+fn a_group_keeps_its_place_while_a_member_needs_the_person() {
+    let mut pin = waiting(in_group("a", 1, "g"), 5);
+    Arc::make_mut(&mut pin.shell).pinned_at = Some(Timestamp(1));
+    let list = Setup::default().list(vec![pin, in_group("b", 2, "g"), entry("lone", 9, |_| {})]);
+    assert_eq!(keys(&list), ["needs-you", "a", "group:Pinned:g", "b", "lone"]);
 }
 
 #[test]
@@ -167,6 +234,14 @@ fn drops_that_would_not_stay_are_refused() {
     let at_work = lift("w", Section::Working);
     assert_eq!(place_at(&list, &at_work, "home:a", true), None);
     assert!(place_at(&list, &at_work, "home:p", true).is_some());
+
+    // One that needs the person stays on top until it is answered or settled.
+    let entries = vec![waiting(entry("w", 1, |_| {}), 1), entry("a", 3, |_| {}), settled("s", 1)];
+    let asking = Setup::default().list(entries);
+    let lifted = lift("w", Section::NeedsYou);
+    assert_eq!(place_at(&asking, &lifted, "home:a", true), None);
+    assert!(place_at(&asking, &lifted, "shelf:Settled", true).is_some());
+    assert_eq!(place_at(&asking, &lift("a", Section::Active), "home:w", true), None);
 
     let group = Lift { threads: vec![id("g1")], group: Some("g".into()), from: Section::Active };
     assert_eq!(place_at(&list, &group, "home:p", true), None);

@@ -54,8 +54,19 @@ fn body(app: &App) -> El {
     }
     let list = state::list(app);
     let drafts = drafts::listed(app);
-    let above: Vec<El> =
+    let mut above: Vec<El> =
         t3_bots::sidebar_section(app).into_iter().chain(drafts::section(app, &drafts)).collect();
+    // Who waits for the person comes first, whatever else the sidebar holds. The threads under
+    // them can lack a heading of their own, so a line ends the section.
+    if list.first > 0 {
+        let row = |index: usize| list_row(app, &list, index).key(list.rows[index].key.clone());
+        let more = !above.is_empty() || list.rows.len() > list.first;
+        let end = more.then(|| {
+            let line = el().w_full().h(1.0).fill(app.colors.border).role("separator");
+            el().key("needs-you-end").w_full().px(8.0).py(8.0).child(line)
+        });
+        above = (0..list.first).map(row).chain(end).chain(above).collect();
+    }
     if list.is_empty() {
         let empty = empty(app);
         if above.is_empty() {
@@ -63,7 +74,7 @@ fn body(app: &App) -> El {
         }
         return viewport(col().w_full().children(above).child(empty)).key(LIST);
     }
-    let count = list.rows.len();
+    let first = list.first;
     let version = list.version;
     let settled_only = list.is_all_settled();
     let estimate = if list.in_folders { FOLDER_ROW_ESTIMATE } else { ROW_ESTIMATE };
@@ -73,10 +84,10 @@ fn body(app: &App) -> El {
         .w_full()
         .growth(GrowthSpec::default())
         .virtual_rows_key_with(
-            count,
+            list.rows.len() - first,
             estimate,
-            move |_: &App, index, emit| emit(&keys.rows[index].key),
-            move |app: &App, index| list_row(app, &list, index),
+            move |_: &App, index, emit| emit(&keys.rows[first + index].key),
+            move |app: &App, index| list_row(app, &list, first + index),
         )
         .virtual_rows_version(version);
     let rows = viewport(col().w_full().children(above).child(rows))
@@ -132,6 +143,7 @@ fn list_row(app: &App, list: &Rc<List>, index: usize) -> El {
             thread_row(app, thread, place)
         }
         Kind::Group(group) => group_row(app, &group_heading(app, group)),
+        Kind::NeedsYou(threads) => headings::needs_you(app, &row.key, *threads),
         Kind::Shelf { section, count, open } => {
             headings::shelf(app, *section, *count, *open, target == Some(*section))
         }
@@ -194,7 +206,8 @@ fn holds_open_thread(app: &App, group: &str) -> bool {
 fn group_heading(app: &App, group: &Group) -> GroupHeading {
     let section = match group.section {
         Section::Pinned => t3_sidebar_row::Section::Pinned,
-        Section::Active | Section::Working => t3_sidebar_row::Section::Active,
+        // Threads that need the person stand there without their group.
+        Section::NeedsYou | Section::Active | Section::Working => t3_sidebar_row::Section::Active,
         Section::Snoozed => t3_sidebar_row::Section::Snoozed,
         Section::Settled => t3_sidebar_row::Section::Settled,
     };
