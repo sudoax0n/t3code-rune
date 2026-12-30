@@ -46,6 +46,8 @@ struct View {
     /// Only close the server tab after this page actually loads.
     moving: Option<Session>,
     opening: Option<Instant>,
+    /// Only a native popup can still talk to the page that opened it.
+    opener: Option<TabId>,
     /// Identifies the latest check and its retry. Showing the page cancels both.
     rest: Option<Id>,
 }
@@ -59,8 +61,15 @@ impl View {
             last: State::default(),
             moving: None,
             opening: None,
+            opener: None,
             rest: None,
         }
+    }
+
+    fn next_check(&mut self) -> Id {
+        let request = t3_store::new_id();
+        self.rest = Some(request.clone());
+        request
     }
 }
 
@@ -192,9 +201,18 @@ fn open_popup(app: &mut App, tx: &mut Tx, thread: &ThreadRef, popup: &Popup, ope
     let hears = hears(thread, &tab);
     let page = app.within(window.as_ref(), |app| WebView::popup(app, popup, hears));
     if let Some(page) = page {
+        let mut view = View::new(page, window);
+        view.opener = Some(opener.tab_id.clone());
         add(app, thread, tab.clone(), "", Some(opener));
-        browser_mut(app).web.views.insert(tab, View::new(page, window));
+        browser_mut(app).web.views.insert(tab.clone(), view);
         state::sync(app, tx);
+        let web = &mut browser_mut(app).web;
+        if web.shown.as_ref() != Some(&tab)
+            && let Some(view) = web.views.get_mut(&tab)
+        {
+            let request = view.next_check();
+            rest_later(app, tab, request);
+        }
     }
 }
 
@@ -297,9 +315,7 @@ pub fn settle(app: &mut App) {
             }
             if let Some(view) = state.web.views.get_mut(&old) {
                 view.screenshots.clear();
-                let request = t3_store::new_id();
-                view.rest = Some(request.clone());
-                hidden = Some((old, request));
+                hidden = Some((old, view.next_check()));
             }
         }
         state.web.shown = next.cloned();
@@ -358,16 +374,20 @@ fn rest_later(app: &App, tab: TabId, request: Id) {
     });
 }
 
+fn held(state: &state::Browser, tab: &TabId) -> bool {
+    crate::picture::holds(state, tab)
+        || state.web.views.values().any(|view| view.opener.as_ref() == Some(tab))
+}
+
 fn rest(app: &mut App, tab: TabId, request: Id) {
     let state = browser_mut(app);
-    let held = crate::picture::holds(state, &tab);
+    let held = held(state, &tab);
     let Some(view) = state.web.views.get_mut(&tab) else { return };
     if view.rest.as_ref() != Some(&request) {
         return;
     }
     // The page may never answer. Retry even then, ignoring answers from earlier checks.
-    let next = t3_store::new_id();
-    view.rest = Some(next.clone());
+    let next = view.next_check();
     if !held {
         view.page.ask_busy(next.clone());
     }
@@ -685,7 +705,7 @@ fn hear(app: &mut App, tx: &mut Tx, thread: &ThreadRef, tab: &TabId, event: Even
         Event::Picked(request, answer) if view.rest.as_ref() == Some(&request) => {
             if answer.is_some_and(|answer| answer["busy"] == false)
                 && !view.page.is_downloading()
-                && !crate::picture::holds(browser, tab)
+                && !held(browser, tab)
             {
                 browser.web.live.end(tab);
                 browser.web.views.remove(tab);
@@ -1173,9 +1193,25 @@ mod tests {
         assert_eq!(popup.profile_id.as_deref(), Some("work"));
         // Loading an address would cut the link to the page that opened it.
         assert!(shown(&app).unwrap().asked().is_empty());
+        let timer = browser(&app).web.views[&page].rest.clone().unwrap();
+        let before = browser(&app).web.views[&page].page.asked();
+        rest(&mut app, page.clone(), timer);
+        assert_eq!(
+            browser(&app).web.views[&page].page.asked(),
+            before,
+            "the popup still needs its opener"
+        );
         hear(&mut app, &mut tx, &thread, &popup.tab_id, Event::Closed);
         assert_eq!(browser(&app).tab().map(|tab| &tab.tab_id), Some(&page));
         assert!(!browser(&app).web.views.contains_key(&popup.tab_id));
+
+        // The native window can arrive after the panel has closed.
+        browser_mut(&mut app).shown = None;
+        settle(&mut app);
+        hear(&mut app, &mut tx, &thread, &page, t3_web_view::pretend_popup());
+        let state = browser(&app);
+        let popup = &state.threads[&thread].tabs.active().unwrap().tab_id;
+        assert!(state.web.views[popup].rest.is_some());
     }
 
     #[cfg(not(any(target_os = "macos", windows)))]
