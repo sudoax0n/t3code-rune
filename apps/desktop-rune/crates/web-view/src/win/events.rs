@@ -235,15 +235,26 @@ unsafe fn downloads(
     let later = Rc::downgrade(shared);
     let changed = StateChangedEventHandler::create(Box::new({
         let path = path.clone();
+        // WebView2 can resume an interrupted download on its own.
+        let mut running = true;
         move |download, _| {
             let (Some(shared), Some(download)) = (later.upgrade(), download) else { return Ok(()) };
-            match value(|out| unsafe { download.State(out) }) {
-                COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => {
+            let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+            unsafe { download.State(&mut state)? };
+            let active = state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+            if active != running {
+                running = active;
+                if active {
+                    shared.downloading.update(|count| count + 1);
+                } else {
                     shared.downloading.update(|count| count.saturating_sub(1));
+                }
+            }
+            match state {
+                COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => {
                     shared.tell(Event::Downloaded(path.clone()));
                 }
                 COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED => {
-                    shared.downloading.update(|count| count.saturating_sub(1));
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     shared.tell(Event::DownloadFailed(name.into_owned()));
                 }

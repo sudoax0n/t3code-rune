@@ -238,6 +238,7 @@ impl Shared {
         forget_environment(&view.environment);
         self.visual.set(0);
         self.loading.set(false);
+        self.downloading.set(0);
         self.input.forget();
     }
 
