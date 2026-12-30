@@ -187,7 +187,10 @@ Section "Install"
 
   ; Windows can keep these files compressed and unpack them as it reads them. Where that does not
   ; work, they stay as they are. LZX saves a fifth more, but takes 25 seconds instead of 6.
-  nsExec::Exec '"$SYSDIR\compact.exe" /c /s /a /i /q /exe:xpress16k "*"'
+  ; /D can point at a shared folder. Only recurse into the server we just installed.
+  nsExec::Exec /TIMEOUT=60000 '"$SYSDIR\compact.exe" /c /a /i /q /exe:xpress16k t3code.exe icon.ico uninstall.exe'
+  Pop $0
+  nsExec::Exec /TIMEOUT=60000 '"$SYSDIR\compact.exe" /c /s:"$INSTDIR\resources" /a /i /q /exe:xpress16k "*"'
   Pop $0
 
   CreateShortCut "$SMPROGRAMS\T3 Code Rune.lnk" "$INSTDIR\t3code.exe" "" "$INSTDIR\icon.ico"
