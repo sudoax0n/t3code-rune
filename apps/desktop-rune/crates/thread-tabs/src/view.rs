@@ -334,13 +334,11 @@ pub fn strip(app: &App, cx: &mut Cx<App>) -> Option<El> {
             .on_press(toggle_split);
         with_keys(app, button, "tabs.split").build(app).no_window_drag().shrink_by(0.0)
     });
-    let mut ends = row()
-        .gap(2.0)
-        .items_center()
-        .shrink_by(0.0)
-        .children(tools)
-        .children(panel)
-        .children(halves);
+    // They appear where they stay. The row grows to the left as a thread's tools come, and moving
+    // there it would carry them in from the window's edge.
+    let still = |button: El| button.frame_motion(Anim::INSTANT);
+    let ends = row().gap(2.0).items_center().shrink_by(0.0);
+    let mut ends = still(ends).children(tools.into_iter().chain(panel).chain(halves).map(still));
     if cfg!(windows) {
         // Level with the window's own buttons beside them, which are in the middle of the strip.
         ends = ends.pb(TOP);
