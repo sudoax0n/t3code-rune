@@ -1,0 +1,72 @@
+# Builds only the Windows program, on GitHub's free runners. The official T3 server runs separately.
+name: Windows program
+on:
+  push:
+    branches: [planet]
+    paths: ['apps/desktop-rune/**', 'scripts/windows-sdk.py', '.github/workflows/windows.yml']
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  T3CODE_VERSION: 0.1.24
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Windows build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm nasm
+          mkdir -p "$RUNNER_TEMP/msvc"
+          ln -s "$(command -v clang)" "$RUNNER_TEMP/msvc/clang-cl"
+          echo "$RUNNER_TEMP/msvc" >> "$GITHUB_PATH"
+          echo "WINDOWS_SDK=$HOME/.cache/windows-sdk-x64" >> "$GITHUB_ENV"
+      - name: Install Rust
+        working-directory: apps/desktop-rune
+        run: rustup toolchain install && rustup target add x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/desktop-rune
+          key: windows-x64-${{ hashFiles('scripts/windows-sdk.py') }}
+          cache-bin: false
+          cache-on-failure: true
+      - name: Restore Windows SDK
+        id: sdk
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/windows-sdk-x64
+          key: windows-sdk-x64-${{ hashFiles('scripts/windows-sdk.py') }}
+      - name: Prepare Windows SDK
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: python3 scripts/windows-sdk.py "$WINDOWS_SDK"
+      - name: Build
+        working-directory: apps/desktop-rune
+        run: |
+          export CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl
+          export AR_x86_64_pc_windows_msvc=llvm-lib LIB="$WINDOWS_SDK/lib"
+          export CFLAGS_x86_64_pc_windows_msvc="--target=x86_64-pc-windows-msvc /imsvc $WINDOWS_SDK/include"
+          export CXXFLAGS_x86_64_pc_windows_msvc="$CFLAGS_x86_64_pc_windows_msvc /EHsc"
+          export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
+          cargo build --release --locked --target x86_64-pc-windows-msvc \
+            --config 'target.x86_64-pc-windows-msvc.rustflags = ["-Clinker-flavor=lld-link", "-Clink-arg=-nodefaultlib:ucrt", "-Clink-arg=-defaultlib:libucrt"]'
+          df -h /
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-program
+          if-no-files-found: error
+          path: apps/desktop-rune/target/x86_64-pc-windows-msvc/release/t3code.exe
