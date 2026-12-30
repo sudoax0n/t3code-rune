@@ -198,12 +198,15 @@ impl Release {
         if !matches!(kind, Kind::Mac | Kind::Deb) {
             return None;
         }
-        let (name, _) = self.file(kind)?.url.rsplit_once('.')?;
+        let package = self.file(kind)?;
+        let (name, _) = package.url.rsplit_once('.')?;
         let list = format!("{}-patches.yml", self.url.strip_suffix(".yml")?);
         let list = request(&list, Duration::from_secs(30)).and_then(read_manifest).ok()?;
         let wanted = format!("{name}.from-{current}.patch");
-        let is_same = list.version == self.manifest.version;
-        list.files.into_iter().find(|file| is_same && file.url == wanted)
+        if list.version != self.manifest.version || list.sha512.as_ref() != Some(&package.sha512) {
+            return None;
+        }
+        list.files.into_iter().find(|file| file.url == wanted)
     }
 
     /// The file for this kind of install and this processor.

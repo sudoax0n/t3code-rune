@@ -22,7 +22,9 @@ for new in "$out"/*.deb "$out"/*.zip; do
   name=$(basename "$new")
   manifest=$(grep -lF "url: $name" "$out"/*.yml)
   list=${manifest%.yml}-patches.yml
-  printf '%s\nfiles:\n' "$(grep '^version:' "$manifest")" > "$list"
+  # A release can be repackaged under the same name. Bind the list to these exact bytes.
+  digest=$(openssl dgst -sha512 -binary "$new" | openssl base64 -A)
+  printf '%s\nsha512: %s\nfiles:\n' "$(grep '^version:' "$manifest")" "$digest" > "$list"
   unpack "$new" "$work/new"
   for tag in "$@"; do
     version=${tag#v}

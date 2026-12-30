@@ -276,16 +276,19 @@ mod tests {
 
     #[test]
     fn a_patch_is_for_one_installed_version_of_the_same_release() {
-        let release = |listed: &'static str| {
+        let release = |listed: &'static str, target: &'static str| {
             newest(&serve(move |path| {
                 let patch = |from| format!("app-{ARCH}.from-{from}.patch");
                 match path.ends_with("-patches.yml") {
-                    true => manifest(listed, &[patch("8.0.0"), patch("8.0.1")]),
+                    true => manifest(listed, &[patch("8.0.0"), patch("8.0.1")])
+                        .replace("files:", &format!("sha512: {target}\nfiles:")),
                     false => manifest("9.0.0", &[format!("app-{ARCH}.deb")]),
                 }
             }))
         };
-        let patch = |listed, kind, current| Some(release(listed).patch(kind, current)?.url);
+        let repacked = release("9.0.0", "another-checksum");
+        assert!(repacked.patch(Kind::Deb, "8.0.1").is_none());
+        let patch = |listed, kind, current| Some(release(listed, SHA512).patch(kind, current)?.url);
         let found = patch("9.0.0", Kind::Deb, "8.0.1");
         assert_eq!(found, Some(format!("app-{ARCH}.from-8.0.1.patch")));
         assert_eq!(patch("9.0.0", Kind::Deb, "7.0.0"), None);
