@@ -57,10 +57,51 @@ pub(super) fn intact(root: &Path, manifest: &rune_update::delta::PatchManifest) 
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn deb(root: &Path, patch: &[u8], tree: &Path, package: &Path) -> Result<(), String> {
-    rebuild(root, patch, tree)?;
+pub(super) fn deb_path(package: &fs::File) -> std::path::PathBuf {
+    use std::os::fd::AsRawFd;
+    format!("/proc/{}/fd/{}", std::process::id(), package.as_raw_fd()).into()
+}
+
+/// Only the open file survives the rebuild. A retry, a stale link or another download cannot
+/// replace the package while the permission dialog is open.
+#[cfg(target_os = "linux")]
+pub(super) fn deb(
+    root: &Path,
+    patch: &[u8],
+    path: &Path,
+    version: &str,
+) -> Result<fs::File, String> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let work = path.with_file_name(format!("patched-{}", t3_store::new_id()));
+    fs::DirBuilder::new().mode(0o700).create(&work).map_err(|error| error.to_string())?;
+    let result = build_deb(root, patch, &work, version);
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn build_deb(root: &Path, patch: &[u8], work: &Path, version: &str) -> Result<fs::File, String> {
+    let tree = work.join("tree");
+    rebuild(root, patch, &tree)?;
+    let package = work.join("update.deb");
     let build = ["-Zzstd", "-z1", "--root-owner-group", "--build"];
-    run(Command::new("dpkg-deb").args(build).arg(tree).arg(package))
+    run(Command::new("/usr/bin/dpkg-deb").args(build).arg(&tree).arg(&package))?;
+    let package = fs::File::open(package).map_err(|error| error.to_string())?;
+    package.sync_all().map_err(|error| error.to_string())?;
+    let fields = Command::new("/usr/bin/dpkg-deb")
+        .arg("--field")
+        .arg(deb_path(&package))
+        .args(["Package", "Version", "Architecture"])
+        .output()
+        .map_err(|error| error.to_string())?;
+    let version = version.replacen('-', "~", 1);
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
+    let expected = format!("Package: t3-code-rune\nVersion: {version}\nArchitecture: {arch}\n");
+    if !fields.status.success() || fields.stdout != expected.as_bytes() {
+        return Err("The patch built a different package than the release says.".into());
+    }
+    Ok(package)
 }
 
 fn run(command: &mut Command) -> Result<(), String> {
@@ -121,22 +162,29 @@ mod tests {
             write(root, "usr/lib/rune/program", &format!("{program}{version}"));
             write(root, "usr/lib/rune/data", "the same in both");
         }
-        let control = "Package: rune\nVersion: 1.0.1\nArchitecture: all\nMaintainer: a <a@b.c>\nDescription: a\n";
-        write(&new, "DEBIAN/control", control);
+        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
+        let control = format!(
+            "Package: t3-code-rune\nVersion: 1.0.1\nArchitecture: {arch}\nMaintainer: a <a@b.c>\nDescription: a\n"
+        );
+        write(&new, "DEBIAN/control", &control);
         fs::create_dir_all(&out).unwrap();
         let patch = out.join("update.patch");
         create_patch(&old, &new, &patch, &DiffOptions::default()).unwrap();
 
+        let other = folder.join("other");
+        fs::write(&other, "keep").unwrap();
+        std::os::unix::fs::symlink(&other, out.join("update.deb")).unwrap();
         let bytes = fs::read(&patch).unwrap();
         let path = out.join("update.deb");
-        let tree = out.join("tree");
-        deb(&old, &bytes, &tree, &path).unwrap();
+        let package = deb(&old, &bytes, &path, "1.0.1").unwrap();
+        assert_eq!(fs::metadata(other).unwrap().len(), 4, "followed an old link");
         let unpacked = folder.join("unpacked");
-        run(Command::new("dpkg-deb").arg("-R").arg(&path).arg(&unpacked)).unwrap();
+        run(Command::new("dpkg-deb").arg("-R").arg(deb_path(&package)).arg(&unpacked)).unwrap();
         run(Command::new("diff").arg("-r").arg(&new).arg(&unpacked)).unwrap();
 
+        assert!(deb(&old, &bytes, &path, "1.0.2").is_err());
         write(&old, "usr/lib/rune/program", "changed by hand");
-        assert!(deb(&old, &bytes, &out.join("changed"), &path).is_err());
+        assert!(deb(&old, &bytes, &path, "1.0.1").is_err());
         fs::remove_dir_all(folder).unwrap();
     }
 }

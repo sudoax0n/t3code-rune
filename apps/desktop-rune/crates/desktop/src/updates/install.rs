@@ -73,6 +73,8 @@ enum Payload {
     File(PathBuf, u64, Checksum),
     #[cfg(target_os = "macos")]
     Bundle(PathBuf, std::sync::Arc<rune_update::delta::PatchManifest>),
+    #[cfg(target_os = "linux")]
+    Deb(std::sync::Arc<File>, u64, Checksum),
 }
 
 impl Download {
@@ -81,6 +83,8 @@ impl Download {
             Payload::File(path, ..) => path.clone(),
             #[cfg(target_os = "macos")]
             Payload::Bundle(path, _) => path.clone(),
+            #[cfg(target_os = "linux")]
+            Payload::Deb(file, ..) => patch::deb_path(file),
         }
     }
 
@@ -95,6 +99,8 @@ impl Download {
             }
             #[cfg(target_os = "macos")]
             Payload::Bundle(path, manifest) => return patch::intact(path, manifest),
+            #[cfg(target_os = "linux")]
+            Payload::Deb(_, size, sum) => (*size, *sum),
         };
         let Ok(file) = File::open(self.path()) else { return false };
         copy_verified(file, &mut io::sink(), size, checksum, |_, _| {}).is_ok()
@@ -172,15 +178,11 @@ fn patched(
         }
         #[cfg(target_os = "linux")]
         Kind::Deb => {
-            let path = staging(kind)?;
-            let tree = path.with_file_name("patched");
-            let _ = fs::remove_dir_all(&tree);
-            let made = patch::deb(Path::new("/"), &bytes, &tree, &path);
-            let _ = fs::remove_dir_all(&tree);
-            made?;
+            let package = patch::deb(Path::new("/"), &bytes, &staging(kind)?, &version)?;
+            let path = patch::deb_path(&package);
             let (size, sum) = rune_update::delta::format::sha256_file(&path)?;
             let checksum = Checksum::from_hex_sha256(&sum).map_err(|error| error.to_string())?;
-            Ok(Download { version, payload: Payload::File(path, size, checksum) })
+            Ok(Download { version, payload: Payload::Deb(package.into(), size, checksum) })
         }
         _ => Err("This kind of install takes whole packages only.".into()),
     }
@@ -249,7 +251,9 @@ pub(super) fn install(download: &Download, kind: Kind) -> Result<Next, String> {
                 let reason = String::from_utf8_lossy(&done.stderr);
                 return Err(reason.lines().last().unwrap_or("The install was cancelled.").into());
             }
-            let _ = fs::remove_file(path);
+            if matches!(download.payload, Payload::File(..)) {
+                let _ = fs::remove_file(path);
+            }
             Ok(Next::Relaunch)
         }
         Kind::Windows => {
