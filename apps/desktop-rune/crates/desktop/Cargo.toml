@@ -16,6 +16,7 @@ rune-update = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a3
   "in-app",
   "net",
   "electron-yaml",
+  "delta",
 ] }
 # Reads the links other apps open. Same revision as the workspace's rune.
 rune-url = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
@@ -44,6 +45,9 @@ rune-objc = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d
 ] }
 
 [dev-dependencies]
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = [
+  "diff",
+] }
 t3-rpc = { path = "../rpc" }
 tungstenite = "0.30"
 
