@@ -234,6 +234,8 @@ settings! {
         github_star_prompt_dismissed: bool = false,
         labs_warning_accepted: bool = false,
         keep_running_in_tray: bool = false,
+        /// Only this app has it.
+        readable_tabs_enabled: bool = false,
         persist_composer_context_strip: bool = false,
         shared_panel_width: bool = false,
         /// Used only while the server has none: see `server::favorite_models`.
