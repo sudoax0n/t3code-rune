@@ -7,6 +7,8 @@ mod orphan;
 mod output;
 pub mod owner;
 pub mod process;
+#[cfg(unix)]
+mod shell_env;
 
 use std::path::PathBuf;
 use std::process::Child;
