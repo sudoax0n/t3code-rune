@@ -106,7 +106,8 @@ impl Connector for Paired {
             access_token: session.access_token,
             client,
         };
-        Ok(Link { id: self.0.to_lowercase().replace(' ', "-").into(), environment })
+        let id = self.0.to_lowercase().replace(' ', "-").into();
+        Ok(Link { id, environment, build: String::new() })
     }
 }
 

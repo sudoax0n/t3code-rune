@@ -409,6 +409,16 @@ impl WebView {
         self.page.evaluate(request, &format!("({script})({x}, {y})"));
     }
 
+    pub fn is_downloading(&self) -> bool {
+        self.page.is_downloading()
+    }
+
+    /// Asks whether ending the page would cut off sound or video. Answers with
+    /// [`Event::Picked`], whose `busy` tells.
+    pub fn ask_busy(&self, request: Arc<str>) {
+        self.page.ask_busy(request);
+    }
+
     pub fn focus(&self) {
         self.page.focus();
     }

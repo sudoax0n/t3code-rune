@@ -454,6 +454,10 @@ impl Delegate {
         self.ivars().shared.tell(Event::State(state));
     }
 
+    pub fn is_downloading(&self) -> bool {
+        !self.ivars().downloads.borrow().is_empty()
+    }
+
     fn end_download(&self, download: &WKDownload) -> Option<PathBuf> {
         let mut downloads = self.ivars().downloads.borrow_mut();
         let at = downloads.iter().position(|(known, _)| std::ptr::eq(&**known, download))?;
