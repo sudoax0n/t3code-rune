@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use t3_core::{EnvironmentId, ThreadRef};
 
 use crate::detail::{DetailEvent, SavedThread};
-use crate::shell::{SavedShell, ShellEvent};
+use crate::shell::{Origin, SavedShell, ShellEvent};
 
 /// Files of any other version are dropped.
 const VERSION: u64 = 1;
@@ -30,6 +30,7 @@ pub(super) struct SavedList {
     pub environment: EnvironmentId,
     pub label: String,
     pub event: ShellEvent,
+    pub origin: Option<Origin>,
 }
 
 /// What each file holds. The ids are checked on reading, as a name may stand for two ids on a disk
@@ -74,8 +75,14 @@ impl Disk {
         entries(&self.folder).filter_map(|machine| {
             let path = machine.path().join("list.json");
             read(&path, LIST_LIMIT, |environment, label, event| {
-                let event = SavedShell::into_event(event);
-                Some(SavedList { environment: environment.into(), label: label.into(), event })
+                let origin = SavedShell::origin(&event);
+                let event = event.into_event();
+                Some(SavedList {
+                    environment: environment.into(),
+                    label: label.into(),
+                    event,
+                    origin,
+                })
             })
         })
     }

@@ -108,6 +108,8 @@ pub struct App {
     /// The page open over `route` in the main window. Change it with [`intent::Navigate`].
     pub modal: Option<Route>,
     pub environments: HashMap<EnvironmentId, Environment>,
+    /// What each server last said it runs. Data kept from another build is loaded again.
+    pub server_builds: HashMap<EnvironmentId, String>,
     pub handle: Option<AppHandle<App>>,
     /// Set by the feature that owns keyboard shortcuts. Returns whether it used the key.
     pub on_key: Option<fn(&mut App, &KeyEvent, &mut Tx) -> bool>,
@@ -141,6 +143,7 @@ impl Default for App {
             route: Route::Home,
             modal: None,
             environments: HashMap::new(),
+            server_builds: HashMap::new(),
             handle: None,
             on_key: None,
             sign: None,

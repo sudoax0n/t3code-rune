@@ -35,8 +35,8 @@ pub use panel::panel;
 pub use paths::is_image;
 pub use picture::view as picture_view;
 
-use t3_core::intent::{Connected, OpenPanel, Panel};
-use t3_core::{App, ThreadRef};
+use t3_core::intent::{Connected, Navigate, OpenPanel, Panel};
+use t3_core::{App, Route, ThreadRef};
 use t3_prefs::client::ClientSettingsChanged;
 use t3_store::DetailChanged;
 
@@ -66,6 +66,14 @@ pub fn selection<'a>(app: &'a App, thread: &ThreadRef) -> Option<Selection<'a>> 
 
 pub fn register(app: &mut App) {
     app.insert(Diffs::default());
+    // Closing a pop-out goes home without another frame to unmount its panel.
+    app.on_per_window::<Navigate>(|app, _, Navigate(route)| {
+        if matches!(route, Route::Home)
+            && let Some(window) = app.window().cloned()
+        {
+            app.get_mut::<Diffs>().close(Some(window));
+        }
+    });
     app.on::<OpenPanel>(|app, tx, open| {
         let (scope, path) = match &open.panel {
             Panel::Diff { turn, path } => {
@@ -98,7 +106,7 @@ pub fn register(app: &mut App) {
         }
     });
     app.on::<DetailChanged>(|app, _, DetailChanged(thread)| {
-        if app.get::<Diffs>().panel(thread).is_some_and(|panel| panel.on_screen) {
+        if app.get::<Diffs>().is_shown(thread) {
             load::ensure(app, thread);
         }
     });

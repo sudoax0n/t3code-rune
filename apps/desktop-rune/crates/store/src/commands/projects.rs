@@ -78,9 +78,9 @@ pub struct ProjectChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scripts: Option<Vec<ProjectScript>>,
     /// Replaces the whole list. Prefer the two below, which cannot undo someone else's change.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "added_folders")]
     pub tracked_folders: Option<Vec<TrackedFolder>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "added_folders")]
     pub track_folders: Option<Vec<TrackedFolder>>,
     /// Paths.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,6 +89,16 @@ pub struct ProjectChange {
     pub pinned: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+}
+
+// Only the server can mark a folder as discovered.
+fn added_folders<S: serde::Serializer>(
+    folders: &Option<Vec<TrackedFolder>>,
+    to: S,
+) -> Result<S::Ok, S::Error> {
+    to.collect_seq(
+        folders.iter().flatten().map(|folder| json!({ "path": folder.path, "name": folder.name })),
+    )
 }
 
 pub fn update_project(
