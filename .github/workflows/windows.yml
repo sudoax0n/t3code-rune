@@ -17,6 +17,35 @@ env:
   T3CODE_VERSION: 0.1.24
 
 jobs:
+  # Finds mistakes long before the optimized Windows build is through.
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: apps/desktop-rune
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev mesa-vulkan-drivers
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/desktop-rune
+          cache-bin: false
+          cache-on-failure: true
+      - run: cargo fmt --all --check
+        continue-on-error: true
+      - run: cargo clippy --locked --no-deps -p t3code-desktop -p t3-settings-appearance -p t3-backend
+      - run: cargo test --locked -p t3code-desktop -p t3-settings-appearance
+
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 240

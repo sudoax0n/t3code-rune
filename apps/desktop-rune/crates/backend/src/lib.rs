@@ -54,7 +54,7 @@ pub use copy_threads::ThreadCopy;
 pub use disk::{path_on_server, shares_disk};
 pub use message::Message;
 pub use pairing::PairingTarget;
-pub use random::hex as random_hex;
+pub use random::{hex as random_hex, sha256_hex};
 pub use removal::Removed;
 pub use routes::{RouteInfo, RouteKind};
 use rune::{QuitCleanup, Tx};

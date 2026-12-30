@@ -17,8 +17,9 @@ pub const MIDNIGHT: &str = "midnight";
 /// The app's own look, which has no theme id of its own in preferences.
 pub const STOCK: &str = "t3-code";
 /// Themes the app ships, in the order the page shows them.
-pub const BUILT_IN: [&str; 6] = [MIDNIGHT, "t3-chat", "grove", "ocean", "ember", "iris"];
-const RESERVED: [&str; 14] = [
+pub const BUILT_IN: [&str; 7] = [MIDNIGHT, "planet", "t3-chat", "grove", "ocean", "ember", "iris"];
+const RESERVED: [&str; 15] = [
+    "planet",
     "system",
     "light",
     "dark",
@@ -403,11 +404,11 @@ pub fn stock_theme() -> &'static Arc<Theme> {
     })
 }
 
-/// Midnight, T3 Chat, Grove, Ocean, Ember and Iris.
+/// Midnight, Planet, T3 Chat, Grove, Ocean, Ember and Iris.
 pub fn built_in() -> &'static [Arc<Theme>] {
     static THEMES: OnceLock<Vec<Arc<Theme>>> = OnceLock::new();
     THEMES.get_or_init(|| {
-        let labels = ["Midnight", "T3 Chat", "Grove", "Ocean", "Ember", "Iris"];
+        let labels = ["Midnight", "Planet", "T3 Chat", "Grove", "Ocean", "Ember", "Iris"];
         let themes = BUILT_IN.iter().zip(labels).map(|(id, label)| {
             let halves = &shipped()[*id];
             let light = halves.get(&Appearance::Light);

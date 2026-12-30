@@ -3,7 +3,9 @@
 // Without this, Windows opens a console window next to the app.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod planet;
 mod resume;
+mod stats;
 mod web_links;
 
 use rune::{AppSpec, Cx, El, KeyEvent, Spring, SpringPair, Transition, Tx, col, el, row};
@@ -54,6 +56,8 @@ fn register(app: &mut App) {
     t3_markdown::register(app);
     t3_sidebar_row::register(app);
     t3_sidebar_chrome::register(app);
+    planet::register(app);
+    stats::register(app);
     // Before the sidebar, whose next thread is only wanted when no tab is left.
     t3_thread_tabs::register(app);
     t3_sidebar::register(app);
@@ -221,12 +225,14 @@ fn thread(app: &App, cx: &mut Cx<App>) -> El {
                 .child(slot(Slot::Timeline, cx))
                 .children(thread.as_ref().map(|thread| t3_preview::floating(app, cx, thread))),
         )
-        .child(slot(Slot::Composer, cx));
+        .child(slot(Slot::Composer, cx))
+        .children(thread.as_ref().and_then(|thread| stats::bar(app, thread)));
     let column = col()
         .key("thread")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
+        .children(planet::backdrop(app, app.route != Route::Home))
         .children(t3_thread_tabs::header(app, cx))
         .child(chat)
         .child(slot(Slot::Terminal, cx));
