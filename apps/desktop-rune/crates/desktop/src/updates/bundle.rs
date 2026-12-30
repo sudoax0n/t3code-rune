@@ -215,11 +215,20 @@ impl Bundle {
         // Without that, the checksum in the release is all there is to go by.
         let own = bundle_info(&self.app)?;
         let team = own.team.map_or(MacTeamPolicy::Disabled, MacTeamPolicy::TeamId);
-        let new = compressed(&new).unwrap_or(new);
-        verify_bundle(&new, &own.id, &team, false)?;
-        if bundle_info(&new)?.version != version {
-            return Err("The download is another version than the release says.".into());
-        }
+        let verify = |app: &Path| -> Result<(), String> {
+            verify_bundle(app, &own.id, &team, false)?;
+            if bundle_info(app)?.version != version {
+                return Err("The download is another version than the release says.".into());
+            }
+            Ok(())
+        };
+        let new = match compressed(&new, |copy| verify(copy).is_ok()) {
+            Some(copy) => copy,
+            None => {
+                verify(&new)?;
+                new
+            }
+        };
         // Marked as downloaded, an app without a known developer would not open.
         let quarantine = ["-dr", "com.apple.quarantine"];
         let _ = Command::new("/usr/bin/xattr").args(quarantine).arg(&new).output();
@@ -269,10 +278,19 @@ pub(crate) fn before_launch() {
 /// A copy that macOS keeps compressed on disk, like the one in the disk image. Unpacking a zip does
 /// not do that.
 #[cfg(target_os = "macos")]
-fn compressed(app: &Path) -> Option<PathBuf> {
+fn compressed(app: &Path, valid: impl FnOnce(&Path) -> bool) -> Option<PathBuf> {
     let copy = app.with_extension("small.app");
+    // ditto merges into an existing directory and follows a symlink passed as the destination.
+    if fs::symlink_metadata(&copy).is_ok() {
+        return None;
+    }
     let done = Command::new("/usr/bin/ditto").arg("--hfsCompression").arg(app).arg(&copy).status();
-    done.is_ok_and(|status| status.success()).then_some(copy)
+    if done.is_ok_and(|status| status.success()) && valid(&copy) {
+        return Some(copy);
+    }
+    // A failed copy can have filled the disk. Free that space before trying the original.
+    let _ = fs::remove_dir_all(copy);
+    None
 }
 
 fn refusal(app: &Path, can_write: bool) -> Option<&'static str> {
