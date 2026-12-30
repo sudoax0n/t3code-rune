@@ -13,6 +13,7 @@ use t3_core::{App, ThreadRef};
 
 use crate::file::thread_path;
 use crate::load::files_near;
+use crate::look::DiffId;
 use crate::model::{Diffs, Entry, Patch, Picture};
 use crate::paths;
 use crate::scope::{Query, Scope};
@@ -32,6 +33,7 @@ fn can_show(query: &Query, entry: &Entry) -> bool {
 pub fn fill(app: &mut App, thread: &ThreadRef) -> bool {
     let Some(panel) = app.get::<Diffs>().panel(thread) else { return false };
     let Some(query) = &panel.asked else { return false };
+    let id = panel.id;
     let mut wanted = Vec::new();
     for file in files_near(panel) {
         let Some(entry) = panel.entry(file) else { continue };
@@ -53,13 +55,13 @@ pub fn fill(app: &mut App, thread: &ThreadRef) -> bool {
             json!({ "_tag": "workspace-file", "threadId": thread.thread, "path": on_disk });
         let (owner, environment) = (thread.clone(), thread.environment.clone());
         app.call(&environment, "assets.createUrl", json!({ "resource": resource }), {
-            move |app, _, reply| download(app, owner, path, reply.ok())
+            move |app, _, reply| download(app, owner, id, path, reply.ok())
         });
     }
     any
 }
 
-fn download(app: &mut App, thread: ThreadRef, path: String, reply: Option<Value>) {
+fn download(app: &mut App, thread: ThreadRef, id: DiffId, path: String, reply: Option<Value>) {
     let base = app.environments.get(&thread.environment).map(|it| it.http_base.clone());
     let relative = reply.and_then(|value| Some(value.get("relativeUrl")?.as_str()?.to_owned()));
     let Some(handle) = app.handle.clone() else { return };
@@ -69,7 +71,9 @@ fn download(app: &mut App, thread: ThreadRef, path: String, reply: Option<Value>
         });
         handle.update(move |app: &mut App, _: &mut Tx| {
             let panel = app.get_mut::<Diffs>().panel_mut(&thread);
-            if let Some(entry) = panel.entries.iter_mut().find(|entry| entry.path == path) {
+            if panel.id == id
+                && let Some(entry) = panel.entries.iter_mut().find(|entry| entry.path == path)
+            {
                 entry.picture = Some(picture.unwrap_or(Picture::Failed));
             }
         });

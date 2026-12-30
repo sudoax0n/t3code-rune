@@ -417,6 +417,7 @@ impl Panel {
         // Rune caches rows by diff id and revision. The new state starts at revision zero.
         self.id = DiffId::default();
         self.diff = DiffState::default();
+        self.reading = 0;
         (self.layout, self.asked, self.epoch) = (None, None, None);
         (self.phase, self.busy) = (Phase::Idle, false);
         // An answer still on its way is for the list that is gone.
@@ -645,6 +646,7 @@ mod tests {
             panel.set_folded(0, true);
             diffs.show(Some(thread(id).thread), thread(id));
         }
+        diffs.panel_mut(&thread(0)).reading = 4;
         let line = LineRef::new(Side::New, 100);
         diffs.panel_mut(&thread(1)).draft = Some(Draft {
             recording: "r".into(),
@@ -663,6 +665,7 @@ mod tests {
 
         let panel = diffs.panel_mut(&thread(0));
         assert!(panel.asked.is_none() && panel.diff.files().is_empty());
+        assert_eq!(panel.reading, 0, "old requests block reads after reopening");
         panel.replace(LAYOUT, vec![Entry::whole(patch("a.rs"))]);
         assert!(panel.diff.collapsed(0), "folds are the person's");
     }

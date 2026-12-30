@@ -356,6 +356,7 @@ type Patches = Vec<(String, Result<(FileDiff, bool), String>)>;
 
 fn read_group(app: &mut App, thread: &ThreadRef, query: &Query, group: Vec<usize>) {
     let panel = app.get_mut::<Diffs>().panel_mut(thread);
+    let id = panel.id;
     let ticket = panel.ticket;
     let mut payload = query.comparison();
     if let Some(base) = &panel.ends.merge_base {
@@ -394,6 +395,9 @@ fn read_group(app: &mut App, thread: &ThreadRef, query: &Query, group: Vec<usize
             move |app, _, got| {
                 let layout = layout(app);
                 let panel = app.get_mut::<Diffs>().panel_mut(&thread);
+                if panel.id != id {
+                    return;
+                }
                 panel.reading = panel.reading.saturating_sub(1);
                 if panel.ticket == ticket {
                     let patches = got.unwrap_or_else(|reason| {
