@@ -42,9 +42,6 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$SET" -o "$APP/Contents/Resources/icon.icns"
 
-# The official Node carries the names of its internal functions. Addons only need the exported ones.
-strip -x "$APP/Contents/Resources/node"
-
 # A program for the other processor would only fail once someone opens the app.
 lipo "$APP/Contents/MacOS/t3code" -verify_arch "$MAC_ARCH"
 IDENTITY=${SIGN_IDENTITY:--}
@@ -54,6 +51,8 @@ if [[ $IDENTITY != - ]]; then SIGN+=(--timestamp); fi
 find "$APP/Contents/Resources" -type f -print0 | while IFS= read -r -d '' file; do
   if file -b "$file" | grep -q '^Mach-O'; then
     lipo "$file" -verify_arch "$MAC_ARCH" || { echo "$file is not for $MAC_ARCH" >&2; exit 1; }
+    # Local builds can use Node from PATH. Bundled Node only needs its exported symbols for addons.
+    if [[ $file == "$APP/Contents/Resources/node" ]]; then strip -x "$file"; fi
     "${SIGN[@]}" --entitlements "$HERE/entitlements.plist" "$file"
   fi
 done
