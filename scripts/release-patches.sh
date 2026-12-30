@@ -32,9 +32,12 @@ for new in "$out"/*.deb "$out"/*.zip; do
     rm -rf "$work/old/DEBIAN"
     "$tool" "$work/old" "$work/new" "$patch"
     rm -rf "$work/old" "$work/old.zip" "$work/${old:?}"
-    entry=$(printf '  - url: %s\n    sha512: %s\n    size: %s' "$(basename "$patch")" \
-      "$(openssl dgst -sha512 -binary "$patch" | openssl base64 -A)" "$(wc -c < "$patch" | tr -d ' ')")
-    awk -v entry="$entry" '/^releaseDate:/ { print entry } { print }' "$manifest" > "$work/manifest"
+    {
+      grep -v '^releaseDate:' "$manifest"
+      printf '  - url: %s\n    sha512: %s\n    size: %s\n' "$(basename "$patch")" \
+        "$(openssl dgst -sha512 -binary "$patch" | openssl base64 -A)" "$(wc -c < "$patch" | tr -d ' ')"
+      grep '^releaseDate:' "$manifest"
+    } > "$work/manifest"
     cp "$work/manifest" "$manifest"
   done
   rm -rf "$work/new" "$work/new.zip"
