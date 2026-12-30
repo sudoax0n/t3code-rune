@@ -9,6 +9,7 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use serde_json::Value;
@@ -80,6 +81,8 @@ pub struct Engine {
     /// Where to resume after a lost connection.
     generation: Option<String>,
     sequence: Option<u64>,
+    /// Lines of the main screen. A full-screen program hides that screen but keeps all of it.
+    main_lines: usize,
 }
 
 fn new_term(size: Size, outbox: &Outbox) -> Term<Outbox> {
@@ -103,6 +106,7 @@ impl Engine {
             shared: None,
             generation: None,
             sequence: None,
+            main_lines: 0,
         }
     }
 
@@ -112,6 +116,12 @@ impl Engine {
 
     pub fn room(&self) -> Size {
         self.room
+    }
+
+    /// About what the lines take in memory. Each one is as wide as the grid, however short its text.
+    pub fn bytes(&self) -> usize {
+        let hidden = if self.mode().contains(TermMode::ALT_SCREEN) { self.main_lines } else { 0 };
+        (self.term.total_lines() + hidden) * self.term.columns() * size_of::<Cell>()
     }
 
     pub fn fit(&mut self, room: Size) {
@@ -181,6 +191,9 @@ impl Engine {
     pub fn advance(&mut self, bytes: &[u8]) -> Effects {
         let selected = self.selected_tail();
         self.parser.advance(&mut self.term, bytes);
+        if !self.mode().contains(TermMode::ALT_SCREEN) {
+            self.main_lines = self.term.total_lines();
+        }
         self.settle(selected)
     }
 
@@ -309,6 +322,17 @@ mod tests {
         let (first, last) = (engine.term.topmost_line(), engine.term.bottommost_line());
         let end = Point::new(last, engine.term.last_column());
         engine.term.bounds_to_string(Point::new(first, Column(0)), end).trim_end().to_owned()
+    }
+
+    #[test]
+    fn counts_the_lines_behind_a_full_screen_program() {
+        let mut engine = engine();
+        engine.advance("line\r\n".repeat(2_000).as_bytes());
+        let log = engine.bytes();
+        engine.advance(b"\x1b[?1049h");
+        assert!(engine.bytes() > log);
+        engine.advance(b"\x1b[?1049l");
+        assert_eq!(engine.bytes(), log);
     }
 
     #[test]
