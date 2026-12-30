@@ -84,7 +84,7 @@ pub(crate) enum ShellEvent {
     ThreadRemoved(u64, Id),
     SnapshotRequired,
     /// Everything up to this place in the log has been sent.
-    Synchronized(u64),
+    Synchronized(u64, Option<Id>),
 }
 
 #[derive(Debug)]
@@ -230,6 +230,7 @@ impl ShellEvent {
             "snapshot-required" => Self::SnapshotRequired,
             "synchronized" => Self::Synchronized(
                 value.get("throughSequence").and_then(Value::as_u64).unwrap_or(0),
+                id("eventLogId"),
             ),
             _ if sequence > 0 => Self::Cursor(sequence),
             _ => return None,
@@ -498,7 +499,7 @@ impl Shell {
 
     fn take(&mut self, event: ShellEvent, changed: &mut bool) -> Applied {
         let sequence = match &event {
-            ShellEvent::Snapshot(_) | ShellEvent::Synchronized(_) => u64::MAX,
+            ShellEvent::Snapshot(_) | ShellEvent::Synchronized(..) => u64::MAX,
             ShellEvent::SnapshotRequired => return Applied::Resync,
             ShellEvent::Cursor(sequence)
             | ShellEvent::Project(sequence, _)
@@ -516,8 +517,12 @@ impl Shell {
                 *changed = true;
                 return Applied::Yes;
             }
-            ShellEvent::Synchronized(through) => {
+            ShellEvent::Synchronized(through, log) => {
                 if std::mem::take(&mut self.resuming) {
+                    // A new server run can accept the old cursor, but later events belong to its log.
+                    if let Some(log) = log {
+                        self.event_log = Some(log);
+                    }
                     self.sequence = self.sequence.max(through);
                     (self.stale, self.error) = (false, None);
                     *changed = true;

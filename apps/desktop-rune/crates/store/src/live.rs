@@ -205,7 +205,7 @@ fn on_shell(
             let before = shell.revision();
             let loaded = shell.is_loaded();
             let synchronized =
-                events.iter().any(|event| matches!(event, ShellEvent::Synchronized(_)));
+                events.iter().any(|event| matches!(event, ShellEvent::Synchronized(..)));
             let resync = shell.apply(events) == Applied::Resync;
             if !loaded && shell.is_loaded() {
                 // A live snapshot can arrive before the saved sidebar is read.
