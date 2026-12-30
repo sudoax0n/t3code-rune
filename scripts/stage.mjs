@@ -66,9 +66,10 @@ if (process.argv[3] === "prepare") {
   for (const entry of ["package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml", "patches",
     "node_modules/.pnpm", "node_modules/.modules.yaml", "node_modules/.pnpm-workspace-state-v1.json",
     "node_modules/node-pty/src", "node_modules/node-pty/scripts", "node_modules/node-pty/third_party",
-    "node_modules/zod/src",
-    ...fs.globSync(["node_modules/**/.bin", "node_modules/**/*.d.{ts,mts,cts}", "node_modules/**/*.{map,pdb}"],
-      { cwd: stage })]) {
+    "node_modules/zod/src", "node_modules/@yuuang/ffi-rs-win32-ia32-msvc",
+    ...fs.globSync(["node_modules/**/.bin", "node_modules/**/*.d.{ts,mts,cts}", "node_modules/**/*.{map,pdb}",
+      // For graphics cards. The server runs its models on the CPU only.
+      "node_modules/onnxruntime-node/bin/**/{DirectML,dxcompiler}.dll"], { cwd: stage })]) {
     fs.rmSync(dest(entry), { recursive: true, force: true });
   }
   fs.cpSync("apps/server/dist", dest("apps/server/dist"), {
