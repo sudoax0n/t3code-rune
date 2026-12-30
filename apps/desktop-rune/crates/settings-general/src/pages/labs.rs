@@ -91,6 +91,12 @@ fn beta(app: &App) -> Vec<El> {
     rows.extend([
         device_switch(
             app,
+            "task-manager",
+            "Show memory and CPU in thread details. Open Task Manager there to inspect local processes.",
+            field!(task_manager_enabled),
+        ),
+        device_switch(
+            app,
             "thread-popout-windows",
             "Open a thread in its own window, from its title or right-click menu.",
             field!(thread_popout_windows_enabled),

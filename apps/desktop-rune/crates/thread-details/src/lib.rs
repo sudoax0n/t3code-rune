@@ -15,6 +15,7 @@ mod lineage;
 mod lineage_row;
 mod live;
 mod machine;
+mod memory;
 mod prompts;
 mod pull_row;
 mod pulls;

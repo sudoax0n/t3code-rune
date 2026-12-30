@@ -19,6 +19,7 @@ pub(crate) struct Details {
     /// Actions waiting for the server, by what they act on.
     pub busy: HashSet<String>,
     pub live: Live,
+    pub memory: crate::memory::Monitor,
 }
 
 pub(crate) struct BlockDrag {
