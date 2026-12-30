@@ -197,20 +197,25 @@ impl Bundle {
         fs::write(self.folder.join("put-back"), "")
     }
 
-    /// Unpacks a verified download, checks that it is this app, and swaps it in.
+    /// Checks that a verified download is this app, and swaps it in. The download is a zip, or the
+    /// app itself when a patch made it.
     #[cfg(target_os = "macos")]
-    pub fn install(&self, zip: &Path, version: &str) -> Result<(), String> {
+    pub fn install(&self, download: &Path, version: &str) -> Result<(), String> {
         use rune_update::macos::bundle::{bundle_info, find_app_bundle, unpack_zip, verify_bundle};
         use rune_update::trust::MacTeamPolicy;
 
         if let Some(refusal) = self.refusal() {
             return Err(refusal.into());
         }
-        let unpacked = self.folder.join("new");
-        let _ = fs::remove_dir_all(&unpacked);
-        fs::create_dir_all(&unpacked).map_err(|error| explain(&error.to_string()))?;
-        unpack_zip(zip, &unpacked)?;
-        let new = find_app_bundle(&unpacked)?;
+        let new = if download.is_dir() {
+            download.to_owned()
+        } else {
+            let unpacked = self.folder.join("new");
+            let _ = fs::remove_dir_all(&unpacked);
+            fs::create_dir_all(&unpacked).map_err(|error| explain(&error.to_string()))?;
+            unpack_zip(download, &unpacked)?;
+            find_app_bundle(&unpacked)?
+        };
         // An app signed by a known developer is only replaced by one from the same developer.
         // Without that, the checksum in the release is all there is to go by.
         let own = bundle_info(&self.app)?;

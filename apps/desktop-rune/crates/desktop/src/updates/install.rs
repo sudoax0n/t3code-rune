@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use rune_update::feed::electron_yaml::decode_base64_sha512;
+use rune_update::delta::format::sha256_file;
+use rune_update::feed::electron_yaml::{ElectronFileEntry, decode_base64_sha512};
 use rune_update::feed::resolve_asset_url;
 use rune_update::model::Checksum;
 use rune_update::transport::copy_verified;
@@ -14,6 +15,7 @@ use rune_update::transport::copy_verified;
 #[cfg(target_os = "macos")]
 use super::bundle::Bundle;
 use super::feed::{self, Release};
+use super::patch;
 
 /// How this copy was installed. Only a package that can replace itself does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +73,10 @@ pub(super) struct Download {
 impl Download {
     /// The file can be deleted or changed between the download and the press on Restart.
     pub fn is_intact(&self) -> bool {
+        // A Mac app made from a patch has its signature checked before it goes in place.
+        if self.path.is_dir() {
+            return true;
+        }
         let Ok(file) = File::open(&self.path) else { return false };
         let read = copy_verified(file, &mut io::sink(), self.size, self.checksum, |_, _| {});
         read.is_ok()
@@ -93,24 +99,65 @@ fn staging(kind: Kind) -> Result<PathBuf, String> {
     Ok(dir.join(format!("update{}", kind.extension().unwrap_or_default())))
 }
 
-/// Downloads and verifies. Nothing is left behind unless every byte matched the manifest.
+/// Downloads what changed since `current`, or the whole package when that does not work out.
+/// Nothing is left behind unless every byte matched the manifest.
 pub(super) fn download(
     release: &Release,
     kind: Kind,
+    current: &str,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<Download, String> {
+    if let Some(file) = release.patch(kind, current) {
+        match patched(release, file, kind, &mut progress) {
+            Ok(download) => return Ok(download),
+            Err(error) => eprintln!("downloading the whole update, as its patch failed: {error}"),
+        }
+    }
+    let file = release.file(kind).ok_or("The release has no file for this computer.")?;
+    let path = staging(kind)?;
+    let (size, checksum) = fetch(release, file, &path, kind, progress)?;
+    Ok(Download { path, version: release.manifest.version.clone(), size, checksum })
+}
+
+fn patched(
+    release: &Release,
+    file: &ElectronFileEntry,
+    kind: Kind,
     progress: impl FnMut(u64, u64),
 ) -> Result<Download, String> {
-    let file = release.file(kind).ok_or("The release has no file for this computer.")?;
+    let patch = staging(kind)?.with_extension("patch");
+    let (size, checksum) = fetch(release, file, &patch, kind, progress)?;
+    let made = patch::apply(&patch, kind);
+    let _ = fs::remove_file(&patch);
+    let path = made?;
+    // The package made here is what must not change from here on.
+    let (size, checksum) = match path.is_file() {
+        true => {
+            let (size, sum) = sha256_file(&path)?;
+            (size, Checksum::from_hex_sha256(&sum).map_err(|error| error.to_string())?)
+        }
+        false => (size, checksum),
+    };
+    Ok(Download { path, version: release.manifest.version.clone(), size, checksum })
+}
+
+fn fetch(
+    release: &Release,
+    file: &ElectronFileEntry,
+    path: &Path,
+    kind: Kind,
+    progress: impl FnMut(u64, u64),
+) -> Result<(u64, Checksum), String> {
     let size = file.size.ok_or("The release does not say how large its file is.")?;
     let checksum = decode_base64_sha512(&file.sha512).map_err(|error| error.to_string())?;
     let url = resolve_asset_url(&release.url, &file.url, true).map_err(|e| e.to_string())?;
-    let path = staging(kind)?;
     let body = feed::get(&url, Duration::from_secs(60 * 60))?;
-    let saved = save(body, &path, size, checksum, progress).and_then(|()| check(&path, kind));
+    let saved = save(body, path, size, checksum, progress).and_then(|()| check(path, kind));
     if let Err(error) = saved {
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path);
         return Err(error);
     }
-    Ok(Download { path, version: release.manifest.version.clone(), size, checksum })
+    Ok((size, checksum))
 }
 
 fn save(
@@ -228,7 +275,7 @@ mod tests {
             let source = Source::parse(&format!("provider: generic\nurl: {}", serve(file)));
             let release = source.unwrap().newest().unwrap();
             assert_eq!(release.manifest.version, "9.0.0");
-            download(&release, Kind::Deb, |_, _| {})
+            download(&release, Kind::Deb, "8.0.0", |_, _| {})
         };
         let good = get(FILE).unwrap();
         assert!(good.is_intact());

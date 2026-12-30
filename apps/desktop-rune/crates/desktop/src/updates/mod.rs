@@ -6,6 +6,7 @@ mod bundle;
 pub(crate) use bundle::before_launch;
 mod feed;
 mod install;
+mod patch;
 pub(crate) use install::app_image;
 mod prompt;
 
@@ -451,6 +452,7 @@ fn start_download(app: &mut App, tx: &mut Tx) {
     let Some(handle) = app.handle.clone() else { return };
     let updates = updates(app);
     let (Some(release), kind) = (updates.release.clone(), updates.kind) else { return };
+    let current = updates.current;
     let work = move || {
         let mut shown = None;
         let progress = |done: u64, total: u64| {
@@ -463,7 +465,7 @@ fn start_download(app: &mut App, tx: &mut Tx) {
                 });
             }
         };
-        let result = install::download(&release, kind, progress);
+        let result = install::download(&release, kind, current, progress);
         handle.update(move |app: &mut App, tx: &mut Tx| downloaded(app, tx, result));
     };
     if rune::task::spawn("update-download", work).is_err() {
@@ -479,9 +481,12 @@ fn download_progress(
     now: Instant,
 ) -> Option<u8> {
     let percent = (done.saturating_mul(100) / total.max(1)).min(99) as u8;
+    // Less than before means that a patch did not work out and the whole package follows.
     if let Some((previous, at)) = *shown
-        && (percent <= previous
-            || (previous > 0 && now.duration_since(at) < Duration::from_millis(200)))
+        && (percent == previous
+            || (percent > previous
+                && previous > 0
+                && now.duration_since(at) < Duration::from_millis(200)))
     {
         return None;
     }
@@ -502,6 +507,8 @@ fn progress_starts_with_the_first_chunk_and_waits_for_verification() {
     assert_eq!(report(2_000_000, 20), None);
     assert_eq!(report(3_000_000, 210), Some(3));
     assert_eq!(report(100_000_000, 800), Some(99));
+    assert_eq!(report(8192, 810), Some(0), "the whole package after a patch that failed");
+    assert_eq!(report(5_000_000, 820), Some(5));
 }
 
 fn downloaded(app: &mut App, tx: &mut Tx, result: Result<Download, String>) {

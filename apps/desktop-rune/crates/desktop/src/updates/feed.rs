@@ -190,6 +190,14 @@ impl Release {
         compare(&self.manifest.version, current) == Ordering::Greater
     }
 
+    /// The file that turns the installed `current` into this version. Releases have one for the
+    /// few versions before them.
+    pub fn patch(&self, kind: Kind, current: &str) -> Option<&ElectronFileEntry> {
+        let (name, _) = self.file(kind)?.url.rsplit_once('.')?;
+        let patch = format!("{name}.from-{current}.patch");
+        self.manifest.files.iter().find(|file| file.url == patch)
+    }
+
     /// The file for this kind of install and this processor.
     pub fn file(&self, kind: Kind) -> Option<&ElectronFileEntry> {
         pick(&self.manifest.files, kind, cfg!(target_arch = "aarch64"))
@@ -322,6 +330,27 @@ mod tests {
         assert_eq!(pick(&files, Kind::Deb, false), Some(&files[2]));
         assert_eq!(pick(&files, Kind::Deb, true), None);
         assert_eq!(pick(&files, Kind::Manual, false), None);
+    }
+
+    #[test]
+    fn a_patch_is_for_one_installed_version_of_the_same_package() {
+        let names = [
+            "rune-1.0.3-amd64.deb",
+            "rune-1.0.3-arm64.deb",
+            "rune-1.0.3-amd64.from-1.0.1.patch",
+            "rune-1.0.3-amd64.from-1.0.2.patch",
+            "rune-1.0.3-arm64.from-1.0.2.patch",
+        ];
+        let files = names.map(file).to_vec();
+        let manifest = ElectronYamlManifest { files, ..Default::default() };
+        let release = Release { url: String::new(), manifest };
+        let patch = |current| release.patch(Kind::Deb, current).map(|file| &*file.url);
+        let own = if cfg!(target_arch = "aarch64") { names[4] } else { names[3] };
+        assert_eq!(patch("1.0.2"), Some(own));
+        assert_eq!(patch("1.0.0"), None);
+        assert!(release.patch(Kind::Mac, "1.0.2").is_none());
+        // Older apps look for their package by its ending.
+        assert!(release.file(Kind::Deb).unwrap().url.ends_with(".deb"));
     }
 
     #[test]
