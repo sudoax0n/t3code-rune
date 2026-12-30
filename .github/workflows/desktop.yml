@@ -242,3 +242,47 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" out/* --verify-tag --repo "$GITHUB_REPOSITORY" --generate-notes \
             --notes '**Windows** The .exe installer is unsigned. If SmartScreen warns about an unknown publisher, verify the file came from this release. If you trust it, select **More info** and then **Run anyway**.'
+
+  # Small updates for people on one of the three versions before. The release is out by now, so it
+  # does not wait for them, and until they are there the app downloads whole packages.
+  patches:
+    needs: release
+    runs-on: instabox-medium
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build the patch tool
+        working-directory: apps/desktop-rune
+        run: |
+          rustup toolchain install
+          cargo build --release --locked -p t3-update-patch
+      - name: Make and publish patches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          sudo apt-get update
+          sudo apt-get install -y unzip jq
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir out \
+            --pattern '*.deb' --pattern '*.zip' --pattern rune-linux.yml \
+            --pattern rune-mac.yml --pattern rune-mac-x64.yml
+          # A release can finish after a newer one. Pick the closest older stable versions.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -rs --arg tag "$GITHUB_REF_NAME" '
+              def version: ltrimstr("v") | split("-")[0] | split(".") | map(tonumber);
+              ($tag | version) as $target |
+              [.[][] | select(.draft == false and .prerelease == false) | .tag_name |
+                select(test("^v[0-9]+[.][0-9]+[.][0-9]+$")) | select(version < $target)] |
+              sort_by(version) | reverse[:3][]' > "$RUNNER_TEMP/before"
+          mapfile -t before < "$RUNNER_TEMP/before"
+          scripts/release-patches.sh apps/desktop-rune/target/release/t3-update-patch out "${before[@]}"
+          shopt -s nullglob
+          patches=(out/*.patch)
+          if (( ${#patches[@]} )); then
+            gh release upload "$GITHUB_REF_NAME" "${patches[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$GITHUB_REF_NAME" out/*-patches.yml --clobber --repo "$GITHUB_REPOSITORY"
+          fi
