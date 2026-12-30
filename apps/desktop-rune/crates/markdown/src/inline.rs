@@ -53,12 +53,7 @@ pub struct Found {
     pub image_links: Rc<HashMap<String, String>>,
     pub hosts: Vec<String>,
     /// Where `#12` and the like lead, which show without the icon of their site.
-    pub references: Rc<HashSet<String>>,
-    /// Whether the parsed document may contain math formulas (`$`, `\(`, `\[`, or math/latex
-    /// fences).
-    pub has_math: bool,
-    /// Whether the parsed document contains a mermaid diagram fence.
-    pub has_mermaid: bool,
+    pub references: HashSet<String>,
     /// The names of `[name]: address` lines, in lower case. Only known for a page.
     pub addresses: HashSet<String>,
     /// Footnotes in the order the text first refers to them.
@@ -255,11 +250,6 @@ impl Writer<'_, '_> {
                         // `\(` and `\[` would open math the person has turned off.
                         '(' if !self.rules.math => out.push('('),
                         '[' if !self.rules.math => out.push_str("&#91;"),
-                        '(' | '[' => {
-                            self.found.has_math = true;
-                            out.push('\\');
-                            out.push(next);
-                        }
                         _ => {
                             out.push('\\');
                             out.push(next);
@@ -304,12 +294,7 @@ impl Writer<'_, '_> {
                     }
                 }
                 '$' => {
-                    if self.rules.math {
-                        self.found.has_math = true;
-                        out.push('$');
-                    } else {
-                        out.push_str("\\$");
-                    }
+                    out.push_str(if self.rules.math { "$" } else { "\\$" });
                     at += 1;
                 }
                 '!' if self.partial && rest.len() == 1 => break Stop::Held,
@@ -433,7 +418,7 @@ impl Writer<'_, '_> {
         let label = &reference.label;
         let label = if reference.is_commit { format!("`{label}`") } else { escape(label) };
         push_link(out, &label, &reference.url);
-        Rc::make_mut(&mut self.found.references).insert(reference.url.clone());
+        self.found.references.insert(reference.url.clone());
     }
 
     /// A bare address or absolute path. Returns its length, 0 when it is an ordinary word, or
