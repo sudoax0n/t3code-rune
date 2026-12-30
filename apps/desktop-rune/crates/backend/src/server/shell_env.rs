@@ -1,0 +1,229 @@
+//! What the person's login shell sets up, `PATH` above all. A profile can take seconds to run and
+//! the server does nothing before it has, so a start uses what was read during the last one, and
+//! reads it again for the next. The rules are those of `apps/server/src/os-jank.ts`.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::paths::{Home, write_private};
+
+/// A version manager's own record of its `PATH` has to travel with that `PATH`.
+const NAMES: [&str; 5] =
+    ["PATH", "__MISE_DIFF", "FNM_MULTISHELL_PATH", "JAVA_HOME", "T3CODE_FEATURE_FLAGS"];
+/// The server is busy starting until then.
+const READ_AFTER: Duration = Duration::from_secs(10);
+const READ_LIMIT: Duration = Duration::from_secs(25);
+/// Everything that installers and people edit to change `PATH`.
+const PROFILES: [&str; 15] = [
+    ".zshenv",
+    ".zprofile",
+    ".zshrc",
+    ".zlogin",
+    ".bash_profile",
+    ".bash_login",
+    ".bashrc",
+    ".profile",
+    ".config/fish/config.fish",
+    ".config/fish/conf.d",
+    ".config/mise/config.toml",
+    ".tool-versions",
+    ".nvm/alias/default",
+    "/etc/paths",
+    "/etc/paths.d",
+];
+
+#[derive(Serialize, Deserialize)]
+pub struct ShellEnvironment {
+    shell: String,
+    values: BTreeMap<String, String>,
+    /// Size and time of each profile that was there.
+    profiles: Vec<(PathBuf, u64, i64)>,
+    /// Folders in `PATH` that a version manager may take away again.
+    folders: Vec<PathBuf>,
+}
+
+fn file(home: &Home) -> PathBuf {
+    home.state.join("desktop-backend").join("shell-environment.json")
+}
+
+/// Other shells want other words, so the server asks those itself.
+fn own_shell() -> Option<String> {
+    let shell = std::env::var("SHELL").ok()?;
+    let name = Path::new(&shell).file_name()?.to_str()?;
+    matches!(name, "bash" | "zsh" | "fish").then_some(shell)
+}
+
+fn profiles(user: &Path) -> Vec<(PathBuf, u64, i64)> {
+    let stamp = |path: PathBuf| {
+        let about = std::fs::metadata(&path).ok()?;
+        Some((path, about.size(), about.mtime() * 1_000_000_000 + about.mtime_nsec()))
+    };
+    PROFILES.iter().filter_map(|name| stamp(user.join(name))).collect()
+}
+
+/// What the last start read, unless it may have changed since.
+pub fn last(home: &Home) -> Option<ShellEnvironment> {
+    let saved: ShellEnvironment = serde_json::from_slice(&std::fs::read(file(home)).ok()?).ok()?;
+    let is_current = own_shell().as_ref() == Some(&saved.shell)
+        && saved.profiles == profiles(&std::env::home_dir()?)
+        && saved.folders.iter().all(|folder| folder.is_dir());
+    is_current.then_some(saved)
+}
+
+impl ShellEnvironment {
+    pub fn apply(&self, command: &mut Command) {
+        for (name, value) in &self.values {
+            let own = std::env::var(name).unwrap_or_default();
+            match name.as_str() {
+                "PATH" => drop(command.env(name, merge(value, &own))),
+                "JAVA_HOME" if !own.is_empty() => {}
+                _ => drop(command.env(name, value)),
+            }
+        }
+    }
+}
+
+/// The shell's folders first, each one once.
+fn merge(shell: &str, own: &str) -> String {
+    let mut folders: Vec<&str> = Vec::new();
+    for folder in shell.split(':').chain(own.split(':')) {
+        if !folder.is_empty() && !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    folders.join(":")
+}
+
+/// Reads it for the next start, once this one is out of the way.
+pub fn read_later(home: &Home) {
+    let home = home.clone();
+    let Some(shell) = own_shell() else { return };
+    std::thread::spawn(move || {
+        std::thread::sleep(READ_AFTER);
+        let Some(user) = std::env::home_dir() else { return };
+        // Taken first, so a profile that changes meanwhile counts as changed.
+        let profiles = profiles(&user);
+        let values = read(&shell, READ_LIMIT);
+        let Some(path) = values.get("PATH") else {
+            let _ = std::fs::remove_file(file(&home));
+            return;
+        };
+        let folders = path.split(':').map(PathBuf::from);
+        let may_go = |it: &PathBuf| it.starts_with(&user) || it.starts_with("/run");
+        let folders = folders.filter(|it| may_go(it) && it.is_dir()).collect();
+        let saved = ShellEnvironment { shell, values, profiles, folders };
+        let Ok(text) = serde_json::to_vec(&saved) else { return };
+        if let Err(error) = write_private(&file(&home), &text) {
+            eprintln!("could not keep the shell's environment: {error}");
+        }
+    });
+}
+
+fn mark(name: &str, end: &str) -> String {
+    format!("__RUNE_{name}_{end}__")
+}
+
+/// Empty when the shell fails or takes too long.
+fn read(shell: &str, limit: Duration) -> BTreeMap<String, String> {
+    // A trap that echoes each command would print the marks as well.
+    let mut script = String::from(if shell.ends_with("fish") { "" } else { "trap - DEBUG; " });
+    for name in NAMES {
+        let (start, end) = (mark(name, "START"), mark(name, "END"));
+        script += &format!(
+            "printf '%s\\n' '{start}'; /usr/bin/printenv {name}; printf '%s\\n' '{end}'; "
+        );
+    }
+    let mut command = Command::new(shell);
+    command.arg("-ilc").arg(script);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // SAFETY: an async-signal-safe call. An interactive shell must not take over our terminal.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let Ok(mut child) = command.spawn() else { return BTreeMap::new() };
+    let stdout = child.stdout.take();
+    let output = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stdout.map(|mut stdout| stdout.read_to_end(&mut text));
+        String::from_utf8_lossy(&text).into_owned()
+    });
+    let start = Instant::now();
+    let is_done = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            _ => break false,
+        }
+    };
+    if !is_done {
+        // The group, or something the profile started could keep the output open.
+        // SAFETY: a plain call. The child leads a group of its own.
+        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+        let _ = child.wait();
+        return BTreeMap::new();
+    }
+    values(&output.join().unwrap_or_default())
+}
+
+fn values(output: &str) -> BTreeMap<String, String> {
+    let value = |name: &str| {
+        let (_, rest) = output.split_once(&format!("{}\n", mark(name, "START")))?;
+        let (value, _) = rest.split_once(&mark(name, "END"))?;
+        let value = value.strip_suffix('\n')?;
+        (!value.is_empty()).then(|| (name.to_owned(), value.to_owned()))
+    };
+    NAMES.into_iter().filter_map(value).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_noisy_profile_still_gives_its_values() {
+        let output = "Welcome back!\n__RUNE_PATH_START__\n/a/bin:/b\n__RUNE_PATH_END__\n\
+            __RUNE_JAVA_HOME_START__\n__RUNE_JAVA_HOME_END__\nbye\n";
+        let found = values(output);
+        assert_eq!(found.get("PATH").map(String::as_str), Some("/a/bin:/b"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(merge("/a/bin:/b", "/usr/bin:/b:"), "/a/bin:/b:/usr/bin");
+    }
+
+    #[test]
+    fn a_real_shell_is_read_and_a_stuck_one_is_ended() {
+        let found = read("/bin/bash", Duration::from_secs(20));
+        assert!(found["PATH"].contains("/bin"));
+        let start = Instant::now();
+        let stuck = std::env::temp_dir().join(format!("stuck-{}", crate::random::hex::<8>()));
+        write_private(&stuck, b"#!/bin/sh\nsleep 30 & sleep 30\n").unwrap();
+        std::fs::set_permissions(&stuck, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        assert!(read(stuck.to_str().unwrap(), Duration::from_millis(200)).is_empty());
+        std::fs::remove_file(stuck).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn an_edited_profile_or_a_lost_folder_is_noticed() {
+        let user = std::env::temp_dir().join(format!("user-{}", crate::random::hex::<8>()));
+        let count = || profiles(&user).into_iter().filter(|it| it.0.starts_with(&user)).count();
+        std::fs::create_dir_all(&user).unwrap();
+        assert_eq!(count(), 0);
+        std::fs::write(user.join(".zshrc"), "export PATH=/a:$PATH").unwrap();
+        assert_eq!(count(), 1);
+        let before = profiles(&user);
+        std::fs::write(user.join(".zshrc"), "export PATH=/a/b:$PATH").unwrap();
+        assert_ne!(before, profiles(&user));
+        std::fs::remove_dir_all(user).unwrap();
+    }
+}
