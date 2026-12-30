@@ -5,7 +5,7 @@ mod activity;
 mod files;
 mod memory;
 mod now;
-mod routines;
+pub mod routines;
 mod secrets;
 mod sessions;
 mod skills;

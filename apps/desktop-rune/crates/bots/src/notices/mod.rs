@@ -250,7 +250,7 @@ fn need(notice: &RunNotice) -> Option<Need> {
     })
 }
 
-fn asked(notice: &RunNotice) -> Option<String> {
+pub fn asked(notice: &RunNotice) -> Option<String> {
     let detail = notice.detail.as_deref()?.trim();
     let approval = &*notice.request == "approval";
     let shown = if approval { t3_requests::spelled_out(detail) } else { detail.to_owned() };

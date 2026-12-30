@@ -57,6 +57,8 @@ const CLOSES: f32 = 84.0;
 const TITLED: f32 = 72.0;
 /// Shorter travel is a click with an unsteady hand.
 const DRAG_START: f32 = 6.0;
+/// A bot's pet has more to show than a project's icon.
+const PET: f32 = 22.0;
 
 #[derive(Default)]
 pub struct Strip {
@@ -227,6 +229,7 @@ pub fn header(app: &App, cx: &mut Cx<App>) -> Option<El> {
 }
 
 pub fn strip(app: &App, cx: &mut Cx<App>) -> Option<El> {
+    t3_bots::hold_still(app, cx.is_reduced_motion());
     let strip = &app.get::<ThreadTabs>().strip;
     if !visible(app) {
         strip.halves.set(None);
@@ -367,6 +370,9 @@ fn with_keys(app: &App, button: Button, command: &str) -> Button {
 }
 
 pub fn title(app: &App, thread: &ThreadRef) -> String {
+    if let Some(bot) = t3_bots::tab::of(app, thread) {
+        return bot.name.clone();
+    }
     let known = app.get::<Store>().thread(thread).map(|it| it.title.clone());
     let written = || t3_composer::first_line(app, thread);
     let title = known.unwrap_or_else(written);
@@ -377,8 +383,11 @@ pub fn title(app: &App, thread: &ThreadRef) -> String {
     t(app, if is_new { "New thread" } else { "Thread" }, &[])
 }
 
-/// The icon of a thread's project.
+/// The icon of a thread's project, or a bot's pet.
 pub fn lead(app: &App, thread: &ThreadRef) -> El {
+    if let Some(bot) = t3_bots::tab::of(app, thread) {
+        return bot.pet(app, PET);
+    }
     let store = app.get::<Store>();
     let project = project_of(app, thread).and_then(|id| store.project(&thread.environment, &id));
     match project {
@@ -519,22 +528,32 @@ fn tab(
         line.fill(c.text.alpha(0.16)).group_opacity(1.0, 0.0).a11y_hidden()
     });
 
-    let lead = if place.half { t3_sidebar_row::split_mark(app, last) } else { lead(app, thread) };
+    // A pet says more than which half it is in.
+    let is_bot = t3_bots::tab::of(app, thread).is_some();
+    let lead = match place.half && !is_bot {
+        true => t3_sidebar_row::split_mark(app, last),
+        false => lead(app, thread),
+    };
     let small = place.pinned || width < CLOSES;
-    let lead = match t3_sidebar_row::news(app, thread).filter(|_| small) {
+    let lead = match news(app, thread).filter(|_| small) {
         Some((color, _)) => {
             let ground = match (place.half && focused, place.shown) {
                 (true, _) => chip_color,
                 (_, true) => c.canvas,
                 _ => c.frame(),
             };
-            let dot = el().key("news").absolute(8.0, 8.0).size(11.0, 11.0).radius(5.5);
-            el().size(16.0, 16.0).child(lead).child(dot.fill(color).border(2.0, ground))
+            let dot = el().key("news").size(11.0, 11.0).radius(5.5).fill(color);
+            // A pet stands on its feet, so the dot is by its head.
+            let (size, dot) = match is_bot {
+                true => (PET, dot.absolute(PET - 8.0, -1.0)),
+                false => (16.0, dot.absolute(8.0, 8.0)),
+            };
+            el().size(size, size).child(lead).child(dot.border(2.0, ground))
         }
         None => lead,
     };
     let end = (!small).then(|| {
-        let mark = t3_sidebar_row::mark(app, thread);
+        let mark = mark(app, thread);
         let rest = if keyboard && mark.is_none() { 1.0 } else { 0.0 };
         let button = row()
             .key(format!("{}-close", card_key(thread)))
@@ -668,8 +687,41 @@ fn press(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
     }
 }
 
+/// The sign at the end of a tab, 16 high. None when there is nothing new.
+fn mark(app: &App, thread: &ThreadRef) -> Option<El> {
+    use t3_bots::tab::Sign;
+
+    let Some(bot) = t3_bots::tab::of(app, thread) else { return t3_sidebar_row::mark(app, thread) };
+    match bot.sign(app)? {
+        Sign::Thread => t3_sidebar_row::mark(app, thread),
+        // Two digits are wider than a sign, and grow towards the name.
+        Sign::News { count, .. } if count > 0 => {
+            let badge = t3_bots::unread_badge(app, count);
+            Some(row().key("count").pin(None, Some(0.0), Some(0.0), None).child(badge))
+        }
+        Sign::News { color, words, .. } => {
+            let sign = row().size(16.0, 16.0).center().child(t3_ui::status_dot(color, 8.0));
+            Some(sign.role("img").label(words.clone()).help(words))
+        }
+    }
+}
+
+/// The colour and words of [`mark`].
+fn news(app: &App, thread: &ThreadRef) -> Option<(rune::Color, String)> {
+    use t3_bots::tab::Sign;
+
+    match t3_bots::tab::of(app, thread).map(|bot| bot.sign(app)) {
+        Some(None) => None,
+        Some(Some(Sign::News { color, words, .. })) => Some((color, words)),
+        Some(Some(Sign::Thread)) | None => t3_sidebar_row::news(app, thread),
+    }
+}
+
 /// What the pointer finds out by resting on a tab, which may be too small to say it.
 fn details(app: &App, thread: &ThreadRef) -> El {
+    if let Some(bot) = t3_bots::tab::of(app, thread) {
+        return bot.card(app);
+    }
     let c = &app.colors;
     let store = app.get::<Store>();
     let project = project_of(app, thread).and_then(|id| store.project(&thread.environment, &id));
@@ -678,7 +730,7 @@ fn details(app: &App, thread: &ThreadRef) -> El {
         project.map(|project| &*project.title).into_iter().chain(branch).collect();
     let place = (!place.is_empty())
         .then(|| text(place.join(" / ")).font(font::SMALL).color(c.text_muted).truncate().shrink());
-    let news = t3_sidebar_row::news(app, thread).map(|(color, words)| {
+    let news = news(app, thread).map(|(color, words)| {
         let dot = el().size(7.0, 7.0).radius(3.5).fill(color);
         let words = text(words).font(font::SMALL).color(c.text_prose).nowrap();
         row().pt(6.0).gap(7.0).items_center().child(dot).child(words)
