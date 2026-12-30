@@ -414,6 +414,8 @@ impl Panel {
         }
         self.clear();
         self.closed_at = 0;
+        // Rune caches rows by diff id and revision. The new state starts at revision zero.
+        self.id = DiffId::default();
         self.diff = DiffState::default();
         (self.layout, self.asked, self.epoch) = (None, None, None);
         (self.phase, self.busy) = (Phase::Idle, false);
@@ -716,6 +718,43 @@ mod tests {
         panel.asked = Some(query);
         panel.replace(LAYOUT, vec![Entry::whole(patch("a.rs")), Entry::whole(patch("b.rs"))]);
         assert_eq!(panel.diff.selection(), Some(LineRange { file: 1, ..range }));
+    }
+
+    #[test]
+    fn reloading_a_diff_draws_the_new_text_at_the_same_line() {
+        let mut app = App::default();
+        app.insert(Panel::default());
+        let view = |app: &App, _: &mut rune::Cx<App>| {
+            let panel = app.get::<Panel>();
+            if panel.entries.is_empty() {
+                return rune::el();
+            }
+            crate::look::view(
+                app,
+                panel.id,
+                |app| &app.get::<Panel>().diff,
+                |app| &mut app.get_mut::<Panel>().diff,
+            )
+            .key("diff-code")
+            .build(app, &app.kit)
+            .h_full()
+        };
+        let mut rt = rune::Runtime::new(app, view, (700.0, 500.0), rune::Env::default());
+        for word in ["first", "second"] {
+            rt.update(|app, _| {
+                let panel = app.get_mut::<Panel>();
+                panel.clear();
+                let file = FileDiff::from_texts("a.txt", "before\n", &format!("{word}\n"));
+                panel.replace(LAYOUT, vec![Entry::whole(file)]);
+            });
+            for _ in 0..4 {
+                let _ = rt.frame(0.016);
+            }
+            let words: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+            assert!(words.iter().any(|line| line.contains(word)), "{word} missing from {words:?}");
+            rt.update(|app, _| app.get_mut::<Panel>().let_go());
+            let _ = rt.frame(0.016);
+        }
     }
 
     #[test]
