@@ -2,7 +2,9 @@
 //! the later one wins. A server sends its own list; these serve until one is connected.
 
 /// Keys, command, condition.
-pub const DEFAULTS: &[(&str, &str, &str)] = &[
+type Rule = (&'static str, &'static str, &'static str);
+
+pub const DEFAULTS: &[Rule] = &[
     ("mod+b", "sidebar.toggle", ""),
     ("f6", "workspace.focusNext", ""),
     ("shift+f6", "workspace.focusPrevious", ""),
@@ -124,17 +126,36 @@ pub const DEFAULTS: &[(&str, &str, &str)] = &[
     ("mod+alt+4", "usage.period.quarter", "usagePageOpen && isMac"),
 ];
 
+/// Defaults that take a key the shell needs where Mod is Control, and what this app has instead:
+/// Control+D ends input, Control+W deletes a word, Control+N and Control+O are the line editor's.
+/// The new keys are the ones terminals on those systems use.
+pub const IN_SHELLS: &[(Rule, &[(&str, &str)])] = &[
+    (
+        ("mod+d", "terminal.split", "terminalFocus"),
+        &[("mod+d", "terminalFocus && isMac"), ("ctrl+shift+o", "terminalFocus && !isMac")],
+    ),
+    (
+        ("mod+n", "terminal.new", "terminalFocus"),
+        &[("mod+n", "terminalFocus && isMac"), ("ctrl+shift+n", "terminalFocus && !isMac")],
+    ),
+    (
+        ("mod+w", "terminal.close", "terminalFocus"),
+        &[("mod+w", "terminalFocus && isMac"), ("ctrl+shift+w", "terminalFocus && !isMac")],
+    ),
+    (("mod+o", "editor.openFavorite", ""), &[("mod+o", "isMac || !terminalFocus")]),
+];
+
 /// Commands only this app has. A server never lists them, and a rule it does list for the same keys
 /// wins.
-pub const RUNE: &[(&str, &str, &str)] = &[("mod+shift+i", "thread.nextWaiting", "")];
+pub const RUNE: &[Rule] = &[("mod+shift+i", "thread.nextWaiting", "")];
 
 /// For the tabs above the conversation, which only this app has. They count in the main
 /// window, after server defaults but before assigned recent-thread shortcuts.
-pub const TABS: &[(&str, &str, &str)] = &[
+pub const TABS: &[Rule] = &[
     ("mod+t", "tabs.new", "threadTabs && (isMac || !terminalFocus) && !rightPanelFocus"),
     ("mod+shift+t", "tabs.newIn", "threadTabs && !rightPanelFocus"),
     ("mod+w", "tabs.close", "threadTabs && !terminalFocus && !rightPanelFocus"),
-    ("mod+shift+w", "tabs.reopen", "threadTabs"),
+    ("mod+shift+w", "tabs.reopen", "threadTabs && (isMac || !terminalFocus)"),
     ("ctrl+tab", "tabs.next", "threadTabs"),
     ("ctrl+shift+tab", "tabs.previous", "threadTabs"),
     ("mod+\\", "tabs.split", "threadTabs && !terminalFocus"),

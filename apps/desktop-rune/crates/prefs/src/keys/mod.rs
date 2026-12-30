@@ -256,7 +256,7 @@ fn server_bindings(app: &App) -> Arc<[Binding]> {
     let needs_own = !knows_own(app, &id);
     let needs_close = !known.iter().any(|rule| &*rule.command == "rightPanel.close");
     if !needs_own && !needs_close {
-        return known;
+        return known.iter().flat_map(beside_shells).collect();
     }
     // Some servers omit the panel shortcut. Keep explicit remaps and other server rules first
     // in priority by putting any missing defaults before them.
@@ -265,7 +265,24 @@ fn server_bindings(app: &App) -> Arc<[Binding]> {
         (needs_own && OWN.contains(&&*rule.command))
             || (needs_close && &*rule.command == "rightPanel.close")
     });
-    fallback.chain(&*known).cloned().collect()
+    fallback.cloned().chain(known.iter().flat_map(beside_shells)).collect()
+}
+
+/// The rule, or what stands in for it so that shells get their keys. One that someone chose is not
+/// among the defaults, and stays.
+fn beside_shells(rule: &Binding) -> Vec<Binding> {
+    type Instead = (Binding, Vec<Binding>);
+    static INSTEAD: LazyLock<Vec<Instead>> = LazyLock::new(|| {
+        let rules = defaults::IN_SHELLS.iter().map(|(default, instead)| {
+            let (_, command, _) = *default;
+            let instead: Vec<_> =
+                instead.iter().map(|(keys, when)| (*keys, command, *when)).collect();
+            (parsed(&[*default]).remove(0), parsed(&instead))
+        });
+        rules.collect()
+    });
+    let instead = INSTEAD.iter().find(|(default, _)| default == rule);
+    instead.map_or_else(|| vec![rule.clone()], |(_, instead)| instead.clone())
 }
 
 /// Commands T3 Code's own server does not know. It never lists them and refuses to save them.
@@ -284,7 +301,8 @@ fn knows_own(app: &App, environment: &str) -> bool {
 }
 
 pub fn defaults() -> Arc<[Binding]> {
-    static DEFAULTS: LazyLock<Arc<[Binding]>> = LazyLock::new(|| parsed(defaults::DEFAULTS).into());
+    static DEFAULTS: LazyLock<Arc<[Binding]>> =
+        LazyLock::new(|| parsed(defaults::DEFAULTS).iter().flat_map(beside_shells).collect());
     DEFAULTS.clone()
 }
 
