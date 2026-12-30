@@ -260,6 +260,7 @@ settings! {
         desktop_pet_scale: f64 = 1.0,
         pets_speak_replies: bool = false,
         pets_speak_brief: bool = true,
+        task_manager_enabled: bool = false,
         thread_popout_windows_enabled: bool = false,
         tool_call_visibility: ToolCallVisibility = ToolCallVisibility::ShowAll,
         open_threads_at_last_user_message: bool = false,
