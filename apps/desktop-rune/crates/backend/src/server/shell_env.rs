@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -143,36 +144,49 @@ fn read(shell: &str, limit: Duration) -> BTreeMap<String, String> {
     let mut command = Command::new(shell);
     command.arg("-ilc").arg(script);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    // SAFETY: an async-signal-safe call. An interactive shell must not take over our terminal.
+    // SAFETY: setsid is async-signal-safe. The timeout must only signal the new group.
     unsafe {
         command.pre_exec(|| {
-            libc::setsid();
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }
     let Ok(mut child) = command.spawn() else { return BTreeMap::new() };
-    let stdout = child.stdout.take();
-    let output = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = stdout.map(|mut stdout| stdout.read_to_end(&mut text));
-        String::from_utf8_lossy(&text).into_owned()
-    });
+    let stdout = child.stdout.take().expect("piped stdout");
+    // A background job can keep the pipe open after the shell exits. Drain what the
+    // shell wrote without waiting for EOF, with the same output limit as the server.
+    let mut text = Vec::new();
     let start = Instant::now();
-    let is_done = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
-            _ => break false,
+    // SAFETY: this is the read end of our own freshly created pipe.
+    if unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == 0 {
+        let mut limited = stdout.take(1024 * 1024 + 1);
+        while start.elapsed() < limit {
+            let status = child.try_wait();
+            if limited
+                .read_to_end(&mut text)
+                .is_err_and(|error| error.kind() != std::io::ErrorKind::WouldBlock)
+                || limited.limit() == 0
+            {
+                break;
+            }
+            match status {
+                Ok(Some(status)) if status.success() => {
+                    return values(&String::from_utf8_lossy(&text));
+                }
+                Ok(Some(_)) => return BTreeMap::new(),
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
         }
-    };
-    if !is_done {
-        // The group, or something the profile started could keep the output open.
-        // SAFETY: a plain call. The child leads a group of its own.
+    }
+    // SAFETY: while unreaped, the child owns its process group.
+    if matches!(child.try_wait(), Ok(None)) {
         unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
         let _ = child.wait();
-        return BTreeMap::new();
     }
-    values(&output.join().unwrap_or_default())
+    BTreeMap::new()
 }
 
 fn values(output: &str) -> BTreeMap<String, String> {
@@ -211,6 +225,18 @@ mod tests {
         assert!(read(stuck.to_str().unwrap(), Duration::from_millis(200)).is_empty());
         std::fs::remove_file(stuck).unwrap();
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_background_job_cannot_hold_the_shell_reader_open() {
+        let shell = std::env::temp_dir().join(format!("background-{}", crate::random::hex::<8>()));
+        write_private(&shell, b"#!/bin/sh\nsleep 3 &\nexit 0\n").unwrap();
+        std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let start = Instant::now();
+        let _ = read(shell.to_str().unwrap(), Duration::from_millis(200));
+        std::fs::remove_file(shell).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
