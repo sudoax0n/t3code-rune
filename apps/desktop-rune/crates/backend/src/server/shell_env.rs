@@ -127,20 +127,15 @@ pub fn read_later(home: &Home) {
     });
 }
 
-fn mark(name: &str, end: &str) -> String {
-    format!("__RUNE_{name}_{end}__")
-}
-
 /// Empty when the shell fails or takes too long.
 fn read(shell: &str, limit: Duration) -> BTreeMap<String, String> {
     // A trap that echoes each command would print the marks as well.
     let mut script = String::from(if shell.ends_with("fish") { "" } else { "trap - DEBUG; " });
     for name in NAMES {
-        let (start, end) = (mark(name, "START"), mark(name, "END"));
-        script += &format!(
-            "printf '%s\\n' '{start}'; /usr/bin/printenv {name}; printf '%s\\n' '{end}'; "
-        );
+        // An exported value can contain any text, including newlines, but never a NUL.
+        script += &format!("builtin printf '\\000{name}\\000'; /usr/bin/printenv {name} || true; ");
     }
+    script += "builtin printf '\\000'";
     let mut command = Command::new(shell);
     command.arg("-ilc").arg(script);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -191,8 +186,8 @@ fn read(shell: &str, limit: Duration) -> BTreeMap<String, String> {
 
 fn values(output: &str) -> BTreeMap<String, String> {
     let value = |name: &str| {
-        let (_, rest) = output.split_once(&format!("{}\n", mark(name, "START")))?;
-        let (value, _) = rest.split_once(&mark(name, "END"))?;
+        let (_, rest) = output.split_once(&format!("\0{name}\0"))?;
+        let (value, _) = rest.split_once('\0')?;
         let value = value.strip_suffix('\n')?;
         (!value.is_empty()).then(|| (name.to_owned(), value.to_owned()))
     };
@@ -205,12 +200,18 @@ mod tests {
 
     #[test]
     fn a_noisy_profile_still_gives_its_values() {
-        let output = "Welcome back!\n__RUNE_PATH_START__\n/a/bin:/b\n__RUNE_PATH_END__\n\
-            __RUNE_JAVA_HOME_START__\n__RUNE_JAVA_HOME_END__\nbye\n";
+        let output = "Welcome back!\n\0PATH\0/a/bin:/b\n\0JAVA_HOME\0\0bye\n";
         let found = values(output);
         assert_eq!(found.get("PATH").map(String::as_str), Some("/a/bin:/b"));
         assert_eq!(found.len(), 1);
         assert_eq!(merge("/a/bin:/b", "/usr/bin:/b:"), "/a/bin:/b:/usr/bin");
+    }
+
+    #[test]
+    fn marker_text_inside_an_export_does_not_end_it() {
+        let java = "a 'quoted' __RUNE_JAVA_HOME_END__ path\nwith a newline\n";
+        let output = format!("\0JAVA_HOME\0{java}\n\0");
+        assert_eq!(values(&output)["JAVA_HOME"], java);
     }
 
     #[test]
