@@ -298,6 +298,7 @@ pub struct Panel {
     /// The entry behind each file of `diff`.
     pub shown: Vec<usize>,
     pub diff: DiffState,
+    saved_selection: Option<(Query, String, LineRange)>,
     pub find: Find,
     layout: Option<Layout>,
     folds: HashMap<Scope, Folds>,
@@ -405,6 +406,12 @@ impl Panel {
 
     /// Drops the lines and keeps what the person set. Opening the panel reads the lines again.
     fn let_go(&mut self) {
+        if let Some(range) = self.diff.selection()
+            && let Some(entry) = self.entry(range.file)
+            && let Some(query) = &self.asked
+        {
+            self.saved_selection = Some((query.clone(), entry.path.clone(), range));
+        }
         self.clear();
         self.closed_at = 0;
         self.diff = DiffState::default();
@@ -455,7 +462,11 @@ impl Panel {
         let selected = self
             .diff
             .selection()
-            .and_then(|range| Some((self.entry(range.file)?.path.clone(), range)));
+            .and_then(|range| Some((self.entry(range.file)?.path.clone(), range)))
+            .or_else(|| {
+                let (query, path, range) = self.saved_selection.take()?;
+                (self.asked.as_ref() == Some(&query)).then_some((path, range))
+            });
         for (&entry, file) in self.shown.iter().zip(self.diff.take_files()) {
             let entry = &mut self.entries[entry];
             entry.file = (entry.patch == Patch::Ready).then_some(file);
@@ -690,6 +701,21 @@ mod tests {
         assert_ne!(oldest.ticket, 1, "a late reply would put the lines back");
         assert!(oldest.asked.is_none() && !oldest.busy);
         assert_eq!(diffs.panels[&thread(1)].ticket, 1);
+    }
+
+    #[test]
+    fn reloading_keeps_the_line_selection_with_its_file() {
+        let query = Query::Turns { from: 0, to: 1, ignore_whitespace: false };
+        let mut panel = Panel { asked: Some(query.clone()), ..Panel::default() };
+        panel.replace(LAYOUT, vec![Entry::whole(patch("b.rs"))]);
+        let line = LineRef::new(Side::New, 100);
+        let range = LineRange { file: 0, start: line, end: line };
+        panel.diff.set_selection(Some(range));
+        panel.let_go();
+        panel.clear();
+        panel.asked = Some(query);
+        panel.replace(LAYOUT, vec![Entry::whole(patch("a.rs")), Entry::whole(patch("b.rs"))]);
+        assert_eq!(panel.diff.selection(), Some(LineRange { file: 1, ..range }));
     }
 
     #[test]
