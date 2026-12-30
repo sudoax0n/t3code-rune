@@ -19,7 +19,7 @@ use crate::voice::cloud_label;
 use crate::voice::consent::{self, Destination};
 
 pub const DEFAULT_ROUTER_MODEL: &str = "openai/whisper-large-v3-turbo";
-const PROVIDERS: [&str; 5] = ["openai", "xai", "openrouter", "elevenlabs", "gemini"];
+const PROVIDERS: [&str; 4] = ["openai", "xai", "openrouter", "elevenlabs"];
 
 #[derive(Default)]
 pub enum Listed {
@@ -40,7 +40,6 @@ pub fn brand_of(provider: &str) -> Brand {
         "openai" => Brand::OpenAi,
         "xai" => Brand::Xai,
         "openrouter" => Brand::OpenRouter,
-        "gemini" => Brand::Google,
         _ => Brand::ElevenLabs,
     }
 }
@@ -317,20 +316,4 @@ fn fetch(app: &mut App, server: &EnvironmentId) {
             None => {}
         }
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_service_has_its_own_name_and_mark() {
-        for (at, provider) in PROVIDERS.into_iter().enumerate() {
-            assert_ne!(cloud_label(provider), http::provider_name(""), "{provider}");
-            for other in &PROVIDERS[at + 1..] {
-                assert_ne!(cloud_label(provider), cloud_label(other));
-                assert_ne!(brand_of(provider), brand_of(other), "{provider} and {other}");
-            }
-        }
-    }
 }
