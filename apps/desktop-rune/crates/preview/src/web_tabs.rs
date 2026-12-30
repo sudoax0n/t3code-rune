@@ -2,13 +2,13 @@
 //! browser partition can reach its localhost through the preview tunnel.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rune::{El, TextEdit, Tx, el, row};
 use serde_json::Value;
 use t3_core::{App, EnvironmentId, ThreadRef, WindowKey};
 use t3_prefs::{client, t};
-use t3_store::Timestamp;
+use t3_store::{Id, Timestamp};
 use t3_thread_find::{Count, find_bar};
 use t3_web_view::{
     Content, Event, Live, Popup, Profile, Room, State, Stored, WebView, app_shortcuts,
@@ -22,6 +22,8 @@ use crate::{annotate, capture, float, history, toolbar};
 
 /// Each page is a process of its own. The others load again when their tab is picked.
 const MOST_RUNNING: usize = 6;
+/// How long a page out of sight goes on. Its tab stays, but what was typed in the page is lost.
+const KEPT: Duration = Duration::from_secs(10 * 60);
 const FIND: &str = "browser-find";
 
 pub struct WebTabs {
@@ -44,6 +46,10 @@ struct View {
     /// Only close the server tab after this page actually loads.
     moving: Option<Session>,
     opening: Option<Instant>,
+    /// Only a native popup can still talk to the page that opened it.
+    opener: Option<TabId>,
+    /// Identifies the latest check and its retry. Showing the page cancels both.
+    rest: Option<Id>,
 }
 
 impl View {
@@ -55,7 +61,15 @@ impl View {
             last: State::default(),
             moving: None,
             opening: None,
+            opener: None,
+            rest: None,
         }
+    }
+
+    fn next_check(&mut self) -> Id {
+        let request = t3_store::new_id();
+        self.rest = Some(request.clone());
+        request
     }
 }
 
@@ -187,9 +201,18 @@ fn open_popup(app: &mut App, tx: &mut Tx, thread: &ThreadRef, popup: &Popup, ope
     let hears = hears(thread, &tab);
     let page = app.within(window.as_ref(), |app| WebView::popup(app, popup, hears));
     if let Some(page) = page {
+        let mut view = View::new(page, window);
+        view.opener = Some(opener.tab_id.clone());
         add(app, thread, tab.clone(), "", Some(opener));
-        browser_mut(app).web.views.insert(tab, View::new(page, window));
+        browser_mut(app).web.views.insert(tab.clone(), view);
         state::sync(app, tx);
+        let web = &mut browser_mut(app).web;
+        if web.shown.as_ref() != Some(&tab)
+            && let Some(view) = web.views.get_mut(&tab)
+        {
+            let request = view.next_check();
+            rest_later(app, tab, request);
+        }
     }
 }
 
@@ -282,6 +305,7 @@ pub fn settle(app: &mut App) {
     let tab = browser(app).tab().filter(|tab| tab.is_own());
     let wanted = tab.map(|tab| (tab.tab_id.clone(), tab.url().unwrap_or_default().to_owned()));
     let profile = tab.map(|tab| profile(app, tab.profile_id.as_deref())).unwrap_or_default();
+    let mut hidden = None;
     let state = browser_mut(app);
     let next = wanted.as_ref().map(|(tab, _)| tab);
     if state.web.shown.as_ref() != next {
@@ -291,6 +315,7 @@ pub fn settle(app: &mut App) {
             }
             if let Some(view) = state.web.views.get_mut(&old) {
                 view.screenshots.clear();
+                hidden = Some((old, view.next_check()));
             }
         }
         state.web.shown = next.cloned();
@@ -298,9 +323,17 @@ pub fn settle(app: &mut App) {
         (state.annotation, state.error_details) = (None, false);
         state.device = Default::default();
     }
-    let (Some((tab, url)), Some(thread)) = (wanted, state.shown.clone()) else {
+    if let Some(view) = next.and_then(|tab| state.web.views.get_mut(tab)) {
+        view.rest = None;
+    }
+    let shown = state.shown.clone();
+    if let Some((tab, request)) = hidden {
+        rest_later(app, tab, request);
+    }
+    let (Some((tab, url)), Some(thread)) = (wanted, shown) else {
         return;
     };
+    let state = browser_mut(app);
     if let Room::InPlaceOf(other) = state.web.live.enter(&tab, true) {
         state.web.views.remove(other.as_str());
     }
@@ -321,6 +354,9 @@ pub fn settle(app: &mut App) {
     let page = app.within(window.as_ref(), |app| WebView::new(app, content, hears));
     if let Some(page) = page {
         let mut view = View::new(page, window);
+        if let Some(session) = tab_mut(app) {
+            settle_history(session, &view.last);
+        }
         if remote {
             let started = Instant::now();
             view.opening = Some(started);
@@ -331,6 +367,34 @@ pub fn settle(app: &mut App) {
         }
         browser_mut(app).web.views.insert(tab, view);
     }
+}
+
+/// Ends a page that stays out of sight.
+fn rest_later(app: &App, tab: TabId, request: Id) {
+    t3_ui::after(app, KEPT, move |app, tx| {
+        rest(app, tab, request);
+        tx.live_only();
+    });
+}
+
+fn held(state: &state::Browser, tab: &TabId) -> bool {
+    crate::picture::holds(state, tab)
+        || state.web.views.values().any(|view| view.opener.as_ref() == Some(tab))
+}
+
+fn rest(app: &mut App, tab: TabId, request: Id) {
+    let state = browser_mut(app);
+    let held = held(state, &tab);
+    let Some(view) = state.web.views.get_mut(&tab) else { return };
+    if view.rest.as_ref() != Some(&request) {
+        return;
+    }
+    // The page may never answer. Retry even then, ignoring answers from earlier checks.
+    let next = view.next_check();
+    if !held {
+        view.page.ask_busy(next.clone());
+    }
+    rest_later(app, tab, next);
 }
 
 fn expire(app: &mut App, tx: &mut Tx, thread: &ThreadRef, tab: &TabId, started: Instant) {
@@ -640,6 +704,16 @@ fn hear(app: &mut App, tx: &mut Tx, thread: &ThreadRef, tab: &TabId, event: Even
                 mark.request = None;
                 annotate::pictured(app, tx, png);
             }
+        }
+        Event::Picked(request, answer) if view.rest.as_ref() == Some(&request) => {
+            if answer.is_some_and(|answer| answer["busy"] == false)
+                && !view.page.is_downloading()
+                && !held(browser, tab)
+            {
+                browser.web.live.end(tab);
+                browser.web.views.remove(tab);
+            }
+            tx.live_only();
         }
         Event::Picked(request, found) => {
             if browser.shown.as_ref() == Some(thread) && browser.web.shown.as_ref() == Some(tab) {
@@ -1122,9 +1196,89 @@ mod tests {
         assert_eq!(popup.profile_id.as_deref(), Some("work"));
         // Loading an address would cut the link to the page that opened it.
         assert!(shown(&app).unwrap().asked().is_empty());
+        let timer = browser(&app).web.views[&page].rest.clone().unwrap();
+        let before = browser(&app).web.views[&page].page.asked();
+        rest(&mut app, page.clone(), timer);
+        assert_eq!(
+            browser(&app).web.views[&page].page.asked(),
+            before,
+            "the popup still needs its opener"
+        );
         hear(&mut app, &mut tx, &thread, &popup.tab_id, Event::Closed);
         assert_eq!(browser(&app).tab().map(|tab| &tab.tab_id), Some(&page));
         assert!(!browser(&app).web.views.contains_key(&popup.tab_id));
+
+        // The native window can arrive after the panel has closed.
+        browser_mut(&mut app).shown = None;
+        settle(&mut app);
+        hear(&mut app, &mut tx, &thread, &page, t3_web_view::pretend_popup());
+        let state = browser(&app);
+        let popup = &state.threads[&thread].tabs.active().unwrap().tab_id;
+        assert!(state.web.views[popup].rest.is_some());
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    fn a_page_out_of_sight_ends_unless_it_is_busy_and_its_tab_loads_it_again() {
+        let mut app = App::default();
+        let host =
+            rune::App::new(rune::AppSpec::new("test", (320.0, 240.0), App::default, |_, _| el()));
+        app.handle = Some(host.handle());
+        app.insert(state::Browser::default());
+        t3_web_view::pretend();
+        let thread = ThreadRef { environment: "local".into(), thread: "one".into() };
+        crate::scene::own(&mut app, thread.environment.clone());
+        let (tab, mut tx): (TabId, _) = ("page".into(), Tx::default());
+        let nav_status = Nav::Success { url: "http://localhost:3000/".into(), title: "".into() };
+        let session = Session { tab_id: tab.clone(), nav_status, ..Default::default() };
+        let state = browser_mut(&mut app);
+        state.shown = Some(thread.clone());
+        state.threads.entry(thread.clone()).or_default().tabs.open_own(session);
+        settle(&mut app);
+        let show = |app: &mut App, thread: Option<&ThreadRef>| {
+            browser_mut(app).shown = thread.cloned();
+            settle(app);
+            browser(app).web.views[&tab].rest.clone()
+        };
+        let asked = |app: &App| page(app, &tab).unwrap().asked().len();
+        let check = |app: &mut App, timer| {
+            rest(app, tab.clone(), timer);
+            let asked = page(app, &tab).unwrap().asked();
+            Id::from(asked.last().unwrap().strip_prefix("evaluate ").unwrap())
+        };
+        let answer = |app: &mut App, tx: &mut Tx, request: Id, busy: bool| {
+            let answer = Some(serde_json::json!({ "busy": busy }));
+            hear(app, tx, &thread, &tab, Event::Picked(request, answer));
+            browser(app).web.views.contains_key(&tab)
+        };
+
+        let session = tab_mut(&mut app).unwrap();
+        session.can_go_back = true;
+        session.can_go_forward = true;
+        let early = show(&mut app, None).unwrap();
+        assert_eq!(show(&mut app, Some(&thread)), None);
+        let before = asked(&app);
+        rest(&mut app, tab.clone(), early);
+        assert_eq!(asked(&app), before, "it came back in time");
+
+        let hidden = show(&mut app, None).unwrap();
+        let old = check(&mut app, hidden);
+        show(&mut app, Some(&thread));
+        let hidden = show(&mut app, None).unwrap();
+        assert!(answer(&mut app, &mut tx, old, false), "it just went out of sight again");
+        let busy = check(&mut app, hidden);
+        assert!(answer(&mut app, &mut tx, busy.clone(), true), "it plays something");
+        let failed = check(&mut app, busy);
+        hear(&mut app, &mut tx, &thread, &tab, Event::Picked(failed.clone(), None));
+        assert!(page(&app, &tab).is_some(), "a failed script cannot confirm the page is idle");
+        let slow = check(&mut app, failed);
+        let current = check(&mut app, slow.clone());
+        assert!(answer(&mut app, &mut tx, slow, false), "a newer check is pending");
+        assert!(!answer(&mut app, &mut tx, current, false));
+        assert_eq!(show(&mut app, Some(&thread)), None);
+        assert_eq!(shown(&app).unwrap().asked(), ["open http://localhost:3000/"]);
+        let session = browser(&app).tab().unwrap();
+        assert!(!session.can_go_back && !session.can_go_forward);
     }
 
     #[test]

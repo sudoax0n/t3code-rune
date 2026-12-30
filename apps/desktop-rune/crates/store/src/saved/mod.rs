@@ -84,8 +84,7 @@ fn show_list(app: &mut App, tx: &mut Tx, list: SavedList) {
     if shell.is_loaded() {
         return;
     }
-    shell.apply([list.event]);
-    shell.set_stale();
+    shell.restore(list.event, list.origin);
     store.triage.restore(&list.environment, shell);
     if shell.label.is_empty() {
         shell.label = list.label;
