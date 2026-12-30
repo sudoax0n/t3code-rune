@@ -178,6 +178,14 @@ impl Page {
         self.ask(format!("evaluate {request}"));
     }
 
+    pub fn ask_busy(&self, request: std::sync::Arc<str>) {
+        self.ask(format!("evaluate {request}"));
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        false
+    }
+
     pub fn focus(&self) {
         self.ask("focus");
     }

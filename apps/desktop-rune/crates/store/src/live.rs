@@ -14,9 +14,7 @@ use crate::model::Item;
 use crate::saved::{self, Key};
 use crate::shell::{Applied, ShellEvent, read_archived};
 use crate::wire::{Id, take_list};
-use crate::{
-    DetailChanged, EnvironmentForgotten, ShellChanged, Store, detail, next_revision, shell,
-};
+use crate::{DetailChanged, EnvironmentForgotten, ShellChanged, Store, detail, next_revision};
 
 type Update<T> = Result<Vec<T>, Result<(), RpcError>>;
 
@@ -169,14 +167,12 @@ fn follow_shell(app: &mut App, environment: &EnvironmentId) {
     let on = move |app: &mut App, tx: &mut Tx, generation: u64, update: Update<ShellEvent>| {
         on_shell(app, tx, &id, generation, update);
     };
-    let payload = shell::subscribe_payload();
+    let build = app.server_builds.get(environment).cloned();
+    let Some(shell) = app.get_mut::<Store>().environments.get_mut(environment) else { return };
+    let payload = shell.subscribe_payload(build.as_deref());
     let method = "orchestration.subscribeShell";
     let stream = follow(app, environment, method, payload, ShellEvent::read, on);
-    let store = app.get_mut::<Store>();
-    if let Some(shell) = store.environments.get_mut(environment) {
-        shell.synchronized = false;
-    }
-    let streams = &mut store.streams;
+    let streams = &mut app.get_mut::<Store>().streams;
     match stream {
         Some(stream) => drop(streams.insert(environment.clone(), stream)),
         None => drop(streams.remove(environment)),
@@ -208,11 +204,15 @@ fn on_shell(
             let mut awaited: Vec<_> = awaited.map(|(thread, _)| thread.clone()).collect();
             let before = shell.revision();
             let loaded = shell.is_loaded();
-            let synchronized = events.iter().any(|event| matches!(event, ShellEvent::Synchronized));
+            let synchronized =
+                events.iter().any(|event| matches!(event, ShellEvent::Synchronized(..)));
             let resync = shell.apply(events) == Applied::Resync;
             if !loaded && shell.is_loaded() {
                 // A live snapshot can arrive before the saved sidebar is read.
                 store.triage.restore(environment, shell);
+            }
+            if resync {
+                shell.forget_origin();
             }
             let changed = shell.revision() != before;
             awaited.retain(|thread| shell.thread(&thread.thread).is_some());
@@ -227,7 +227,7 @@ fn on_shell(
             }
             if changed {
                 saved::save_later(app, Key::List(environment.clone()));
-            } else if !synchronized {
+            } else if !synchronized && !resync {
                 return;
             }
         }
@@ -237,8 +237,10 @@ fn on_shell(
             return;
         }
         Err(end) => {
-            shell.synchronized = false;
+            shell.set_stale();
             if let Err(error) = end {
+                // What it could not resume, it may still send whole.
+                shell.forget_origin();
                 shell.fail(error.to_string());
             }
             let id = environment.clone();
