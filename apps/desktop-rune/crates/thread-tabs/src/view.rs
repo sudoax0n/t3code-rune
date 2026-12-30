@@ -47,7 +47,8 @@ const MORE: f32 = 50.0;
 /// The tab on screen stays wide enough to read.
 const ACTIVE: f32 = 128.0;
 const ACTIVE_HALF: f32 = 118.0;
-const PINNED: f32 = 98.0;
+/// Room for a short title beside the pin.
+const PINNED: f32 = 118.0;
 /// Half of a split view, as a share of a whole tab.
 const HALF: f32 = 0.72;
 /// Narrower tabs have no room for a way to close them.
@@ -551,6 +552,11 @@ fn tab(
         let mark = mark.map(|mark| mark.group_opacity(1.0, 0.0));
         el().key("end").size(16.0, 16.0).shrink_by(0.0).children(mark).child(button)
     });
+    // Halves are pinned together, so one pin at their end is enough.
+    let pin = (place.pinned && last).then(|| {
+        let pin = icon(Icon::Pin, 12.0).color(c.text_faint).role("img");
+        pin.key("pin").label(t(app, "Pinned", &[])).shrink_by(0.0)
+    });
     let style = if focused { font::SMALL_MEDIUM } else { font::SMALL };
     let titled = width >= TITLED;
     let words = titled.then(|| text(title.clone())).map(|words| {
@@ -587,7 +593,8 @@ fn tab(
         .children(line)
         .child(el().key("lead").shrink_by(0.0).child(lead))
         .children(words)
-        .children(end);
+        .children(end)
+        .children(pin);
     let tab = if titled { tab } else { tab.justify_center() };
     let dragging = app.get::<ThreadTabs>().strip.dragging.is_some();
     if dragging || t3_ui::is_open(app, MENU) {
