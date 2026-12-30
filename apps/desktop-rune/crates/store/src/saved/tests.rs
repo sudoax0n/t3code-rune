@@ -142,6 +142,35 @@ fn the_servers_answer_replaces_what_was_saved() {
 }
 
 #[test]
+fn a_restart_asks_what_changed_since_a_recent_list() {
+    let folder = Folder::new();
+    let (mut app, _) = started(&folder);
+    let home: EnvironmentId = "local".into();
+    let shell = app.get_mut::<Store>().environments.entry(home.clone()).or_default();
+    shell.subscribe_payload(Some("1 5"));
+    let list = json!({ "kind": "snapshot", "snapshot": { "snapshotSequence": 7,
+        "eventLogId": "log", "projects": [], "threads": [{ "id": "t", "projectId": "p" }] } });
+    shell.apply(ShellEvent::read(list));
+    save_later(&mut app, Key::List(home));
+    flush(&mut app);
+
+    let after = || {
+        let (mut app, mut tx) = started(&folder);
+        for list in folder.disk().lists() {
+            show_list(&mut app, &mut tx, list);
+        }
+        let shell = app.get_mut::<Store>().environments.get_mut("local").unwrap();
+        shell.subscribe_payload(Some("1 5"))["afterSequence"].clone()
+    };
+    assert_eq!(after(), 7);
+    let path = folder.disk().list_path("local");
+    let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    file["event"]["snapshot"]["origin"]["at"] = json!(Timestamp(0));
+    fs::write(&path, file.to_string()).unwrap();
+    assert!(after().is_null(), "too old to trust");
+}
+
+#[test]
 fn damaged_and_older_files_are_dropped() {
     let folder = Folder::new();
     let (_, _, shown) = filled(&folder);
@@ -336,7 +365,7 @@ fn a_new_run_on_the_host_supersedes_a_saved_settle() {
     let thread = json!({"id":"issue","projectId":"field-notes","latestRunId":"new-run"});
     let list = json!({"kind":"snapshot","snapshot":{"snapshotSequence":12,"projects":[],"threads":[thread]}});
     shell.apply(ShellEvent::read(list));
-    shell.apply([ShellEvent::Synchronized]);
+    shell.apply([ShellEvent::Synchronized(0)]);
     crate::commands::triage::replay(&mut app, &mut tx, &target.environment);
     let row = app.get::<Store>().thread(&target).unwrap();
     assert!(!row.pending_triage && !row.is_settled());
@@ -377,7 +406,7 @@ fn replay_waits_for_sync_and_rechecks_the_thread_before_sending() {
     let check = |app: &App| crate::commands::triage::check_replay(app, &command);
     assert_eq!(check(&app), Err(RpcError::Interrupted));
     let shell = app.get_mut::<Store>().environments.get_mut(&target.environment).unwrap();
-    shell.apply([ShellEvent::Synchronized]);
+    shell.apply([ShellEvent::Synchronized(0)]);
     assert_eq!(check(&app), Ok(()));
 
     // No socket is attached. An interrupted retry must keep the same command ID.
@@ -401,7 +430,7 @@ fn replay_waits_for_sync_and_rechecks_the_thread_before_sending() {
     assert_eq!(check(&app), Err(RpcError::Interrupted));
     fixtures::patch(&mut app, &mut tx, "issue", json!({"projectId": "replacement"}));
     let shell = app.get_mut::<Store>().environments.get_mut(&target.environment).unwrap();
-    shell.apply([ShellEvent::Synchronized]);
+    shell.apply([ShellEvent::Synchronized(0)]);
     assert!(matches!(check(&app), Err(RpcError::Failed(_))));
     crate::commands::triage::replay(&mut app, &mut tx, &target.environment);
     assert!(!app.get::<Store>().thread(&target).unwrap().pending_triage);

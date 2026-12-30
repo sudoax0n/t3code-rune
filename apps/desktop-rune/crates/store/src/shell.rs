@@ -13,6 +13,8 @@ use crate::status::{ChildRequest, child_requests};
 use crate::wire::{Id, Timestamp, record};
 
 const BACKGROUND_WORK_RUNNING: &str = "background_work_running";
+/// The server's log leaves out rows it rebuilt, so what it misses grows with the age of the list.
+const RESUME_WITHIN_MS: i64 = 12 * 60 * 60 * 1000;
 
 pub fn is_background_work_refusal(error: &t3_core::RpcError) -> bool {
     matches!(error, t3_core::RpcError::Failed(data) if data["code"] == BACKGROUND_WORK_RUNNING)
@@ -31,6 +33,14 @@ struct Overlay {
     sequence: Option<u64>,
 }
 
+/// Where the last whole list came from. Only changes to that list can be asked for later.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Origin {
+    /// The server's build and this app's, which leaves out fields it does not know.
+    build: String,
+    at: Timestamp,
+}
+
 /// What one environment's sidebar knows. Kept, marked stale, while the server is out of reach.
 #[derive(Default)]
 pub struct Shell {
@@ -42,6 +52,11 @@ pub struct Shell {
     error: Option<String>,
     sequence: u64,
     event_log: Option<Id>,
+    /// What the next whole list will be from. None when the server did not say.
+    build: Option<String>,
+    origin: Option<Origin>,
+    /// Asked only for what changed since `sequence`.
+    resuming: bool,
     revision: u64,
     projects: BTreeMap<Id, Arc<Project>>,
     /// As the server sent them.
@@ -68,7 +83,8 @@ pub(crate) enum ShellEvent {
     Patched(u64, Id, Map<String, Value>),
     ThreadRemoved(u64, Id),
     SnapshotRequired,
-    Synchronized,
+    /// Everything up to this place in the log has been sent.
+    Synchronized(u64),
 }
 
 #[derive(Debug)]
@@ -101,6 +117,8 @@ pub(crate) struct SavedShell {
 struct SavedRows {
     snapshot_sequence: u64,
     event_log_id: Option<Id>,
+    #[serde(default)]
+    origin: Option<Origin>,
     projects: Vec<Arc<Project>>,
     #[serde(serialize_with = "without_nulls")]
     threads: Vec<Arc<Thread>>,
@@ -118,6 +136,10 @@ fn without_nulls<S: Serializer>(threads: &[Arc<Thread>], to: S) -> Result<S::Ok,
 }
 
 impl SavedShell {
+    pub(crate) fn origin(&self) -> Option<Origin> {
+        self.snapshot.origin.clone()
+    }
+
     pub(crate) fn into_event(self) -> ShellEvent {
         let rows = self.snapshot;
         let mut asking = BTreeSet::new();
@@ -142,10 +164,6 @@ pub(crate) enum Applied {
     Yes,
     /// The stream refers to something not held, so it has to start over.
     Resync,
-}
-
-pub(crate) fn subscribe_payload() -> Value {
-    json!({ "requestCompletionMarker": true, "compactShell": true, "acceptShellDeltas": true })
 }
 
 fn index_threads(
@@ -210,7 +228,9 @@ impl ShellEvent {
             }
             "thread.patched" | "thread.removed" => Self::ThreadRemoved(sequence, id("threadId")?),
             "snapshot-required" => Self::SnapshotRequired,
-            "synchronized" => Self::Synchronized,
+            "synchronized" => Self::Synchronized(
+                value.get("throughSequence").and_then(Value::as_u64).unwrap_or(0),
+            ),
             _ if sequence > 0 => Self::Cursor(sequence),
             _ => return None,
         })
@@ -292,6 +312,41 @@ fn set_refusal(next: &mut Thread, old: Option<&Thread>) {
 }
 
 impl Shell {
+    /// Asks for the changes since the list held, or for the whole list when that may miss some.
+    /// The rules are those of `packages/client-runtime/src/state/environmentShells.ts`.
+    pub(crate) fn subscribe_payload(&mut self, build: Option<&str>) -> Value {
+        let app = option_env!("T3CODE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+        self.build = build.map(|build| format!("{build} {app}"));
+        self.synchronized = false;
+        let mut payload = json!({
+            "requestCompletionMarker": true, "compactShell": true, "acceptShellDeltas": true
+        });
+        let is_current = |origin: &Origin| {
+            let age = Timestamp::now().0 - origin.at.0;
+            self.build.as_ref() == Some(&origin.build) && (0..RESUME_WITHIN_MS).contains(&age)
+        };
+        let log = self.event_log.as_ref();
+        let log = log.filter(|_| self.loaded && self.origin.as_ref().is_some_and(is_current));
+        self.resuming = log.is_some();
+        if let Some(log) = log {
+            payload["eventLogId"] = json!(log);
+            payload["afterSequence"] = self.sequence.into();
+        }
+        payload
+    }
+
+    /// Makes the next request ask for the whole list.
+    pub(crate) fn forget_origin(&mut self) {
+        self.origin = None;
+    }
+
+    /// Takes a list off the disk, as old as it is.
+    pub(crate) fn restore(&mut self, saved: ShellEvent, origin: Option<Origin>) {
+        self.apply([saved]);
+        self.origin = origin;
+        self.set_stale();
+    }
+
     fn put_thread(&mut self, mut next: Thread) -> bool {
         let old = self.threads.get(&next.id).map(Arc::as_ref);
         set_refusal(&mut next, old);
@@ -443,7 +498,7 @@ impl Shell {
 
     fn take(&mut self, event: ShellEvent, changed: &mut bool) -> Applied {
         let sequence = match &event {
-            ShellEvent::Snapshot(_) | ShellEvent::Synchronized => u64::MAX,
+            ShellEvent::Snapshot(_) | ShellEvent::Synchronized(_) => u64::MAX,
             ShellEvent::SnapshotRequired => return Applied::Resync,
             ShellEvent::Cursor(sequence)
             | ShellEvent::Project(sequence, _)
@@ -461,7 +516,12 @@ impl Shell {
                 *changed = true;
                 return Applied::Yes;
             }
-            ShellEvent::Synchronized => {
+            ShellEvent::Synchronized(through) => {
+                if std::mem::take(&mut self.resuming) {
+                    self.sequence = self.sequence.max(through);
+                    (self.stale, self.error) = (false, None);
+                    *changed = true;
+                }
                 self.synchronized = self.loaded && !self.stale;
                 return Applied::Yes;
             }
@@ -523,7 +583,8 @@ impl Shell {
             }
             return;
         }
-        self.synchronized = false;
+        (self.synchronized, self.resuming) = (false, false);
+        self.origin = self.build.clone().map(|build| Origin { build, at: Timestamp::now() });
         let same_log = self.event_log == snapshot.event_log;
         let mut projects = std::mem::take(&mut self.projects);
         for mut next in snapshot.projects {
@@ -575,6 +636,7 @@ impl Shell {
             snapshot: SavedRows {
                 snapshot_sequence: self.sequence,
                 event_log_id: self.event_log.clone(),
+                origin: self.origin.clone(),
                 projects: self.projects.values().cloned().collect(),
                 threads: self.threads.values().cloned().collect(),
             },

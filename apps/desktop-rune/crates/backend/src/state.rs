@@ -312,7 +312,7 @@ fn on_update(app: &mut App, tx: &mut Tx, id: &str, serial: u64, update: Update) 
             entry.status = status;
             entry.settle();
         }
-        Update::Connected(Link { id: environment, environment: details }) => {
+        Update::Connected(Link { id: environment, environment: details, build }) => {
             entry.info.environment = Some(environment.clone());
             let own = matches!(entry.info.kind, ConnectionKind::Local | ConnectionKind::Wsl);
             let renamed = !own && entry.info.label != details.label;
@@ -327,6 +327,7 @@ fn on_update(app: &mut App, tx: &mut Tx, id: &str, serial: u64, update: Update) 
                 backend.save_catalog();
             }
             app.environments.insert(environment.clone(), details);
+            app.server_builds.insert(environment.clone(), build);
             app.emit(tx, intent::Connected(environment));
         }
         Update::Disconnected(environment) => {

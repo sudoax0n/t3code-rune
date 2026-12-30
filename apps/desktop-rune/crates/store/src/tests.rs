@@ -128,6 +128,34 @@ fn patches_change_only_what_they_name() {
 }
 
 #[test]
+fn a_held_list_asks_only_for_what_changed() {
+    let mut shell = Shell::default();
+    let after = |shell: &mut Shell, build| shell.subscribe_payload(build)["afterSequence"].clone();
+    assert!(after(&mut shell, Some("1 5")).is_null());
+    for event in [empty_snapshot(), project_updated(), thread_updated()] {
+        apply(&mut shell, event);
+    }
+    shell.set_stale();
+    let ask = shell.subscribe_payload(Some("1 5"));
+    assert_eq!(
+        (&ask["afterSequence"], &ask["eventLogId"]),
+        (&json!(2), &json!("f4d8f026e9de7a41"))
+    );
+    apply(&mut shell, patched(4, json!({"title":"Renamed"})));
+    assert!(shell.is_stale(), "more may be on its way");
+    apply(&mut shell, json!({"kind":"synchronized","throughSequence":9}));
+    assert!(shell.synchronized && !shell.is_stale());
+    assert_eq!((shell.sequence(), &*shell.thread("t1").unwrap().title), (9, "Renamed"));
+
+    // Another build may have changed rows without a word, and an unknown one may have too.
+    assert!(after(&mut shell, Some("1 6")).is_null());
+    assert!(after(&mut shell, None).is_null());
+    assert_eq!(after(&mut shell, Some("1 5")), 9);
+    shell.forget_origin();
+    assert!(after(&mut shell, Some("1 5")).is_null());
+}
+
+#[test]
 fn a_repository_found_late_survives_the_next_update() {
     let mut shell = demo();
     let mut found = project_updated()["project"].clone();
