@@ -105,6 +105,10 @@ pub struct Bots {
     pub held: Option<Vec<BotRef>>,
     pub hovered: Option<BotRef>,
     pub motion: crate::pets::Motion,
+    /// Whose chats the tabs know, also while their servers are out of reach.
+    pub known: Vec<crate::tab::Known>,
+    /// Whether each bot needed the user, and how much of it was new.
+    pub looked: HashMap<BotRef, (bool, usize)>,
     /// Finished pet drawings the user has put away.
     pub dismissed: HashSet<Id>,
     /// The next bot thread opened shows as a plain thread, with its work.
@@ -174,6 +178,7 @@ pub fn register(app: &mut App) {
         selected: selected(app),
         expanded: expanded.collect(),
         closed: ui_state::get(app, CLOSED).unwrap_or(false),
+        known: crate::tab::load(app),
         ..Bots::default()
     });
     crate::details::restore(app);
@@ -206,6 +211,11 @@ fn connect(app: &mut App, tx: &mut Tx, environment: &EnvironmentId) {
             crate::dialogs::disconnected(app, tx, environment);
             crate::notices::disconnected(app, tx, environment);
             leave_if_unavailable(app, tx);
+        }
+        // Out of reach, or not yet allowed to list them, it may still have them.
+        let is_off = !server::settings(app, environment).bots_enabled;
+        if is_off && server::is_fresh(app, environment) {
+            crate::tab::remember(app, environment);
         }
         return;
     }
@@ -280,6 +290,8 @@ fn take(
             state(app).chat_changed();
             sync_chat(app, tx);
             crate::details::bots_changed(app);
+            crate::tab::remember(app, environment);
+            crate::tab::stir(app, tx);
             crate::notices::look(app, tx, environment);
         }
         "bots.subscribeLive" => {

@@ -9,6 +9,8 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use rune::Tx;
 use rune_i18n::LocaleFormats;
+use ruzstd::decoding::StreamingDecoder;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, value::RawValue};
 use t3_core::App;
 
@@ -30,7 +32,7 @@ macro_rules! languages {
         &[$(Language {
             code: $code,
             name: $name,
-            catalog: include_bytes!(concat!(env!("OUT_DIR"), "/", $code, ".deflate")),
+            catalog: include_bytes!(concat!(env!("OUT_DIR"), "/", $code, ".zst")),
         },)+]
     };
 }
@@ -50,6 +52,9 @@ pub static LANGUAGES: &[Language] = languages![
     "sv" "Svenska",
     "zh" "中文（简体）",
 ];
+
+/// What all catalogs are keyed by, in the order of their texts.
+static KEYS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/keys.zst"));
 
 /// Strings from [`t`] now come out in another language, or times in another format.
 #[derive(Clone, Copy, Debug)]
@@ -119,12 +124,19 @@ struct Catalog {
 
 impl Language {
     fn messages(&self) -> HashMap<Box<str>, Box<RawValue>> {
-        let mut data = Vec::new();
-        flate2::read::DeflateDecoder::new(self.catalog)
-            .read_to_end(&mut data)
-            .expect("embedded translations");
-        serde_json::from_slice(&data).expect("translation catalog")
+        let keys: Vec<Box<str>> = unpack(KEYS);
+        let texts: Vec<Option<Box<RawValue>>> = unpack(self.catalog);
+        keys.into_iter().zip(texts).filter_map(|(key, text)| Some((key, text?))).collect()
     }
+}
+
+fn unpack<T: DeserializeOwned>(packed: &[u8]) -> T {
+    let mut data = Vec::new();
+    StreamingDecoder::new(packed)
+        .expect("embedded translations")
+        .read_to_end(&mut data)
+        .expect("embedded translations");
+    serde_json::from_slice(&data).expect("translation catalog")
 }
 
 impl Catalog {

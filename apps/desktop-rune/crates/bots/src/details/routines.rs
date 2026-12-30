@@ -49,16 +49,27 @@ fn last(task: &Task) -> Last {
     }
 }
 
+/// When a routine runs next, unless it is off or not allowed to.
+fn due(task: &Task) -> Option<i64> {
+    let waits = task.enabled && task.blocked_by_policy.as_ref().is_none_or(Value::is_null);
+    task.next_run_at.filter(|_| waits).map(|at| at.0)
+}
+
 /// The routines of a chat, the next to run first.
 fn of_thread<'a>(tasks: &'a [Task], thread: &str) -> Vec<&'a Task> {
     let mut routines: Vec<_> =
         tasks.iter().filter(|task| task.thread_id.as_deref() == Some(thread)).collect();
     routines.sort_by_key(|task| {
-        let waits = task.enabled && task.blocked_by_policy.as_ref().is_none_or(Value::is_null);
-        let next = task.next_run_at.filter(|_| waits).map(|at| at.0);
+        let next = due(task);
         (next.is_none(), next, task.created_at.0)
     });
     routines
+}
+
+/// The routine of a chat that runs next, and when.
+pub fn next<'a>(tasks: &'a [Task], thread: &str) -> Option<(&'a Task, i64)> {
+    let task = *of_thread(tasks, thread).first()?;
+    Some((task, due(task)?))
 }
 
 pub fn view(app: &App, at: &BotRef, bot: &Bot) -> El {

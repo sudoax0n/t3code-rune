@@ -1,8 +1,6 @@
-//! A video that plays where it stands, in the text of a pull request or issue.
+//! A video in the text of a pull request or issue. Pressing it plays it over the whole window.
 
-use std::cell::RefCell;
-
-use rune::{El, Player, PlayerState, SurfaceFit, Tx, col, el, row, text};
+use rune::{Cursor, El, PlayerState, SurfaceFit, Tx, col, el, row, text};
 use t3_core::App;
 use t3_markdown::Video;
 use t3_prefs::t;
@@ -10,27 +8,10 @@ use t3_ui::{Button, ButtonSize, Icon, font};
 
 use crate::media::{self, Source};
 use crate::playback;
-use crate::viewer::controls;
+use crate::viewer::show_video;
 
 /// The tallest it gets, for a narrow recording in a wide page.
 const TALLEST: f32 = 480.0;
-
-/// As in the viewer, the still frame and the playing video have separate players.
-/// Switching a preloaded GStreamer pipeline to playback can block the window.
-#[derive(Default)]
-pub(crate) struct Playing {
-    source: Option<Source>,
-    player: RefCell<Option<Player>>,
-}
-
-impl Playing {
-    fn stop(&mut self) {
-        self.source = None;
-        if let Some(player) = self.player.take() {
-            player.pause();
-        }
-    }
-}
 
 pub(crate) fn video(app: &App, video: &Video<'_>) -> El {
     let public = Source::url(video.url);
@@ -39,80 +20,44 @@ pub(crate) fn video(app: &App, video: &Video<'_>) -> El {
     // A server that cannot sign it leaves the address anyone could open.
     let source = signed.clone().filter(|source| !media::is_refused(app, source));
     let source = source.unwrap_or_else(|| public.clone());
-    let playing = app.get::<Playing>();
-    let active = playing.source.as_ref() == Some(&source);
-    let player = if active {
-        let mut slot = playing.player.borrow_mut();
-        if slot.is_none()
-            && let Some(player) = media::player(app, &source, false)
-        {
-            player.set_muted(false);
-            playback::toggle(app, &player);
-            *slot = Some(player);
-        }
-        slot.clone()
-    } else {
-        media::poster(app, &source)
+    let player = media::poster(app, &source);
+    let name = match video.name {
+        "" => t!(app, "Pull request video"),
+        name => name.to_owned(),
     };
-    let left = source.clone();
     let c = &app.colors;
     let frame = el()
         .key(format!("video-{}", video.url))
-        .on_unmount(move |app: &mut App, _: &mut Tx| {
-            let playing = app.get_mut::<Playing>();
-            if playing.source.as_ref() == Some(&left) {
-                playing.stop();
-            }
-        })
         .aspect_fit(16.0 / 9.0)
         .max_h(TALLEST)
         .radius(8.0)
         .clip_rounded(8.0)
         .role("group")
-        .label(match video.name {
-            "" => t!(app, "Pull request video"),
-            name => name.to_owned(),
-        });
+        .label(name.clone());
     let Some(player) = player else {
         return col().w_full().child(frame.fill(c.surface).label(t!(app, "Loading video")));
     };
     if let PlayerState::Failed(_) = player.state() {
         return failed(app, video, [Some(public), signed]);
     }
-    let pressed = player.clone();
-    let toggle = move |app: &mut App, _: &mut Tx| {
-        if active {
-            playback::toggle(app, &pressed);
-        } else {
-            let playing = app.get_mut::<Playing>();
-            playing.stop();
-            playing.source = Some(source.clone());
-        }
-        media::changed(app);
+    let play = move |app: &mut App, tx: &mut Tx| {
+        show_video(app, tx, name.clone(), source.clone(), None, None);
     };
     let screen = el()
         .key("screen")
         .w_full()
         .h_full()
         .video(&player, SurfaceFit::Fit)
-        .on_press(toggle.clone());
-    let below = if active {
-        controls(app, &player)
-    } else {
-        row()
-            .child(playback::play_button(app, "play", false).on_press(toggle).build(app))
-            .radius(8.0)
-            .fill(c.canvas.alpha(0.7))
-            .padding(4.0)
-            .h(36.0)
-    };
-    let frame = frame.fill(rune::Color::BLACK).child(screen).child(below.pin(
-        Some(8.0),
-        None,
-        active.then_some(8.0),
-        Some(8.0),
-    ));
-    col().w_full().child(frame)
+        .cursor(Cursor::Pointer)
+        .on_press(play.clone());
+    let button = row()
+        .child(playback::play_button(app, "play", false).on_press(play).build(app))
+        .radius(8.0)
+        .fill(c.canvas.alpha(0.7))
+        .padding(4.0)
+        .h(36.0)
+        .pin(Some(8.0), None, None, Some(8.0));
+    col().w_full().child(frame.fill(rune::Color::BLACK).child(screen).child(button))
 }
 
 fn failed(app: &App, video: &Video<'_>, sources: [Option<Source>; 2]) -> El {

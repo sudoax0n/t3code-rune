@@ -40,6 +40,9 @@ fn content(app: &App, thread: &ThreadRef, block: &str) -> Option<El> {
         "tasks" if shows(app, block) => tasks::section_of(app, thread),
         "usage" if shows(app, block) => usage::limits(app, thread),
         "context" if shows(app, block) => usage::context(app, thread),
+        "threadMemory" if shows(app, block) && crate::memory::enabled(app) => {
+            Some(crate::memory::card(app, thread))
+        }
         "machineLoad" if shows(app, block) => machine::rows(app, thread),
         _ => None,
     }

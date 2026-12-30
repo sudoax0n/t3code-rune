@@ -29,7 +29,7 @@ pub use workspace::with_workspace_file;
 pub use attached::{Video, VideoPlayer};
 pub use links::{bare_issue, push_address};
 pub use media::{ImagePreview, OpenUpload, written_out};
-pub use open::link_menu;
+pub use open::{link_menu, open_video};
 pub use page::Page;
 pub use plain::{comment_preview, plain_text};
 pub use preview::{IssueInput, PullRequestInput};
@@ -250,6 +250,12 @@ pub fn revision(app: &App, key: &str) -> u64 {
     let choices = state.choices(key).revision;
     // The three only ever count up, so their sum changes whenever one of them does.
     choices + state.media.arrived.get() + state.formulas
+}
+
+/// Counts completed async math formula renders, for callers that memoize Markdown outside this
+/// crate without depending on unrelated media arrivals.
+pub fn formulas_revision(app: &App) -> u64 {
+    app.try_get::<State>().map_or(0, |state| state.formulas)
 }
 
 /// Supplied by the pull request panel, which knows how to read each forge's URLs.

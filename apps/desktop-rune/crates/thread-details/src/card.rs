@@ -71,13 +71,17 @@ fn frame(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, height: f32) -> El {
 pub(crate) fn choices(app: &App, menu: t3_ui::Menu) -> t3_ui::Menu {
     let bots =
         matches!(&app.route, Route::Thread(thread) if t3_bots::enabled(app, &thread.environment));
-    let rows = items::ITEMS.iter().filter(|item| item.id != "botsHere" || bots).map(|item| {
-        let on = items::shows(app, item.id);
-        MenuItem::new(t(app, item.label, &[]))
-            .checked(on)
-            .keep_open()
-            .on_select(move |app, tx| items::set(app, tx, item, !on))
-    });
+    let rows = items::ITEMS
+        .iter()
+        .filter(|item| item.id != "threadMemory" || crate::memory::enabled(app))
+        .filter(|item| item.id != "botsHere" || bots)
+        .map(|item| {
+            let on = items::shows(app, item.id);
+            MenuItem::new(t(app, item.label, &[]))
+                .checked(on)
+                .keep_open()
+                .on_select(move |app, tx| items::set(app, tx, item, !on))
+        });
     menu.label(t(app, "Show in thread details", &[])).items(rows).separator().item(
         MenuItem::new(t(app, "Reset to default", &[]))
             .disabled(!items::is_changed(app))

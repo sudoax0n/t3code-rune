@@ -97,7 +97,7 @@ pub fn look(app: &App) -> DiffLook {
 
 /// Tells the rows of one diff from those of every other. Rune keeps drawn rows by line number and
 /// a count of the diff's changes, so without this a diff can show lines of another one.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct DiffId(u32);
 
 impl Default for DiffId {

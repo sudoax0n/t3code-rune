@@ -1,7 +1,7 @@
 //! Drawing pets from their sheets. A motion is four frames on a grid eight columns wide, two
 //! motions to a row. Pets hold a still frame and play through once when something happens.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,6 +57,13 @@ const FRAME: Duration = Duration::from_millis(140);
 pub struct Sheets {
     cache: RefCell<Option<ImageCache>>,
     images: RefCell<HashMap<(&'static str, bool), Image>>,
+    /// The system asks for less motion.
+    still: Cell<bool>,
+}
+
+/// Whether pets keep still. Told by whoever draws with the window at hand.
+pub fn hold_still(app: &App, still: bool) {
+    app.get::<Sheets>().still.set(still);
 }
 
 /// The motion a bot's pet plays through now.
@@ -98,10 +105,16 @@ fn next_frame(app: &App, turn: u64) {
 /// A bot's pet doing what the bot does.
 pub fn of_bot(app: &App, at: &BotRef, pet: &str, resting: &str, size: f32) -> El {
     let playing = bots(app).motion.playing.as_ref().filter(|(bot, ..)| bot == at);
+    let playing = playing.filter(|_| !app.get::<Sheets>().still.get());
     match playing {
         Some((_, motion, frame)) => frame_of(app, &at.environment, pet, motion, PLAY[*frame], size),
         None => frame_of(app, &at.environment, pet, resting, 0, size),
     }
+}
+
+#[cfg(test)]
+pub fn playing(app: &App) -> Option<&str> {
+    bots(app).motion.playing.as_ref().map(|(_, motion, _)| &**motion)
 }
 
 /// A pet at rest in one of its motions.
@@ -138,6 +151,11 @@ fn frame_of(app: &App, environment: &str, pet: &str, motion: &str, frame: u8, si
         PixelsWrap::Extend,
     );
     empty.child(picture)
+}
+
+/// Whether this app has the drawings of a pet. Those of a person's own come with its server.
+pub fn is_known(app: &App, environment: &str, pet: &str) -> bool {
+    find(bots(app).machines.get(environment).map(|it| &it.pets), pet, "idle").is_some()
 }
 
 struct Drawn<'a> {

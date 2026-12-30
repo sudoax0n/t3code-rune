@@ -34,6 +34,7 @@ pub(crate) const ITEMS: &[Item] = &[
     item("tasks", "Agent tasks", false),
     item("usage", "Usage limits", false),
     item("context", "Context window", false),
+    item("threadMemory", "Thread memory", true),
     item("machineLoad", "Machine load", false),
 ];
 
@@ -84,6 +85,7 @@ pub(crate) const BLOCKS: &[Block] = &[
     block("tasks", "Agent tasks", None),
     block("usage", "Usage limits", None),
     block("context", "Context window", None),
+    block("threadMemory", "Thread memory", None),
     block("machineLoad", "Machine load", None),
 ];
 
