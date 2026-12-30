@@ -24,10 +24,13 @@ pub const HIDE_TESTS: &str = "diff.hideTestFiles";
 /// What the diff's inserted rows are: a comment being written, or the end of a file cut short.
 pub const DRAFT: &str = "draft";
 const CUT: &str = "cut";
+/// Closed panels that keep their lines, so going back to one is instant.
+const KEPT: usize = 3;
 
 #[derive(Default)]
 pub struct Diffs {
     panels: HashMap<ThreadRef, Panel>,
+    closings: u64,
     /// Until the app closes, these win over the settings of the same name.
     pub wrap: Option<bool>,
     pub show_whitespace: Option<bool>,
@@ -40,6 +43,19 @@ impl Diffs {
 
     pub fn panel_mut(&mut self, thread: &ThreadRef) -> &mut Panel {
         self.panels.entry(thread.clone()).or_default()
+    }
+
+    /// Nobody looks at the panel any more. Only the last few closed ones keep their lines.
+    pub fn close(&mut self, thread: &ThreadRef) {
+        self.closings += 1;
+        let closings = self.closings;
+        let panel = self.panel_mut(thread);
+        (panel.on_screen, panel.closed_at) = (false, closings);
+        panel.find.close();
+        let mut closed: Vec<&mut Panel> =
+            self.panels.values_mut().filter(|panel| panel.can_let_go()).collect();
+        closed.sort_unstable_by_key(|panel| std::cmp::Reverse(panel.closed_at));
+        closed.into_iter().skip(KEPT).for_each(Panel::let_go);
     }
 
     /// The threads whose panel someone is looking at.
@@ -247,6 +263,7 @@ pub enum Phase {
 pub struct Panel {
     pub id: DiffId,
     pub on_screen: bool,
+    closed_at: u64,
     /// `None` until the person picks one.
     pub scope: Option<Scope>,
     pub base: Option<String>,
@@ -366,6 +383,21 @@ impl Panel {
         self.draft = None;
         self.cut = false;
         self.ends = Ends::default();
+    }
+
+    /// Closed, with lines in it. A comment being written belongs to them, so it keeps them.
+    fn can_let_go(&self) -> bool {
+        !self.on_screen && !self.entries.is_empty() && self.draft.is_none()
+    }
+
+    /// Drops the lines and keeps what the person set. Opening the panel reads the lines again.
+    fn let_go(&mut self) {
+        self.clear();
+        self.diff = DiffState::default();
+        (self.layout, self.asked, self.epoch) = (None, None, None);
+        (self.phase, self.busy) = (Phase::Idle, false);
+        // An answer still on its way is for the list that is gone.
+        self.ticket += 1;
     }
 
     /// Installs a fresh list. Files whose content did not change keep their lines.
@@ -573,6 +605,39 @@ mod tests {
         assert_eq!(panel.diff.files()[0].hunks.len(), 1);
         assert_eq!((panel.diff.hidden(1, 0), panel.diff.hidden(1, 1)), (above, below));
         assert!(panel.diff.collapsed(2) && !panel.diff.collapsed(1));
+    }
+
+    #[test]
+    fn only_the_last_closed_panels_keep_their_lines() {
+        let mut diffs = Diffs::default();
+        let thread =
+            |id: usize| ThreadRef { environment: "local".into(), thread: id.to_string().into() };
+        for id in 0..KEPT + 3 {
+            let panel = diffs.panel_mut(&thread(id));
+            panel.on_screen = true;
+            panel.replace(LAYOUT, vec![Entry::whole(patch("a.rs"))]);
+            panel.set_folded(0, true);
+        }
+        let line = LineRef::new(Side::New, 100);
+        diffs.panel_mut(&thread(1)).draft = Some(Draft {
+            recording: "r".into(),
+            path: "a.rs".into(),
+            start: line,
+            end: line,
+            edit: TextEdit::new("Half a comment"),
+        });
+        for id in 0..KEPT + 2 {
+            diffs.close(&thread(id));
+        }
+        let held: Vec<usize> =
+            (0..KEPT + 3).filter(|&id| !diffs.panels[&thread(id)].entries.is_empty()).collect();
+        // Not the first closed, but the one with a comment, the last few and the one on screen.
+        assert_eq!(held, (1..KEPT + 3).collect::<Vec<_>>());
+
+        let panel = diffs.panel_mut(&thread(0));
+        assert!(panel.asked.is_none() && panel.diff.files().is_empty());
+        panel.replace(LAYOUT, vec![Entry::whole(patch("a.rs"))]);
+        assert!(panel.diff.collapsed(0), "folds are the person's");
     }
 
     #[test]

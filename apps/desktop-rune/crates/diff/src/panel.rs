@@ -50,9 +50,7 @@ pub fn panel(app: &App, cx: &mut Cx<App>, thread: &ThreadRef) -> El {
             tx.live_only();
         })
         .on_unmount(move |app: &mut App, tx: &mut Tx| {
-            let panel = app.get_mut::<Diffs>().panel_mut(&left);
-            panel.on_screen = false;
-            panel.find.close();
+            app.get_mut::<Diffs>().close(&left);
             tx.live_only();
         });
     let fallback = Panel::default();
