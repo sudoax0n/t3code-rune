@@ -172,6 +172,29 @@ fn replacing_a_live_subscription_waits_for_the_new_marker() {
 }
 
 #[test]
+fn a_resumed_list_preserves_server_discovered_folders() {
+    let mut shell = Shell::default();
+    shell.subscribe_payload(Some("1 5"));
+    apply(&mut shell, empty_snapshot());
+    let mut project = project_updated();
+    project["project"]["trackedFolders"] = json!([{
+        "path":"/work/demo/lib", "name":"lib", "discovered":true
+    }]);
+    apply(&mut shell, project);
+    let bytes = serde_json::to_vec(&shell.to_saved()).unwrap();
+    let saved: crate::shell::SavedShell = serde_json::from_slice(&bytes).unwrap();
+    let mut restored = Shell::default();
+    let origin = saved.origin();
+    restored.restore(saved.into_event(), origin);
+    assert_eq!(restored.subscribe_payload(Some("1 5"))["afterSequence"], 1);
+    apply(&mut restored, json!({"kind":"synchronized"}));
+    let folders = &restored.project("p1").unwrap().tracked_folders;
+    assert!(folders[0].discovered);
+    let change = ProjectChange { tracked_folders: Some(folders.clone()), ..Default::default() };
+    assert!(json!(change)["trackedFolders"][0].get("discovered").is_none());
+}
+
+#[test]
 fn a_repository_found_late_survives_the_next_update() {
     let mut shell = demo();
     let mut found = project_updated()["project"].clone();
