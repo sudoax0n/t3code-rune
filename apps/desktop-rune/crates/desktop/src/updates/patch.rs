@@ -3,56 +3,64 @@
 //! with its checksum.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use rune_update::delta::{ApplyHooks, apply_patch_reader_with};
 
-#[cfg(target_os = "macos")]
-use super::bundle::Bundle;
-use super::install::Kind;
-
-/// Makes the new version beside `path`, from this one. Every file in it is checked against the
-/// patch, so an installed file that someone changed is an error and the whole package is needed.
-pub(super) fn apply(patch: &[u8], path: &Path, kind: Kind) -> Result<PathBuf, String> {
-    match kind {
-        #[cfg(target_os = "macos")]
-        Kind::Mac => {
-            let app = Bundle::own().ok_or("T3 Code Rune no longer runs from its app.")?.app;
-            let name = app.file_name().unwrap_or_default();
-            rebuild(&app, patch, &fresh(path, "patched")?.join(name))
-        }
-        Kind::Deb => {
-            let tree = fresh(path, "patched")?;
-            let made = deb(Path::new("/"), patch, &tree, path);
-            let _ = fs::remove_dir_all(&tree);
-            made
-        }
-        _ => Err("This kind of install takes whole packages only.".into()),
-    }
-}
-
-fn fresh(patch: &Path, name: &str) -> Result<PathBuf, String> {
-    let folder = patch.with_file_name(name);
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-    Ok(folder)
-}
-
-fn rebuild(installed: &Path, patch: &[u8], new: &Path) -> Result<PathBuf, String> {
+pub(super) fn rebuild(installed: &Path, patch: &[u8], new: &Path) -> Result<(), String> {
     apply_patch_reader_with(installed, patch, new, None, None, ApplyHooks::default())?;
-    Ok(new.to_owned())
+    // Match the package's modes even with a restrictive umask.
+    run(Command::new("/bin/chmod").args(["-R", "u=rwX,go=rX"]).arg(new))
 }
 
-/// The patch has the package's control files too, so `dpkg` installs this like the released one.
-fn deb(root: &Path, patch: &[u8], tree: &Path, package: &Path) -> Result<PathBuf, String> {
+/// Check the staged app against the verified patch again at restart. An ad hoc signature
+/// alone does not identify the publisher.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn intact(root: &Path, manifest: &rune_update::delta::PatchManifest) -> bool {
+    use rune_update::delta::{Entry, format};
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut count = 0;
+    for dir in
+        std::iter::once(root.to_owned()).chain(manifest.dirs.iter().map(|dir| root.join(dir)))
+    {
+        if !fs::symlink_metadata(&dir)
+            .is_ok_and(|meta| meta.is_dir() && meta.permissions().mode() & 0o777 == 0o755)
+        {
+            return false;
+        }
+        let Ok(children) = dir.read_dir() else { return false };
+        count += children.count();
+    }
+    if count != manifest.entries.len() + manifest.dirs.len() {
+        return false;
+    }
+    let mut buf = [0; 64 * 1024];
+    manifest.entries.iter().all(|entry| {
+        let path = root.join(entry.path());
+        match entry {
+            Entry::Symlink { target, .. } => {
+                path.read_link().is_ok_and(|link| link == Path::new(target))
+            }
+            Entry::Copy { size, sha256, mode, .. }
+            | Entry::Patch { size, sha256, mode, .. }
+            | Entry::Replace { size, sha256, mode, .. } => {
+                path.symlink_metadata().is_ok_and(|meta| {
+                    meta.is_file()
+                        && meta.permissions().mode() & 0o7777 == format::safe_file_mode(*mode)
+                }) && format::sha256_file_with_buf(&path, &mut buf)
+                    .is_ok_and(|(len, hash)| len == *size && hash == *sha256)
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn deb(root: &Path, patch: &[u8], tree: &Path, package: &Path) -> Result<(), String> {
     rebuild(root, patch, tree)?;
-    // The person's umask must not end up in the system's folders.
-    run(Command::new("chmod").args(["-R", "u=rwX,go=rX"]).arg(tree))?;
-    // It is unpacked right away, so do not spend time on making it small.
     let build = ["-Zzstd", "-z1", "--root-owner-group", "--build"];
-    run(Command::new("dpkg-deb").args(build).arg(tree).arg(package))?;
-    Ok(package.to_owned())
+    run(Command::new("dpkg-deb").args(build).arg(tree).arg(package))
 }
 
 fn run(command: &mut Command) -> Result<(), String> {
@@ -61,7 +69,7 @@ fn run(command: &mut Command) -> Result<(), String> {
     done.status.success().then_some(()).ok_or_else(reason)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use rune_update::delta::{DiffOptions, create_patch};
 
@@ -73,6 +81,37 @@ mod tests {
         fs::write(path, text).unwrap();
     }
 
+    #[test]
+    fn a_staged_app_must_still_match_the_patch_at_restart() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let folder = std::env::temp_dir().join(format!("rune-patch-{}", t3_store::new_id()));
+        let [old, new, app] = ["old", "new", "staged.app"].map(|name| folder.join(name));
+        fs::create_dir_all(&old).unwrap();
+        write(&new, "MacOS/program", "program");
+        fs::set_permissions(new.join("MacOS/program"), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("MacOS/program", new.join("link")).unwrap();
+        let path = folder.join("update.patch");
+        create_patch(&old, &new, &path, &DiffOptions::default()).unwrap();
+        let manifest = rune_update::delta::inspect_patch(&path).unwrap();
+        rebuild(&old, &fs::read(&path).unwrap(), &app).unwrap();
+        assert!(intact(&app, &manifest));
+        fs::set_permissions(app.join("MacOS/program"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!intact(&app, &manifest));
+        fs::set_permissions(app.join("MacOS/program"), fs::Permissions::from_mode(0o755)).unwrap();
+        write(&app, "extra", "extra");
+        assert!(!intact(&app, &manifest));
+        fs::remove_file(app.join("extra")).unwrap();
+        fs::remove_file(app.join("link")).unwrap();
+        symlink("../new/MacOS/program", app.join("link")).unwrap();
+        assert!(!intact(&app, &manifest));
+        fs::remove_file(app.join("link")).unwrap();
+        symlink("MacOS/program", app.join("link")).unwrap();
+        write(&app, "MacOS/program", "changed");
+        assert!(!intact(&app, &manifest));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_patched_package_is_the_released_one_and_a_changed_install_is_refused() {
         let folder = std::env::temp_dir().join(format!("rune-patch-{}", t3_store::new_id()));
@@ -90,13 +129,14 @@ mod tests {
 
         let bytes = fs::read(&patch).unwrap();
         let path = out.join("update.deb");
-        let package = deb(&old, &bytes, &fresh(&patch, "tree").unwrap(), &path).unwrap();
+        let tree = out.join("tree");
+        deb(&old, &bytes, &tree, &path).unwrap();
         let unpacked = folder.join("unpacked");
-        run(Command::new("dpkg-deb").arg("-R").arg(&package).arg(&unpacked)).unwrap();
+        run(Command::new("dpkg-deb").arg("-R").arg(&path).arg(&unpacked)).unwrap();
         run(Command::new("diff").arg("-r").arg(&new).arg(&unpacked)).unwrap();
 
         write(&old, "usr/lib/rune/program", "changed by hand");
-        assert!(deb(&old, &bytes, &fresh(&patch, "tree").unwrap(), &path).is_err());
+        assert!(deb(&old, &bytes, &out.join("changed"), &path).is_err());
         fs::remove_dir_all(folder).unwrap();
     }
 }

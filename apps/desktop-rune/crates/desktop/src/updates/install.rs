@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use rune_update::delta::format::sha256_file;
 use rune_update::feed::electron_yaml::{ElectronFileEntry, decode_base64_sha512};
 use rune_update::feed::resolve_asset_url;
 use rune_update::model::Checksum;
@@ -15,6 +14,7 @@ use rune_update::transport::copy_verified;
 #[cfg(target_os = "macos")]
 use super::bundle::Bundle;
 use super::feed::{self, Release};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::patch;
 
 /// How this copy was installed. Only a package that can replace itself does.
@@ -64,22 +64,40 @@ pub(crate) fn app_image() -> Option<PathBuf> {
 
 #[derive(Clone, Debug)]
 pub(super) struct Download {
-    pub path: PathBuf,
     pub version: String,
-    size: u64,
-    checksum: Checksum,
+    payload: Payload,
+}
+
+#[derive(Clone, Debug)]
+enum Payload {
+    File(PathBuf, u64, Checksum),
+    #[cfg(target_os = "macos")]
+    Bundle(PathBuf, std::sync::Arc<rune_update::delta::PatchManifest>),
 }
 
 impl Download {
+    fn path(&self) -> PathBuf {
+        match &self.payload {
+            Payload::File(path, ..) => path.clone(),
+            #[cfg(target_os = "macos")]
+            Payload::Bundle(path, _) => path.clone(),
+        }
+    }
+
     /// The file can be deleted or changed between the download and the press on Restart.
     pub fn is_intact(&self) -> bool {
-        // A Mac app made from a patch has its signature checked before it goes in place.
-        if self.path.is_dir() {
-            return true;
-        }
-        let Ok(file) = File::open(&self.path) else { return false };
-        let read = copy_verified(file, &mut io::sink(), self.size, self.checksum, |_, _| {});
-        read.is_ok()
+        let (size, checksum) = match &self.payload {
+            Payload::File(path, size, sum) => {
+                if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                    return false;
+                }
+                (*size, *sum)
+            }
+            #[cfg(target_os = "macos")]
+            Payload::Bundle(path, manifest) => return patch::intact(path, manifest),
+        };
+        let Ok(file) = File::open(self.path()) else { return false };
+        copy_verified(file, &mut io::sink(), size, checksum, |_, _| {}).is_ok()
     }
 }
 
@@ -121,7 +139,10 @@ pub(super) fn download(
         let _ = fs::remove_file(&path);
         return Err(error);
     }
-    Ok(Download { path, version: release.manifest.version.clone(), size, checksum })
+    Ok(Download {
+        version: release.manifest.version.clone(),
+        payload: Payload::File(path, size, checksum),
+    })
 }
 
 fn patched(
@@ -137,16 +158,32 @@ fn patched(
     let (size, checksum, body) = fetch(release, file)?;
     let mut bytes = Vec::with_capacity(size as usize);
     copy_verified(body, &mut bytes, size, checksum, progress).map_err(|error| error.to_string())?;
-    let path = patch::apply(&bytes, &staging(kind)?, kind)?;
-    // The package made here is what must not change from here on.
-    let (size, checksum) = match path.is_file() {
-        true => {
-            let (size, sum) = sha256_file(&path)?;
-            (size, Checksum::from_hex_sha256(&sum).map_err(|error| error.to_string())?)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let version = release.manifest.version.clone();
+    match kind {
+        #[cfg(target_os = "macos")]
+        Kind::Mac => {
+            let bundle = Bundle::own().ok_or("T3 Code Rune no longer runs from its app.")?;
+            let path = bundle.staging()?.with_file_name("patched.app");
+            patch::rebuild(&bundle.app, &bytes, &path)?;
+            bundle.verify(&path, &version)?;
+            let manifest = rune_update::delta::format::read_header(&mut bytes.as_slice())?;
+            Ok(Download { version, payload: Payload::Bundle(path, manifest.into()) })
         }
-        false => (size, checksum),
-    };
-    Ok(Download { path, version: release.manifest.version.clone(), size, checksum })
+        #[cfg(target_os = "linux")]
+        Kind::Deb => {
+            let path = staging(kind)?;
+            let tree = path.with_file_name("patched");
+            let _ = fs::remove_dir_all(&tree);
+            let made = patch::deb(Path::new("/"), &bytes, &tree, &path);
+            let _ = fs::remove_dir_all(&tree);
+            made?;
+            let (size, sum) = rune_update::delta::format::sha256_file(&path)?;
+            let checksum = Checksum::from_hex_sha256(&sum).map_err(|error| error.to_string())?;
+            Ok(Download { version, payload: Payload::File(path, size, checksum) })
+        }
+        _ => Err("This kind of install takes whole packages only.".into()),
+    }
 }
 
 fn fetch(
@@ -198,7 +235,7 @@ pub(super) enum Next {
 
 /// Runs off the UI thread: a deb asks for a password first.
 pub(super) fn install(download: &Download, kind: Kind) -> Result<Next, String> {
-    let path = &download.path;
+    let path = &download.path();
     match kind {
         Kind::AppImage => {
             let image = app_image().ok_or("T3 Code Rune no longer runs from its AppImage.")?;
@@ -222,7 +259,9 @@ pub(super) fn install(download: &Download, kind: Kind) -> Result<Next, String> {
         #[cfg(target_os = "macos")]
         Kind::Mac => {
             let bundle = Bundle::own().ok_or("T3 Code Rune no longer runs from its app.")?;
-            bundle.install(path, &download.version).map(|()| Next::Relaunch)
+            bundle
+                .install(path, &download.version, matches!(download.payload, Payload::Bundle(..)))
+                .map(|()| Next::Relaunch)
         }
         #[cfg(not(target_os = "macos"))]
         Kind::Mac => Err("This copy can\u{2019}t install updates.".into()),
@@ -325,10 +364,16 @@ mod tests {
         };
         let good = get(FILE).unwrap();
         assert!(good.is_intact());
-        fs::write(&good.path, "A new version").unwrap();
+        fs::write(good.path(), "A new version").unwrap();
         assert!(!good.is_intact());
 
+        fs::remove_file(good.path()).unwrap();
+        fs::create_dir(good.path()).unwrap();
+        let intact = good.is_intact();
+        fs::remove_dir(good.path()).unwrap();
+        assert!(!intact, "a directory cannot replace a verified package");
+
         assert!(get("a bad version").is_err());
-        assert!(!good.path.exists());
+        assert!(!good.path().exists());
     }
 }

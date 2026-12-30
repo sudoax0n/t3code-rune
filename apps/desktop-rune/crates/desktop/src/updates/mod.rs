@@ -6,6 +6,7 @@ mod bundle;
 pub(crate) use bundle::before_launch;
 mod feed;
 mod install;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod patch;
 pub(crate) use install::app_image;
 mod prompt;
